@@ -6,7 +6,7 @@ This chart is an example of how to deploy the preview EMS-MCP server in a platfo
 - Only values required are the standard `global.cp...` settings used for installing `tibco-cp-messaging` (or `tibco-cp-base`)
 ```bash
 helm get values tibco-cp-messaging | \
-helm upgrade --install -f - tibco-tessa-messaging tp-helm-charts/tibco-tessa-messaging --version=1.22.14
+helm upgrade --install -f - tibco-tessa-messaging tp-helm-charts/tibco-tessa-messaging --version=1.22.18
 ```
 - current version= 1.21.5
 
