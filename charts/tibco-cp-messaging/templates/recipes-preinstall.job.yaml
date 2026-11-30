@@ -56,6 +56,18 @@ spec:
                     {{ include "msg.rollback.protection" (dict "v" .Chart.Version "cr" "deployment/tp-cp-msg-webserver") | nindent 20 }}
                     # Cleanup old hook jobs
                     {{ include "msg.oldjob.cleanup" "-l=app.kubernetes.io/name=msg-recipes-preinstall" | nindent 20 }}
+                    # Create secrets: tp-cp-msg-wd-token
+                    source "/opt/tibco/pod-tools/bin/preinstall.bash"
+                    labels=()
+                    literals=()
+                    files=()
+                    labels+=("app.kubernetes.io/component: msg")
+                    labels+=("app.kubernetes.io/name: msg-webserver")
+                    # Watchdog secret: the watchdog refuses to start without WATCHDOG_AUTH_TOKEN,
+                    # and every caller of its listener must present it. Generated here at run time,
+                    # not in the template, so the value never appears in the Job or the Helm release.
+                    literals+=("WATCHDOG_AUTH_TOKEN watchdog$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")
+                    createSecretIfMissing "tp-cp-msg-wd-token" literals files labels "{{ .Release.Namespace }}" || exit 1
                     writeable=true
                     if [ -d "{{ $recipesParams.recipes.TARGET_PATH }}" ]; then
                       if [ -d "{{ $recipesParams.recipes.TARGET_PATH }}/ems" ] && [ ! -w "{{ $recipesParams.recipes.TARGET_PATH }}/ems" ]; then
