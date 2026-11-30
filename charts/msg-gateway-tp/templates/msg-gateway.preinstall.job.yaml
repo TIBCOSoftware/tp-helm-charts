@@ -66,7 +66,7 @@ spec:
           # Cleanup old hook jobs
           {{ include "msg.oldjob.cleanup" ( $jobLabel ) | nindent 10 }}
           source "/opt/tibco/pod-tools/bin/preinstall.bash" 
-          # Create secrets: tp-msggw-mcp-credentials, tp-msggw-ems-credentials
+          # Create secrets: tp-msggw-mcp-credentials, tp-msggw-watchdog-token, tp-msg-mcp-wd-token, tp-msggw-ems-credentials
           labels=()
           literals=()
           files=()
@@ -92,6 +92,19 @@ spec:
           literals+=("EMS_VIEW_USER $DP_VIEW_USER")
           literals+=("EMS_VIEW_PASSWORD $DP_VIEW_PASSWORD")
           createSecretIfMissing "tp-msggw-mcp-credentials" literals files labels "{{ .Release.Namespace }}"
+          # Watchdog secrets: the watchdog refuses to start without WATCHDOG_AUTH_TOKEN,
+          # and every caller of its listener must present it. Generated here at run time,
+          # not in the template, so the value never appears in the Job or the Helm release.
+          #   tp-msggw-watchdog-token : gateway, EMS, ActiveSpaces and QA traffic watchdogs
+          #   tp-msg-mcp-wd-token     : the msg-tessa-ems-mcp watchdog (that chart needs msg-gateway first)
+          function createWatchdogTokenIfMissing() {
+            local secretName=${1:?"Missing secret name"}
+            local literals=("WATCHDOG_AUTH_TOKEN watchdog$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")
+            local files=()
+            createSecretIfMissing "$secretName" literals files labels "{{ .Release.Namespace }}"
+          }
+          createWatchdogTokenIfMissing "tp-msggw-watchdog-token" || exit 1
+          createWatchdogTokenIfMissing "tp-msg-mcp-wd-token" || exit 1
           literals=()
           # K8DPs use fluentbit export of ftlserver logs
           # CTDPs use emslog exporter
