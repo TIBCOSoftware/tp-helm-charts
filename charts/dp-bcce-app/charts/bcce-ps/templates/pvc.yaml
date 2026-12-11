@@ -1,0 +1,21 @@
+{{- /*
+bcce-ps DATA storage — REFERENCE-ONLY, no PersistentVolumeClaim is created here.
+
+bcce-ps shares bcce-is's private/DATA backing store (BCCE-6027 P2-T1): PS's inbound
+poller and IS's document handoff are the SAME cross-pod filesystem handoff (PS writes a
+file, IS deletes it), so there is exactly ONE store, not two. To keep exactly one PVC
+per shared store, bcce-is is the SINGLE OWNER of the instance-scoped RWX DATA claim
+(charts/bcce-is/templates/pvc.yaml emits <instanceBase>-data-pvc); bcce-ps's deployment
+merely references that claim ($storage.pvc.claimName). This mirrors fsrest's relationship
+to the shared EDI claim it does not own — see charts/fsrest/templates/pvc.yaml.
+
+If a BCCE deployment runs bcce-ps WITHOUT bcce-is, or wants to reuse a pre-provisioned
+RWX file share, set global.storage.data.pvc.existingClaimName so both sides reference that
+claim. GLOBAL ONLY — this line used to offer bcce-ps.storage.pvc.existingClaimName as an
+alternative and it was never one: setting it here changed only what THIS chart's
+deployment references, so it pointed bcce-ps at a claim while bcce-is kept creating and
+mounting another. The per-service tier was deleted in BCCE-6027 P3-T1 and is refused.
+
+In hostPath (standalone default) mode no PVC is created either — the DATA volume is a
+hostPath — so this file intentionally renders nothing in every mode.
+*/ -}}

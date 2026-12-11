@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bcce-ps.configMapName" . }}
+  namespace: {{ include "bcce-ps.namespace" . }}
+  labels:
+    {{- include "bcce-ps.labels" . | nindent 4 }}
+data:
+  # ========== DATABASE CONFIGURATION ==========
+  {{- /*
+    BCCE-5908 / BCCE-6029: the URL and driver come from the umbrella's DB ConfigMap
+    in BOTH modes, which the Deployment references on these same property names as
+    explicit env entries. There is no chart-level database.url/driver left to copy
+    here. Keeping a copy would also be a trap: this ConfigMap is consumed wholesale
+    via envFrom, so the two would collide and be resolved only by the rule that an
+    explicit `env` entry outranks `envFrom` — far too subtle to rely on.
+  */}}
+  gatewayProperties.server.prefix: {{ .Values.server.prefix | quote }}
+  gatewayProperties.server.installationName: {{ .Values.server.installationName | quote }}
+  {{- /*
+    BCCE-5908: PS pins hibernate.dialect to MySQL55Dialect in its baked-in
+    PS/src/main/resources/properties.ini:50 — uncommented, unlike IS's :54 — and PS
+    has NO dialect detection at all (IS derives it in findHibernateDialect,
+    Server.java:831-842). So an Oracle or MSSQL Database Resource would connect with
+    the right driver and URL and then have Hibernate emit MySQL SQL against it:
+    wrong silently, at runtime, long after the wizard reported success. That would
+    make BCCE-5707's AC1 false for PS.
+
+    Emitted only for oracle and mssql, and only in cp mode. mysql deliberately falls
+    through to the baked-in default (bit-for-bit unchanged). Values match IS's detector
+    (:834, :839). ⚠ KNOWN GAP: postgres ALSO falls through to the baked MySQL dialect; the
+    old "fails earlier anyway (D9)" went stale when DatabaseChecker gained POSTGRES (follow-up).
+
+    This reaches the app because the ConfigMap is consumed via envFrom and PS merges
+    the whole environment over its properties.ini, env winning (Server.java:520-535).
+  */}}
+  {{- if eq (include "bcceCommon.installMode" .) "cp" }}
+  {{- $pt := include "bcceCommon.db.persistenceType" . }}
+  {{- if eq $pt "oracle" }}
+  hibernate.dialect: "org.hibernate.dialect.Oracle12cDialect"
+  {{- else if eq $pt "mssql" }}
+  hibernate.dialect: "org.hibernate.dialect.SQLServerDialect"
+  {{- end }}
+  {{- end }}
+
+  # ========== MASTER POLLER ENGINE LIST ==========
+  bcce.poller.engines: {{ .Values.pollers.engines | quote }}
+
+  # ========== INBOUND EMAIL POLLER ==========
+  bcce.poller.ib.email.instances: {{ .Values.pollers.inbound.email.instances | quote }}
+  bcce.poller.ib.email.refresh.rate: {{ .Values.pollers.inbound.email.refreshRate | quote }}
+  bcce.poller.ib.email.weight: {{ .Values.pollers.inbound.email.weight | quote }}
+
+  # ========== INBOUND FILE POLLER ==========
+  bcce.poller.ib.file.instances: {{ .Values.pollers.inbound.file.instances | quote }}
+  bcce.poller.ib.file.refresh.rate: {{ .Values.pollers.inbound.file.refreshRate | quote }}
+  bcce.poller.ib.file.weight: {{ .Values.pollers.inbound.file.weight | quote }}
+
+  # ========== OUTBOUND FILE POLLER ==========
+  bcce.poller.ob.file.instances: {{ .Values.pollers.outbound.file.instances | quote }}
+  bcce.poller.ob.file.refresh.rate: {{ .Values.pollers.outbound.file.refreshRate | quote }}
+  bcce.poller.ob.file.weight: {{ .Values.pollers.outbound.file.weight | quote }}
+
+  # ========== INBOUND FTP POLLER ==========
+  bcce.poller.ib.ftp.instances: {{ .Values.pollers.inbound.ftp.instances | quote }}
+  bcce.poller.ib.ftp.refresh.rate: {{ .Values.pollers.inbound.ftp.refreshRate | quote }}
+  bcce.poller.ib.ftp.weight: {{ .Values.pollers.inbound.ftp.weight | quote }}
+
+  # ========== INTERNAL MDN POLLER ==========
+  bcce.poller.internal.mdn.instances: {{ .Values.pollers.internal.mdn.instances | quote }}
+  bcce.poller.internal.mdn.refresh.rate: {{ .Values.pollers.internal.mdn.refreshRate | quote }}
+  bcce.poller.internal.mdn.weight: {{ .Values.pollers.internal.mdn.weight | quote }}
+
+  # ========== INTERNAL SCHEDULER POLLER ==========
+  bcce.poller.internal.schd.instances: {{ .Values.pollers.internal.scheduler.instances | quote }}
+  bcce.poller.internal.schd.refresh.rate: {{ .Values.pollers.internal.scheduler.refreshRate | quote }}
+  bcce.poller.internal.schd.weight: {{ .Values.pollers.internal.scheduler.weight | quote }}
+
+  # ========== INTERNAL RESEND POLLER ==========
+  bcce.poller.internal.resend.instances: {{ .Values.pollers.internal.resend.instances | quote }}
+  bcce.poller.internal.resend.refresh.rate: {{ .Values.pollers.internal.resend.refreshRate | quote }}
+  bcce.poller.internal.resend.weight: {{ .Values.pollers.internal.resend.weight | quote }}
+
+  # ========== INTERNAL HIBERNATE POLLER ==========
+  bcce.poller.internal.hiber.instances: {{ .Values.pollers.internal.hibernate.instances | quote }}
+  bcce.poller.internal.hiber.refresh.rate: {{ .Values.pollers.internal.hibernate.refreshRate | quote }}
+  bcce.poller.internal.hiber.weight: {{ .Values.pollers.internal.hibernate.weight | quote }}
+
+  # ========== INTERNAL CREDENTIALS POLLER ==========
+  bcce.poller.internal.cred.instances: {{ .Values.pollers.internal.credentials.instances | quote }}
+  bcce.poller.internal.cred.refresh.rate: {{ .Values.pollers.internal.credentials.refreshRate | quote }}
+  bcce.poller.internal.cred.weight: {{ .Values.pollers.internal.credentials.weight | quote }}
+
+  # ========== INTERNAL QUEUE POLLER ==========
+  bcce.poller.internal.queue.instances: {{ .Values.pollers.internal.queue.instances | quote }}
+  bcce.poller.internal.queue.refresh.rate: {{ .Values.pollers.internal.queue.refreshRate | quote }}
+  bcce.poller.internal.queue.weight: {{ .Values.pollers.internal.queue.weight | quote }}

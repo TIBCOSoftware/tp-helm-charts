@@ -1,0 +1,261 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BCCE GS Helm Chart Values",
+  "description": "Schema for validating BCCE GS (Gateway Server) Helm chart values",
+  "type": "object",
+  "required": [
+    "service",
+    "resources"
+  ],
+  "properties": {
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 0,
+      "title": "Pod Replica Count",
+      "description": "BCCE-5717: bounded here for the first time. The bound exists to close a measured hole -- with no schema entry at all this chart rendered spec.replicas: -1 at rc=0, failing at ADMISSION on the data plane rather than at render. ⚠ The old note here said 'minimum: 0 does NOT mean the product offers to stop the gateway ... the UI control and the server-side applier both floor bcce-gs at 1 from their own table'. BCCE-5694 made that FALSE: REPLICA_LIMITS now authors bcce-gs as min: 0 / stoppable: true, so the table and this schema agree at 0 and the product does offer the stopped state. BCCE is a two-phase product -- bcce-gs is enabled at provision so it HAS a Deployment, and parked at replicaCount: 0 for the user to start by hand after the gateway token is created. The phase is never inferred. ⚠ Still true, and now the ONLY surviving caveat: the catalog marks bcce-gs monitoringPriority 'essential', and CP reports an essential service at zero desired replicas as RED rather than 'stopped'. That is the known and accepted cost of keeping is/gs honestly essential (BCCE-5694 option B); the CP-side fix is the startsInPhase ask under PCP-18485. The schema still sets only the renderable space; web-server/update-rules/bcce-update-rules.js REPLICA_LIMITS sets the offerable one."
+    },
+    "restartedAt": {
+      "type": "string",
+      "title": "Restart nonce",
+      "description": "Server-stamped RFC-3339 timestamp. Changing it changes the pod template and rolls the Deployment; it configures nothing. Written only by the BCCE webserver's applyRestart (BCCE-5717)."
+    },
+    "labels": {
+      "type": "object",
+      "description": "Chart-level labels, merged with global.labels by bcceCommon.objectLabels onto the metadata of every object this chart renders (never onto pod templates). Add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247)."
+    },
+    "annotations": {
+      "type": "object",
+      "description": "Chart-level annotations (merged with global)"
+    },
+    "global": {
+      "type": "object",
+      "description": "Global configuration applied across all BCCE components",
+      "properties": {
+        "namespace": {
+          "type": "string",
+          "description": "Kubernetes namespace where resources will be deployed. If not set, uses the Helm release namespace.",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 63
+        },
+        "instanceName": {
+          "type": "string",
+          "description": "Optional instance identifier for multi-instance deployments. Used as a label for resource grouping. Capped at 54 to match the umbrella schema -- see its instanceName description for the derivation and for the separate, unguarded `contains` collapse.",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 54
+        },
+        "labels": {
+          "type": "object",
+          "description": "Additional labels to apply to all resources",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Additional annotations to apply to all resources",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "image": {
+      "type": "object",
+      "description": "Container image configuration",
+      "required": ["repository"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "Container image repository (REQUIRED)"
+        },
+        "tag": {
+          "type": "string",
+          "description": "Image tag. Optional: leave unset to inherit global.imageTag. BCCE-6027 moved the non-empty check to bcceCommon.imageTag, which accepts either value and fails the render if neither is set — a schema cannot see the global tier."
+        }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "description": "BCCE Gateway Server configuration",
+      "required": ["installation", "binding"],
+      "properties": {
+        "installation": {
+          "type": "object",
+          "description": "Installation identification",
+          "required": ["prefix", "name"],
+          "properties": {
+            "prefix": {
+              "type": "string",
+              "description": "Installation prefix (REQUIRED)",
+              "minLength": 1
+            },
+            "name": {
+              "type": "string",
+              "description": "Installation name (REQUIRED)",
+              "minLength": 1
+            }
+          }
+        },
+        "binding": {
+          "type": "object",
+          "description": "Service binding ports",
+          "required": ["mgmtport"],
+          "properties": {
+            "mgmtport": {
+              "type": "integer",
+              "description": "Management port",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "ddtpport": {
+              "type": "integer",
+              "description": "DDTP port",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        },
+        "services": {
+          "type": "string",
+          "description": "Gateway services (comma-separated)",
+          "minLength": 1
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "description": "Kubernetes Service configuration",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["", "ClusterIP", "NodePort", "LoadBalancer"],
+          "description": "Service type. Blank ('') = install-mode default via bcceCommon.serviceType (cp => ClusterIP, standalone => NodePort); an explicit value wins (BCCE-5671)."
+        },
+        "ports": {
+          "type": "object",
+          "properties": {
+            "http": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "https": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "httpsCA": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        },
+        "nodePorts": {
+          "type": "object",
+          "properties": {
+            "http": {
+              "type": "integer",
+              "minimum": 30000,
+              "maximum": 32767
+            },
+            "https": {
+              "type": "integer",
+              "minimum": 30000,
+              "maximum": 32767
+            },
+            "httpsCA": {
+              "type": "integer",
+              "minimum": 30000,
+              "maximum": 32767
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "Kubernetes resource requests and limits (REQUIRED)",
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory request (e.g., 2Gi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU request (e.g., 1000m)",
+              "minLength": 1
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory limit (e.g., 4Gi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU limit (e.g., 2000m)",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "javaOpts": {
+      "type": "string",
+      "description": "Java options to pass to the JVM"
+    },
+    "timeZone": {
+      "type": "string",
+      "description": "Container timezone (e.g., America/New_York)"
+    },
+    "logging": {
+      "type": "object",
+      "description": "BCCE-4941: per-service log-level overrides. Empty string = inherit global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over the global switch.",
+      "properties": {
+        "rootLevel": {
+          "type": "string",
+          "description": "The Root logger / BCCE's own code. Effective default: INFO."
+        },
+        "frameworkLevel": {
+          "type": "string",
+          "description": "The FOUR controllable third-party loggers: org.springframework.transaction, org.springframework.orm.jpa, org.hibernate, org.hibernate.orm.connections.pooling. Effective default: ERROR. This chart ALSO pins org.apache.coyote.http11.Http11Processor and sun.net.www.protocol.http.HttpURLConnection, but neither is controllable by this key or by any Log4j2 setting: both log through java.util.logging and the image has no active JUL->Log4j2 bridge (no log4j-jul jar, no -Djava.util.logging.manager). Inert, and equally inert on 1.7.x at INFO, so not a regression. MEASURED BCCE-4941: at root level ERROR bcce-gs still emitted an INFO-severity Http11Processor line in java.util.logging's own format. Tracked as a separate defect."
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "required": ["global"],
+      "properties": {
+        "global": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "imageRegistry": { "type": "string" },
+            "imagePullSecrets": { "type": "array" },
+            "registryCredentials": { "type": "object" },
+            "helperImages": { "type": "object" }
+          }
+        }
+      }
+    },
+    {
+      "required": [],
+      "properties": {
+      }
+    }
+  ]
+}

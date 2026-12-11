@@ -1,0 +1,30 @@
+ForesightREST API Service (fsrest) deployed.
+
+Release: {{ .Release.Name }}
+Namespace: {{ include "fsrest.namespace" . }}
+
+Service: {{ include "fsrest.fullname" . }}
+Port: {{ .Values.service.port }}
+{{- if .Values.service.externalAccess.enabled }}
+External NodePort: {{ .Values.service.externalAccess.nodePort }}
+{{- end }}
+
+In-cluster URL:
+  http://{{ include "fsrest.fullname" . }}.{{ include "fsrest.namespace" . }}.svc.cluster.local:{{ .Values.service.port }}/ForesightREST
+
+Created:
+  Deployment: {{ include "fsrest.fullname" . }}
+  Service: {{ include "fsrest.fullname" . }}
+  ConfigMap: {{ include "fsrest.fullname" . }}-configmap
+  ServiceAccount / Role / RoleBinding: {{ include "fsrest.fullname" . }}
+  Registry Secret (if registryCredentials.create=true)
+
+Init containers (wait-for-CMS ordering) gate startup:
+{{- if .Values.initContainers.waitForCms.enabled }}
+  wait-for-cms  -> {{ .Values.initContainers.waitForCms.host | default (include "bcceCommon.siblingFullname" (dict "context" . "chart" "bcce-cms")) }}:{{ .Values.initContainers.waitForCms.port }}
+{{- end }}
+
+Verify:
+  kubectl rollout status deployment/{{ include "fsrest.fullname" . }} -n {{ include "fsrest.namespace" . }}
+  kubectl get pods -l app.kubernetes.io/name={{ include "fsrest.name" . }},app.kubernetes.io/instance={{ default .Release.Name (.Values.global | default dict).instanceName }} -n {{ include "fsrest.namespace" . }}
+  kubectl logs -l app.kubernetes.io/name={{ include "fsrest.name" . }},app.kubernetes.io/instance={{ default .Release.Name (.Values.global | default dict).instanceName }} -n {{ include "fsrest.namespace" . }} --tail=50

@@ -1,0 +1,124 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BCCE Config API Server (CAS) Helm Chart Values",
+  "description": "Schema for validating BCCE CAS Helm chart values. BCCE-6131: this chart had NO schema file at all before this ticket -- minimal coverage added, mirroring bcce-gs's shape (resources + javaOpts), not a full closed-root schema.",
+  "type": "object",
+  "required": [
+    "resources"
+  ],
+  "properties": {
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 0,
+      "title": "Pod Replica Count",
+      "description": "BCCE-5717: bounded here for the first time. 0 is permitted -- the catalog marks bcce-cas monitoringPriority 'optional', and CP renders status 'stopped' for an optional service at zero replicas. The floor exists mainly to close a measured hole: with no bound at all this chart rendered spec.replicas: -1 at rc=0, which then fails at ADMISSION on the data plane rather than at render where the caller can read it."
+    },
+    "restartedAt": {
+      "type": "string",
+      "title": "Restart nonce",
+      "description": "Server-stamped RFC-3339 timestamp. Changing it changes the pod template and rolls the Deployment; it configures nothing. Written only by the BCCE webserver's applyRestart (BCCE-5717)."
+    },
+    "labels": {
+      "type": "object",
+      "description": "Chart-level labels, merged with global.labels by bcceCommon.objectLabels onto the metadata of every object this chart renders (never onto pod templates). Add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247)."
+    },
+    "annotations": {
+      "type": "object",
+      "description": "Chart-level annotations (merged with global)"
+    },
+    "image": {
+      "type": "object",
+      "description": "Container image configuration",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "Container image repository",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "description": "Optional: leave unset to inherit global.imageTag. BCCE-6027 moved the non-empty check to bcceCommon.imageTag, which accepts either value and fails the render if neither is set — a schema cannot see the global tier."
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "Kubernetes resource requests and limits (REQUIRED, BCCE-6131).",
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory request (e.g., 512Mi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU request (e.g., 100m)",
+              "minLength": 1
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory limit (e.g., 2Gi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU limit (e.g., 500m)",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "javaOpts": {
+      "type": "string",
+      "description": "Java options to pass to the JVM (BCCE-6131). Consumed by bcceCommon.renderEnvWithJavaTZ."
+    },
+    "logging": {
+      "type": "object",
+      "description": "BCCE-4941: per-service log-level overrides. Empty string = inherit global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over the global switch.",
+      "properties": {
+        "rootLevel": {
+          "type": "string",
+          "description": "The Root logger / BCCE's own code. Effective default: INFO."
+        },
+        "frameworkLevel": {
+          "type": "string",
+          "description": "The FOUR controllable third-party loggers: org.springframework.transaction, org.springframework.orm.jpa, org.hibernate, org.hibernate.orm.connections.pooling. Effective default: ERROR. This chart pins only those four; its log4j2.xml has no Tomcat/JDK JUL loggers."
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "required": ["global"],
+      "properties": {
+        "global": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "imageRegistry": { "type": "string" },
+            "imagePullSecrets": { "type": "array" },
+            "registryCredentials": { "type": "object" },
+            "helperImages": { "type": "object" }
+          }
+        }
+      }
+    },
+    {
+      "required": [],
+      "properties": {
+      }
+    }
+  ]
+}

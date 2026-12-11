@@ -1,0 +1,1043 @@
+{{- include "bcceCommon.assertRemovedValues" . -}}
+{{- /* BCCE-6027: image.tag guard moved to bcceCommon.imageTag (accepts global.imageTag too). */ -}}
+{{- /*
+  BCCE-6029: ONE database guard, no longer inverted by installMode. Both modes
+  route the connection through bcceCommon.db.*, so both are checked by the same
+  call — cp validates the injected DBCONFIG, standalone validates
+  global.database.{url,driver,username,password}. The four per-chart `required`
+  calls this replaces went with the chart-level database.* tier; a values file
+  still carrying one of those keys gets a named error from
+  bcceCommon.assertRemovedValues (line 1) rather than silence.
+
+  Still a template guard rather than a schema `required` (D13): JSON Schema
+  cannot branch on installMode, and in cp mode the operator supplies nothing at
+  all — the orchestrator does.
+*/ -}}
+{{- include "bcceCommon.db.assertComplete" . -}}
+{{- /*
+  BCCE-5706: same early-render-failure pattern as bcceCommon.db.assertComplete above, for the
+  Search connection — unlike the database guard, search is OPTIONAL in both modes, so this
+  only ever fails for a genuinely-broken/partial configuration (an attached CP Search
+  Resource missing a required field, an OpenSearch-typed one, or a half-configured mTLS
+  setup), never for "no search configured at all".
+*/ -}}
+{{- include "bcceCommon.search.assertComplete" . -}}
+{{- /*
+  Effective protocol/supplements lists: a non-empty per-service .Values list
+  overrides; otherwise inherit the umbrella's global.protocols/global.supplements
+  (configure once at the global level). Empty on both => nothing mounted.
+*/ -}}
+{{- $global := .Values.global | default dict -}}
+{{- $protocols := .Values.protocols | default $global.protocols | default list -}}
+{{- $supplements := .Values.supplements | default $global.supplements | default list -}}
+{{- /* BCCE-5896: one args dict per artifact kind — the helpers split so protocols and
+     supplements can be delivered independently.
+     BCCE-6323: the two init-container blocks are NO LONGER emitted together. Supplements go
+     FIRST, because check-db-connectivity reads its JDBC driver out of that mount and init
+     containers run in order; protocols keep their old position. Each helper is included ONCE,
+     here, and the variable is consumed at its own call site below — see the ARTIFACT DELIVERY
+     HELPERS header in bcce-common/_helpers.tpl, which this change rewrote. */ -}}
+{{- $protocolArgs := dict "ctx" . "protocols" $protocols -}}
+{{- $supplementArgs := dict "ctx" . "supplements" $supplements -}}
+{{- $protocolInit := include "bcceCommon.protocolInitContainers" $protocolArgs -}}
+{{- $supplementInit := include "bcceCommon.supplementInitContainers" $supplementArgs -}}
+{{- /* BCCE-6375: ONE gate for the main container's read-only root filesystem and the emptyDirs
+     that make it workable -- the securityContext, the volumeMounts and the volumes below all read
+     this, so the three can never disagree. cp mode only: a standalone image is built by the vendor
+     build-images.sh with its protocols baked into plugins/ and config/, which an emptyDir would
+     hide -- and PlatformInit.deactivatePlugins would then deregister every hidden protocol from
+     the config store. The cp image ships nothing in any of those paths. */ -}}
+{{- $readOnlyRoot := eq (include "bcceCommon.installMode" .) "cp" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bcce-cms.fullname" . }}
+  namespace: {{ include "bcce-cms.namespace" . }}
+  labels:
+    {{- include "bcce-cms.labels" . | nindent 4 }}
+  {{- with (include "bcceCommon.mergeAnnotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "bcce-cms.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bcce-cms.selectorLabels" . | nindent 8 }}
+        {{- include "bcceCommon.podLabels" . | nindent 8 }}
+        {{- /*
+          [BCCE-5697 / W5] THIS IS A LIVE podSelector, NOT A CONVENTION. On a Data Plane with
+          networkPolicy.create=true, dp-configure-namespace ships `deny-all` --
+          `podSelector: {}` (every pod in the namespace), policyTypes [Ingress, Egress], and
+          BOTH rule lists empty, i.e. a full default deny in both directions. Its companion
+          policy `kubernetes-api` selects on exactly this label and is what grants egress to
+          `component: kube-apiserver` plus the node CIDR. W7b makes CMS call the Kubernetes
+          API for the first time in BCCE's history, so without this label that call has
+          nowhere to go.
+
+          ⚠ NO LOCAL TEST CAN CATCH ITS ABSENCE. The kind DP namespaces carry no
+          NetworkPolicies at all, so CMS works perfectly here and fails only on a real DP --
+          and it fails as a CONNECTION TIMEOUT, because the packets are DROPPED rather than
+          refused. That presents as a broken credential or a flaky network, not as a policy
+          decision, which is the most expensive possible way to learn this.
+
+          Rendered in both modes: the label is inert where no NetworkPolicy selects it, and
+          gating it on cp would only add a way for the cp arm to lose it.
+        */}}
+        networking.platform.tibco.com/kubernetes-api: enable
+      annotations:
+        checksum/config: {{ include "bcce-cms.checksumConfig" . }}
+        checksum/secret-credentials: {{ include "bcce-cms.checksumSecretCredentials" . }}
+        checksum/secret-log4j2: {{ include "bcce-cms.checksumSecretLog4j2" . }}
+        checksum/secret-customized: {{ include "bcce-cms.checksumSecretCustomized" . }}
+        checksum/secret-encryption-key: {{ include "bcce-cms.checksumSecretEncryptionKey" . }}
+        {{- if ne (include "bcceCommon.search.isRdbms" .) "true" }}
+        checksum/secret-elasticsearch: {{ include "bcce-cms.checksumSecretElasticsearch" . }}
+        {{- end }}
+        {{- /* BCCE-6140 (design §5.3) — only meaningful in create mode; the reference mode
+               (an operator-supplied, out-of-band Secret) has nothing here to checksum, same
+               as the elasticsearch-mtls volume never had one. */}}
+        {{- if and .Values.secrets.searchCert.create (ne (include "bcceCommon.search.isRdbms" .) "true") }}
+        checksum/secret-search-cert: {{ include "bcce-cms.checksumSecretSearchCert" . }}
+        {{- end }}
+        {{- /* BCCE-5972: rolls the pod when only the fluent-bit config body changes — fluent-bit
+               does not watch its config file, so without this a ConfigMap-only upgrade would
+               leave the sidecar serving the old config. Gated with the sidecar, so the gate-off
+               render is untouched. */}}
+        {{- if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}
+        checksum/configmap-fluentbit: {{ include "bcce-cms.checksumConfigMapFluentbit" . }}
+        {{- end }}
+        {{- with (include "bcceCommon.restartAnnotation" .) }}{{- . | nindent 8 }}{{- end }}
+    spec:
+      {{- with include "bcceCommon.imagePullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "bcce-cms.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      
+      initContainers:
+        {{- /*
+          BCCE-6323: supplements FIRST -- check-db-connectivity below reads its JDBC driver out
+          of this mount, and the helper image no longer bundles one. Init containers run in
+          order, so delivery emitted last (where it used to be, beside the protocol block)
+          could never be seen by the probes. Ahead of db-ca-truststore as well: that container
+          runs the SERVICE image and needs no driver, so "deliver, then check" costs nothing
+          and reads as one rule instead of two.
+          Empty in imageVolume mode -- there the payload is a volumes[].image entry and there is
+          nothing to order. Real in initContainer and artifactManager, which is where CP lives.
+        */}}
+        {{- with (trim $supplementInit) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- /*
+          BCCE-6142 — builds the augmented cacerts that everything downstream verifies the
+          database server certificate against. It must precede the connectivity probe below,
+          and that order is load-bearing: the probe connects with the URL this chart rendered,
+          so at tier 3 (or any Oracle TLS, BCCE-4742) it needs this store before it runs. Gated
+          on bcceCommon.db.tlsVerify; renders nothing otherwise (non-Oracle tier 1/2 unchanged).
+          (BCCE-6323 moved the supplement block ahead of this one, so this is no longer the
+          FIRST container in the list as a prior revision of this comment said. The two are
+          independent — the truststore container runs the SERVICE image and needs no JDBC
+          driver — so only the ordinal changed, not the requirement.)
+        */}}
+        {{- with (include "bcceCommon.db.trustStoreInitContainer" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        # Check database connectivity first
+        {{- if .Values.initContainers.checkDbConnectivity.enabled }}
+        - name: check-db-connectivity
+          image: {{ include "bcceCommon.helperUtilityImage" . }}
+          imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+          {{- /*
+            BCCE-5906, extended to both modes by BCCE-6029: the connection details
+            come from the umbrella's DB ConfigMap + Secret whatever the mode.
+            DatabaseChecker reads plain DATABASE_URL / DATABASE_USERNAME /
+            DATABASE_PASSWORD env (DatabaseChecker.java:30-32), which is exactly
+            what those two objects publish — so envFrom is a drop-in and needs no
+            image change. It also takes the password out of the Deployment spec,
+            where anyone with `get deployment` could read it; standalone gets that
+            for free now instead of inlining the credential here.
+          */}}
+          envFrom:
+            - configMapRef:
+                name: {{ include "bcceCommon.db.configMapName" . }}
+            - secretRef:
+                name: {{ include "bcceCommon.db.secretName" . }}
+          env:
+          - name: CHECK_TYPE
+            value: "database"
+          - name: CONNECTION_TIMEOUT
+            value: {{ .Values.initContainers.checkDbConnectivity.timeout | quote }}
+          - name: RETRY_COUNT
+            value: {{ .Values.initContainers.checkDbConnectivity.retries | quote }}
+          {{- /* BCCE-6323 (AC 5): the mode decides which remedy the no-driver diagnostic prints.
+                 Read from the EXISTING bcceCommon.installMode -- no new define, so the G1
+                 contract and its floor are untouched. */}}
+          - name: BCCE_INSTALL_MODE
+            value: {{ include "bcceCommon.installMode" . | quote }}
+          {{- /* BCCE-6142: the probe uses the SAME URL as the app, so when tlsVerify is on it must
+                 verify against the SAME truststore -- see bcceCommon.db.trustStoreProbeEnv. */}}
+          {{- with (include "bcceCommon.db.trustStoreProbeEnv" .) }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          {{- with .Values.initContainers.checkDbConnectivity.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- /* BCCE-6323: the truststore mount and the supplement mounts, joined -- the key is
+                 emitted when EITHER is non-empty. Before this ticket it was emitted only under
+                 the truststore `with`, so a tier-1/tier-2 probe had no volumeMounts at all and
+                 could not see the driver bundle. bcceCommon.supplementVolumeMounts already emits
+                 readOnly: true and the right subPath per mode, which is exactly what a probe
+                 needs; reusing it adds no define. */}}
+          {{- $probeMounts := include "bcceCommon.joinBlocks" (list
+                (trim (include "bcceCommon.db.trustStoreVolumeMount" .))
+                (trim (include "bcceCommon.supplementVolumeMounts" $supplementArgs))) }}
+          {{- /* BCCE-6375: init-tmp at /tmp comes first and unconditionally -- the root filesystem
+                 is read-only, and bcce-helper-utility.sh unpacks the JDBC drivers into
+                 /tmp/bcce-drivers (BCCE_DRIVER_SCRATCH's default). */}}
+          volumeMounts:
+            - name: init-tmp
+              mountPath: /tmp
+          {{- with $probeMounts }}
+            {{- . | nindent 12 }}
+          {{- end }}
+          {{- /*
+            BCCE-6027 (P1-T19): hardening only, no identity. allowPrivilegeEscalation,
+            capabilities and readOnlyRootFilesystem are container-ONLY fields -- a pod
+            cannot express them and they are not inherited, so every container must
+            carry them explicitly or it simply does not have them. Identity is
+            deliberately absent: this pod is 1100/2000 and bcce-helper-utility is
+            1100:2000, so inheritance already yields the right uid and restating it
+            would only create a second place for the two to drift apart.
+          */}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+        {{- end }}
+        {{- /*
+          Search (Elasticsearch/OpenSearch) connectivity check — PORTED FROM 1.7.x,
+          where it lived on auditsafe-ds. 1.8.0 folded AuditSafe DS into bcce-cms, so
+          the check follows it: CMS loads elasticsearch.properties itself and its audit
+          path is dead without a reachable search engine.
+
+          Every connection field is read by configMapKeyRef from the CMS configmap,
+          which ALREADY publishes exactly the keys the 1.7.x version used — search_type,
+          elasticsearch_schema, elasticsearch_host, elasticsearch_port and
+          opensearch_ssl_host_verification (configmap.yaml). So there is one source
+          of truth and no second place to keep in step. (1.7.x passed SSL_VERIFY inline;
+          reading it from the configmap here removes that divergence.)
+
+          USERNAME/PASSWORD now come via secretKeyRef (BCCE-5921), same as
+          check-db-connectivity, so they are not readable with `get deployment`.
+          A PRIOR revision of this comment documented these as deliberately-inline,
+          "to move to a secret when the AuditSafe CP Resource lands" — that deferral
+          is REVERSED here: BCCE-5921 is a live, actively-tracked High defect, and
+          adding two discrete keys to the existing elasticsearch Secret
+          (secret-elasticsearch.yaml) is cheap enough to do now rather than wait for
+          Phase 4's CP resource wiring.
+
+          SEARCH_API_KEY_ID/SEARCH_API_KEY (BCCE-6043, R10-7) exist for the same reason,
+          same secretKeyRef mechanism, one layer later: an operator adopting
+          authMode=apiKey blanks USERNAME/PASSWORD, and without these two keys the probe
+          would go out unauthenticated against a now API-Key-only ES9, get a 401, exhaust
+          its retries, and CrashLoopBackOff CMS before the main container — which would
+          otherwise authenticate correctly — ever starts. SearchChecker.java prefers these
+          over USERNAME/PASSWORD when both are present.
+        */}}
+        {{- /*
+          BCCE-5706 (2026-09-09) — gated on search being CONFIGURED, not merely on the
+          feature flag. `enabled` defaults true and knows nothing about whether a Search
+          Resource was attached, so in cp mode with none attached SEARCH_HOST resolved to
+          "" and SearchChecker aborted with "Missing required parameter: SEARCH_HOST"
+          BEFORE the main container ever started — bricking an instance whose own recipe
+          declares search OPTIONAL. MEASURED on a live DP, not inferred.
+
+          SCOPED TO CP MODE ONLY, by decision (2026-09-10) — and yes, this ticket removed
+          nine installMode behavioural branches, so it owes an explanation.
+
+          The rule is mode-agnostic: "run the probe iff search is EXPECTED". What differs
+          is who gets to declare that, and the two modes genuinely disagree:
+
+            cp         — the capability manifest declares SEARCHCONFIG "required": false
+                         and the 1.8.0 recipe says search connectivity is OPTIONAL. An
+                         instance with no Search Resource is a legitimate, supported
+                         state the CP explicitly permits. Failing init there breaks a
+                         published contract.
+            standalone — values.yaml declares global.search.host required at runtime.
+                         There is no optional-search concept. A blank host is operator
+                         error and this probe is the ONLY thing that surfaces it, which
+                         is exactly what the values.yaml comment argues for.
+
+          So this reads the mode to decide WHOSE contract applies, not to give cp
+          different behaviour for its own sake. Narrow it further at your peril; widening
+          it back to both modes silently removes standalone's only blank-host signal and
+          changes a shipped default.
+
+          Deliberately NOT shouldCreateSearchConfigMap: that helper answers "should the
+          ConfigMap exist", which is true in standalone whenever host is set, and reusing
+          it here would couple this decision to an unrelated one.
+        */}}
+        {{- /* BCCE-6370: never in rdbms mode — there is no search engine to probe (and the
+               probe's own inputs, the ES ConfigMap keys and Secret, are not rendered). */}}
+        {{- if and .Values.initContainers.checkSearchConnectivity.enabled
+                  (ne (include "bcceCommon.search.isRdbms" .) "true")
+                  (or (ne (include "bcceCommon.installMode" .) "cp")
+                      (eq (include "bcceCommon.search.present" .) "true")) }}
+        - name: check-search-connectivity
+          image: {{ include "bcceCommon.helperUtilityImage" . }}
+          imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+          env:
+          - name: CHECK_TYPE
+            value: "search"
+          - name: SEARCH_TYPE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "bcce-cms.fullname" . }}-configmap
+                key: search_type
+          - name: SEARCH_SCHEMA
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "bcce-cms.fullname" . }}-configmap
+                key: elasticsearch_schema
+          - name: SEARCH_HOST
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "bcce-cms.fullname" . }}-configmap
+                key: elasticsearch_host
+          - name: SEARCH_PORT
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "bcce-cms.fullname" . }}-configmap
+                key: elasticsearch_port
+          - name: SSL_VERIFY
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "bcce-cms.fullname" . }}-configmap
+                key: opensearch_ssl_host_verification
+          {{- /*
+            BCCE-5706 (C14, 2026-09-09) — basic-auth credentials are a Secret REFERENCE in cp,
+            exactly like the API key. CP's `basicAuthKey` field names the Secret; the CP PRD
+            (§Basic Auth Secret format) fixes the two keys inside it as `username`/`password`,
+            so those are hard-coded here rather than resolved from a second CP field that does
+            not exist. Standalone keeps routing through bcce-cms's own Secret unchanged.
+
+            Gated on search.present as well as the mode: without an attached Search Resource
+            basicAuthSecretName resolves to "" and this would emit an invalid secretKeyRef —
+            the same G5 defect fixed for SEARCH_API_KEY_ENCODED below.
+          */}}
+          {{- if and (eq (include "bcceCommon.installMode" .) "cp") (eq (include "bcceCommon.search.present" .) "true") (eq (include "bcceCommon.search.authMode" .) "basic") }}
+          - name: SEARCH_USERNAME
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcceCommon.search.basicAuthSecretName" . }}
+                key: username
+          - name: SEARCH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcceCommon.search.basicAuthSecretName" . }}
+                key: password
+          {{- else }}
+          - name: SEARCH_USERNAME
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcce-cms.elasticsearchSecretName" . }}
+                key: SEARCH_USERNAME
+          - name: SEARCH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcce-cms.elasticsearchSecretName" . }}
+                key: SEARCH_PASSWORD
+          {{- end }}
+          - name: SEARCH_API_KEY_ID
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcce-cms.elasticsearchSecretName" . }}
+                key: SEARCH_API_KEY_ID
+          - name: SEARCH_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcce-cms.elasticsearchSecretName" . }}
+                key: SEARCH_API_KEY
+          {{- /*
+            BCCE-5706 (design §3.1/§3.6, R7-B1) — MODE-BRANCHED, mirroring the main
+            container's own cp-mode apiKeyEncoded entry below exactly. Revision 9's first cut
+            of this fix routed BOTH modes through the standalone-shaped
+            bcce-cms.searchApiKeyEncoded helper, which renders BLANK in cp mode — the exact
+            mode this fix exists for, since bcceCommon.search.apiKeyEncoded is deliberately
+            always blank in cp mode (that credential is a Secret REFERENCE in cp, not a
+            resolvable value). Standalone routes through bcce-cms's own Secret exactly like
+            SEARCH_API_KEY_ID/SEARCH_API_KEY above; cp mode points directly at the CP Search
+            Resource's own named Secret, bypassing bcce-cms's Secret entirely, same as the
+            main container.
+          */}}
+          {{- /*
+            BCCE-5706 (C10/G5, 2026-09-09) — ALSO GATED ON search.present, not on the mode alone.
+            assertComplete is gated on presence but this branch was not, so cp mode with NO Search
+            Resource attached resolved both apiKeySecretName and apiKeySecretKey to "" and emitted
+            `secretKeyRef: {name: "", key: ""}`. MEASURED: helm renders that happily and the API
+            server then rejects the Deployment ("Invalid value" / "Required value"). A search
+            connection is OPTIONAL in cp, so this broke every provision that simply did not want
+            one. Falls through to the standalone arm when absent, which is correct — with no CP
+            resource there is no reference to follow.
+
+            ALSO GATED ON authMode, for the same reason one level down: with authType=basic the
+            CP sends apiKeySecretName/apiKeySecretKey as EXPLICIT NULLS (measured on the live
+            es9-basic resource), so presence alone still produced an empty secretKeyRef — the
+            identical defect, just reached by the other auth mode. Basic-auth instances take the
+            standalone arm here: the env var stays defined for SearchChecker, resolving to the
+            blank value in bcce-cms's own Secret, which is exactly what "not using apiKey" means.
+          */}}
+          {{- if and (eq (include "bcceCommon.installMode" .) "cp") (eq (include "bcceCommon.search.present" .) "true") (eq (include "bcceCommon.search.authMode" .) "apiKey") }}
+          - name: SEARCH_API_KEY_ENCODED
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcceCommon.search.apiKeySecretName" . }}
+                key: {{ include "bcceCommon.search.apiKeySecretKey" . }}
+          {{- else }}
+          - name: SEARCH_API_KEY_ENCODED
+            valueFrom:
+              secretKeyRef:
+                name: {{ include "bcce-cms.elasticsearchSecretName" . }}
+                key: SEARCH_API_KEY_ENCODED
+          {{- end }}
+          - name: CONNECTION_TIMEOUT
+            value: {{ .Values.initContainers.checkSearchConnectivity.timeout | quote }}
+          - name: RETRY_COUNT
+            value: {{ .Values.initContainers.checkSearchConnectivity.retries | quote }}
+          {{- /*
+            BCCE-5706 follow-up — SearchChecker.java had no mTLS support at all (it only ever
+            built an SSLContext for trust, never loaded a client cert), so with the server
+            side requiring one this probe fails with "certificate_required" before CMS's own
+            ElasticSearchClient (which DOES support mTLS) ever gets a chance to run. Same gate
+            and same volume as the main container's searchMtls mount below.
+          */}}
+          - name: SEARCH_MTLS_ENABLED
+            value: {{ include "bcce-cms.searchMtlsEnabled" . | quote }}
+          - name: SEARCH_MTLS_DIR
+            value: {{ .Values.volumeMounts.searchMtls.mountPath | quote }}
+          {{- with .Values.initContainers.checkSearchConnectivity.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- /* BCCE-6140 (design §5.3) — same create-mode-aware resolver the main container's
+                 mount below uses, so probe and app never disagree about whether search-mtls
+                 is mounted (§5.1's invariant). */}}
+          {{- /* BCCE-6375: init-tmp at /tmp first and unconditionally (read-only root, JVM temp). */}}
+          volumeMounts:
+            - name: init-tmp
+              mountPath: /tmp
+          {{- if or (eq (include "bcce-cms.searchMtlsEnabled" .) "true") (include "bcce-cms.searchCaCertSecretKey" .) }}
+            - name: {{ .Values.volumeMounts.searchMtls.name }}
+              mountPath: {{ .Values.volumeMounts.searchMtls.mountPath }}
+              readOnly: {{ .Values.volumeMounts.searchMtls.readOnly }}
+          {{- end }}
+          {{- /* BCCE-6027 (P1-T19): hardening only, no identity -- see check-db-connectivity above. */}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+        {{- end }}
+        {{- /* BCCE-6323: PROTOCOLS ONLY -- the supplement twin moved to the top of this list,
+               ahead of the DB probe that consumes it. Nothing here depends on an init container,
+               so protocols keep their position and their rendered output is unchanged. */}}
+        {{- with (trim $protocolInit) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+
+      containers:
+        - name: {{ .Chart.Name }}
+          {{- /* BCCE-6375: in cp mode readOnlyRootFilesystem is forced true, whatever the values say;
+                 standalone renders securityContext exactly as given. See $readOnlyRoot at the top. */}}
+          {{- $securityContext := deepCopy .Values.securityContext }}
+          {{- if $readOnlyRoot }}
+          {{- $_ := set $securityContext "readOnlyRootFilesystem" true }}
+          {{- end }}
+          securityContext:
+            {{- toYaml $securityContext | nindent 12 }}
+          image: {{ include "bcceCommon.image" . }}
+          imagePullPolicy: {{ include "bcceCommon.imagePullPolicy" (dict "ctx" .) }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.targetPort }}
+              protocol: TCP
+          
+          {{- if .Values.healthcheck.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.healthcheck.liveness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.healthcheck.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.healthcheck.readiness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.healthcheck.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.readiness.failureThreshold }}
+          {{- end }}
+          
+          # Load all ConfigMap values as environment variables
+          envFrom:
+            - configMapRef:
+                name: {{ include "bcce-cms.fullname" . }}-configmap
+          
+          env:
+            {{- /*
+              BCCE-5906 (decision D4), unconditional since BCCE-6029. The umbrella
+              owns canonical key names (DATABASE_*); each service maps them to the
+              property names its own code reads — here cms.datasource.*, which
+              CMSUtil pulls straight from the environment (cmsPropList,
+              CMSUtil.java:680-683 + :769). Dotted env var names are legal in k8s
+              and already relied on throughout this container.
+
+              url/driver could equally be left in this chart's own ConfigMap, but
+              routing all four through the umbrella objects keeps ONE source of
+              truth for the connection and matches how the init container is fed.
+              That is now the only source in either mode: the chart-level
+              database.* tier and the database.properties file are both gone.
+            */}}
+            - name: cms.datasource.url
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcceCommon.db.configMapName" . }}
+                  key: DATABASE_URL
+            - name: cms.datasource.driver
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcceCommon.db.configMapName" . }}
+                  key: DATABASE_DRIVER
+            - name: cms.datasource.username
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bcceCommon.db.secretName" . }}
+                  key: DATABASE_USERNAME
+            - name: cms.datasource.password
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bcceCommon.db.secretName" . }}
+                  key: DATABASE_PASSWORD
+            # File path configuration
+            {{- /*
+              BCCE-6029 retired the database.properties env/file/volume/Secret in
+              BOTH modes. CMSUtil loads that file and then UNCONDITIONALLY
+              overrides cms.datasource.username/password from it
+              (CMSUtil.java:841-846), so a pod holding both the file and the env
+              silently used the file — which is exactly how a per-chart credential
+              could outrank the shared one. Not emitting the path is what keeps the
+              env above authoritative.
+            */}}
+            - name: bcce.edi.config.dir
+              value: "/usr/bcce-cms/config"
+            - name: bcce.plugins.home
+              value: "/usr/bcce-cms/plugins"
+            - name: bcce.intercomp.settings.export.dir
+              value: "/usr/bcce-cms/ici"
+            - name: log4j2.configurationFile
+              value: "{{ .Values.volumeMounts.log4j2.mountPath }}/{{ .Values.secrets.log4j2.key }}"
+            {{- /* BCCE-4941 (R1/R2): the two global/per-service log-level switches. Resolution
+                   (per-service wins over global, INFO/ERROR if neither is set) lives in
+                   bcceCommon.logging.rootLevel/.frameworkLevel, shared by all eight services. */}}
+            - name: BCCE_LOG_LEVEL
+              value: {{ include "bcceCommon.logging.rootLevel" . | quote }}
+            - name: BCCE_FRAMEWORK_LOG_LEVEL
+              value: {{ include "bcceCommon.logging.frameworkLevel" . | quote }}
+            - name: credentials.file
+              value: "{{ .Values.volumeMounts.credentials.mountPath }}/{{ .Values.secrets.credentials.keys.config }}"
+            - name: customized.property.file
+              value: "{{ .Values.volumeMounts.customized.mountPath }}/{{ .Values.secrets.customized.keys.properties }}"
+            - name: bc.encryption.key.file
+              value: "{{ .Values.volumeMounts.encryptionKey.mountPath }}/{{ .Values.secrets.encryptionKey.keys.properties }}"
+            - name: java.io.tmpdir
+              value: "/tmp/"
+            {{- /* BCCE-6370: the ES credentials file is not mounted in rdbms mode, so neither path is emitted. */}}
+            {{- if ne (include "bcceCommon.search.isRdbms" .) "true" }}
+            - name: elasticsearch.properties
+              value: "{{ .Values.volumeMounts.elasticsearch.mountPath }}/{{ .Values.secrets.elasticsearch.keys.properties }}"
+            {{- /*
+              BCCE-6140 (design §6.2/§7.3) — search.properties dual-emitted alongside the
+              frozen elasticsearch.properties above, same reasoning as search.mtls.dir below:
+              this is a DIRECT env entry, not a ConfigMap key, so configmap.yaml's dual-emit
+              does not cover it, and CMSApplication.loadSearchEnvsProperty()'s two-name getenv()/
+              getProperty() lookup for the properties-FILE PATH would find nothing under the new
+              name without this.
+            */}}
+            - name: search.properties
+              value: "{{ .Values.volumeMounts.elasticsearch.mountPath }}/{{ .Values.secrets.elasticsearch.keys.properties }}"
+            {{- end }}
+            {{- /*
+              BCCE-5706 (design §3.1) — cp-mode ONLY. In standalone, apiKeyEncoded (if set)
+              already reaches the properties file above (search_api_key_encoded, via
+              bcce-cms.searchProperties) — no separate env entry needed there. In cp
+              mode the credential is a Secret REFERENCE, not a value Helm can write into the
+              properties file, so it is delivered as a discrete, dotted-name env entry
+              instead, identical in shape to cms.datasource.username/.password above and to
+              ElasticSearchConfig's other already-live env-binding paths. Helm never sees the
+              actual key material — resolved by the kubelet at pod start, not at render time.
+            */}}
+            {{- /*
+              BCCE-5706 (C10/G5, 2026-09-09) — gated on search.present as well as the mode, for
+              the same reason as the init container's copy above: without an attached Search
+              Resource both resolvers return "" and this emitted an invalid secretKeyRef that the
+              API server rejected. Unlike the init container there is no standalone arm to fall
+              through to — in standalone the value already reaches the properties file — so an
+              absent resource correctly emits nothing at all here.
+
+              Gated on authMode too: with authType=basic the CP sends the two apiKey fields as
+              explicit nulls, so presence alone still emitted an empty secretKeyRef. A basic-auth
+              instance needs no apiKey entry at all, so this correctly renders nothing for it —
+              that credential arrives through the username/password pair below instead.
+            */}}
+            {{- if and (eq (include "bcceCommon.installMode" .) "cp") (eq (include "bcceCommon.search.present" .) "true") (eq (include "bcceCommon.search.authMode" .) "apiKey") }}
+            - name: elasticsearch.api.key.encoded
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bcceCommon.search.apiKeySecretName" . }}
+                  key: {{ include "bcceCommon.search.apiKeySecretKey" . }}
+            {{- end }}
+            {{- /*
+              BCCE-5706 (2026-09-09) — the basic-auth twin of the apiKey entry above, and the
+              same defect class as this ticket's own `3b13e3980` ("apiKeyEncoded never reaching
+              Spring"). C14 wired basic credentials into the INIT container's
+              SEARCH_USERNAME/SEARCH_PASSWORD only, which feeds check-search-connectivity and
+              nothing else. MEASURED before this fix: with the live es9-basic resource the main
+              container received no search credential at all, so the probe authenticated,
+              passed, and CMS then started unauthenticated against the same cluster — a green
+              init container in front of a broken service.
+
+              Why an env entry and not the properties file: in cp the credential is a Secret
+              REFERENCE, so there is no value for Helm to write into elasticsearch.properties.
+              Identical reasoning, and identical shape, to elasticsearch.api.key.encoded above.
+
+              PREFIX IS ALWAYS `elasticsearch.`, FOR BOTH ENGINES — verified, not assumed.
+              CMS/opensearch/OpenSearchConfig.java binds ${elasticsearch.username:} /
+              ${elasticsearch.password:}, exactly as ElasticSearchConfig does. (Historical note,
+              BCCE-6140: nothing in the tree ever bound any ${opensearch.*} property either —
+              loadSearchEnvsProperty's dead `opensearch` loop iteration, which used to set system
+              properties no consumer read, is deleted in P3, not merely dead code any more.) So
+              the hardcoded `elasticsearch.` prefix on the apiKey entry above is correct rather
+              than latently engine-specific, and these two must match it — do not "fix" either
+              into an opensearch-prefixed name.
+
+              BCCE-6140 (design §2.1/§7.3, P3) — these three env entries are DELIBERATELY LEFT at
+              their old elasticsearch.* dotted name, unlike search.mtls.dir/search.properties
+              above. Reason: ElasticSearchConfig/OpenSearchConfig now bind
+              ${search.username:${elasticsearch.username:}} (etc.) via Spring @Value — Spring's
+              SystemEnvironmentPropertySource resolves a dotted env-var name by an exact-string
+              match first, so this env entry already satisfies the alias's INNER placeholder
+              without being renamed. mtls.dir/properties needed a literal search.* twin instead
+              because SearchSslSupport/CMSApplication read them via System.getenv() directly,
+              bypassing Spring's Environment (and therefore the alias) entirely — see §6.2.
+
+              Standalone deliberately renders nothing here: there the credential is a plain
+              value that already reaches elasticsearch.properties (or, since P3, search.properties
+              — both point at the same Secret key, §7.3) via bcce-cms.searchProperties, and
+              loadSearchEnvsProperty lifts it to the search.* system property. Emitting an env
+              entry too would add a second, LOWER-precedence source of one setting (Spring ranks
+              systemProperties above systemEnvironment) — harmless while they agree, silently
+              confusing the moment they drift.
+            */}}
+            {{- if and (eq (include "bcceCommon.installMode" .) "cp") (eq (include "bcceCommon.search.present" .) "true") (eq (include "bcceCommon.search.authMode" .) "basic") }}
+            - name: elasticsearch.username
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bcceCommon.search.basicAuthSecretName" . }}
+                  key: username
+            - name: elasticsearch.password
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bcceCommon.search.basicAuthSecretName" . }}
+                  key: password
+            {{- end }}
+            {{- /*
+              BCCE-5706 (design §3.3) — the mTLS cert material's mount directory, gated
+              identically to the volume/volumeMount below. Java reads ca.crt/client.key/
+              client.crt as fixed filenames relative to this directory — no @Value binding
+              for the PEM content itself, only this one path.
+              BCCE-6140 (design §6.2/§7.2 N7) — `search.mtls.dir` dual-emitted alongside the
+              frozen `elasticsearch.mtls.dir`: this is a DIRECT env entry, not a ConfigMap key,
+              so configmap.yaml's dual-emit (P3) does not cover it, and SearchSslSupport's
+              two-name getenv() lookup would find nothing under the new name without this.
+            */}}
+            {{- if or (eq (include "bcce-cms.searchMtlsEnabled" .) "true") (include "bcce-cms.searchCaCertSecretKey" .) }}
+            - name: elasticsearch.mtls.dir
+              value: "{{ .Values.volumeMounts.searchMtls.mountPath }}"
+            - name: search.mtls.dir
+              value: "{{ .Values.volumeMounts.searchMtls.mountPath }}"
+            {{- end }}
+            {{- if .Values.cms.asRedirectUrl }}
+            - name: as.redirect.url
+              value: {{ .Values.cms.asRedirectUrl | quote }}
+            {{- end }}
+            {{- if .Values.cms.pmpRedirectUrl }}
+            - name: pmp.redirect.url
+              value: {{ .Values.cms.pmpRedirectUrl | quote }}
+            {{- end }}
+            {{- /*
+              TCMCE-438: CMS is the SECOND consumer of fsrest, alongside bcce-is.
+
+              PMP's Self-Validation Tool posts a document to CMS, and CMS forwards it to
+              ForesightREST for validation (TCMSelfValidationServiceImpl). CMS reads the
+              target from `fsRestProperties.server.baseUrl` -- the SAME property name
+              bcce-is uses -- via @Value("${fsRestProperties.server.baseUrl:}"), whose
+              EMPTY default is deliberate (TCMCE-284 B3): a missing key must not crash CMS
+              startup when fsrest is not deployed, so the client is left null and validate
+              returns a clean SERVICE_UNAVAILABLE instead.
+
+              Nothing ever supplied that value. CMS's properties.ini is `classpath:` --
+              baked into bcce-cms.jar, not operator-editable -- and carries no
+              fsRestProperties.* key, and this chart injected no fsrest env. So the URL was
+              unconditionally blank in EVERY helm install and the tool could never work,
+              even with fsrest Running. That is the defect; the Java side needed no change.
+
+              Derivation is IS's line-for-line, on purpose: same property name, same
+              siblingFullname helper, same literal 8080 (a subchart cannot read a sibling's
+              .Values.service.port; it matches charts/fsrest's service.port default).
+
+              NOT gated on fsrest being enabled -- a subchart cannot see a sibling's
+              .Values.fsrest.enabled, and inventing a global to carry it was rejected
+              (user, 2026-10-08) in favour of keeping the two consumers of this one
+              property identical. With fsrest disabled the call fails at connect time
+              rather than with the "not configured" message.
+
+              And that is the only behaviour: `default` treats "" as empty, so blanking
+              cms.fsRest.baseUrl substitutes the derived URL rather than clearing it
+              (sentinel-tested). The rendered env var is never empty, so CMS's TCMCE-284
+              null-client guard cannot be reached from a helm install at all -- it still
+              covers a non-helm run, where nothing sets the property. bcce-is has always
+              behaved this way too; keeping the two identical is the point.
+
+              DO NOT point this at bcce-cms:6070 -- see BCCE-6027 (05b2b6bb6) and the twin
+              comment in charts/bcce-is/templates/deployment.yaml. CMS does not serve
+              /ForesightREST; measured from inside the cluster, bcce-cms:6070 -> 403
+              (unmapped) and fsrest:8080 -> 400 (endpoint present). The cms:6070 addresses
+              in charts/fsrest are fsrest's CALLBACKS INTO CMS -- the opposite direction.
+            */}}
+            - name: fsRestProperties.server.baseUrl
+              value: {{ .Values.cms.fsRest.baseUrl | default (printf "http://%s.%s.svc.cluster.local:8080/ForesightREST" (include "bcceCommon.siblingFullname" (dict "context" . "chart" "fsrest")) (include "bcce-cms.namespace" .)) | quote }}
+            {{- /*
+              CP OIDC login (parallel env-driven path, cp mode only). These env vars
+              drive the Authorization Code flow against the CP IdM. Their values MUST
+              match the OIDC client the umbrella's pre-install Job registered
+              (templates/oauth2-client-jobs.yaml): the client_id/client_secret come from
+              the SAME output Secret, and the redirect/backchannel URIs are rebuilt from
+              the SAME <pathPrefix>/<instance>/as capability path the Job passed as -p,
+              so registration and consumption never drift. Standalone renders skip this.
+
+              [BCCE-6227] The Secret name is NOT re-derived here. This line used to read
+                  printf "%s-oauth2-client-credentials" (default .Release.Name $global.instanceName)
+              which is a SECOND derivation of a name the umbrella Job already derives, via a
+              DIFFERENT formula: the Job went through bcce.fullname, whose stock Helm
+              `contains` test appends "-bcce" only when the instance name does not already
+              contain it. The two therefore agreed for bcce01/bcce02 and disagreed for every
+              other instance name -- the Job wrote acme-bcce-oauth2-client-credentials, this
+              mounted acme-oauth2-client-credentials, and since the secretKeyRef below is not
+              `optional` the container never started (CreateContainerConfigError).
+              Producer and consumer now call the one bcceCommon helper.
+
+              NOTE: oauth2ClientRegistration.outputSecretName is an umbrella-level value and
+              a subchart cannot see it, so that override still bypasses this. Promote it to a
+              global if it is ever actually used.
+            */}}
+            {{- if eq (include "bcceCommon.installMode" .) "cp" }}
+            {{- $cp := $global.cp | default dict }}
+            {{- $cpRes := $cp.resources | default dict }}
+            {{- $gwHost := ($cpRes.gatewayapi | default dict).gatewayHostOrDomainName }}
+            {{- $ingFqdn := ($cpRes.ingress | default dict).fqdn }}
+            {{- $dpHost := printf "https://%s" (default $ingFqdn $gwHost) }}
+            {{- $asPath := printf "%s/as" (include "bcceCommon.capabilityInstancePath" .) }}
+            {{- $oauthSecret := include "bcceCommon.oauth2SecretName" . }}
+            - name: install_mode
+              value: "cp"
+            - name: OAUTH2_PROXY_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $oauthSecret }}
+                  key: clientId
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $oauthSecret }}
+                  key: clientSecret
+            - name: AUTHORIZATION_SERVER_URL
+              value: "https://{{ $cp.cpHostname }}"
+            - name: DATAPLANE_HOST
+              value: {{ $dpHost | quote }}
+            - name: PATH_PREFIX
+              value: {{ include "bcceCommon.capabilityPathPrefix" . | quote }}
+            - name: CP_OIDC_REDIRECT_URI
+              value: "{{ $dpHost }}{{ $asPath }}/oauth2/callback"
+            - name: CP_OIDC_BACKCHANNEL_LOGOUT_URI
+              value: "{{ $dpHost }}{{ $asPath }}/oauth2/backchannel-logout"
+            - name: CP_DOMAIN
+              value: {{ include "bcce.cp.domain" . }}
+            - name: DATAPLANE_ID
+              value: {{ $cp.dataplaneId | quote }}
+            - name: INSTANCE_ID
+              value: {{ $cp.instanceId | quote }}
+            {{- end }}
+
+            {{- /*
+              [BCCE-5697 / W5] Tier-1 identity. Seven keys, THE SAME SEVEN IN BOTH MODES,
+              with the CP-only pair rendered present-but-EMPTY on standalone so application
+              code branches on whether a variable is SET, never on whether it EXISTS.
+
+              CMS is the only consumer today and it needs two of them to do its job:
+              BCCE_INSTALL_MODE decides whether it attempts the GS-token Secret write at all
+              (it must do nothing on standalone, where the chart owns that object's content),
+              and BCCE_NAMESPACE tells it which namespace to write in. The Secret's NAME
+              arrives separately via BCCE_GS_TOKEN_SECRET below, because it is bcce-gs's name
+              and a sibling subchart cannot read bcce-gs's values -- see
+              bcceCommon.gsTokenSecretName.
+            */}}
+            {{- include "bcceCommon.instanceIdentityEnv" . | nindent 12 }}
+            {{- /*
+              The GS startup-token Secret bcce-cms writes into. Derived through the shared
+              helper, which since BCCE-5697/v3 is the ONLY derivation of that name: the
+              object itself (bcce/templates/secret-gs-token.yaml), bcce-gs's bcce-certs
+              volume, bcce-gs's GS_TOKEN_SECRET env and bcce-cms's Role resourceNames all
+              call it, so there is nothing left for this value to drift from.
+              (It used to compete with bcce-gs's own `bcce-gs.fullname`-config, held equal
+              by N5's two `fail`s on bcce-gs.nameOverride/fullnameOverride. Both the second
+              derivation and those `fail`s are gone -- see the note in
+              charts/bcce-gs/templates/deployment.yaml. G17's NAMEINV family is what asserts
+              the four sites still agree, with the overrides actually set.)
+              Rendered in BOTH modes -- CMS gates on BCCE_INSTALL_MODE, not on the presence
+              of this variable.
+            */}}
+            - name: BCCE_GS_TOKEN_SECRET
+              value: {{ include "bcceCommon.gsTokenSecretName" . | quote }}
+
+            {{- /*
+              BCCE-6142 — the JVM flags pointing at the augmented cacerts the init
+              container built. DELIBERATELY BEFORE renderEnvWithJavaTZ and deliberately
+              NOT part of it: the variable is BCCE_CMS_OPTS, which the launcher appends
+              AFTER JAVA_OPTS, so this chart's own `-Xms512m -Xmx1024m` survives
+              untouched. See bcceCommon.db.trustStoreJvmOpts.
+            */}}
+            {{- with (include "bcceCommon.db.trustStoreJvmOpts" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+
+            # Application configuration (env entries rendered with shared helper)
+            {{ include "bcceCommon.renderEnvWithJavaTZ" . | nindent 12 }}
+            {{- $tz := include "bcceCommon.effectiveTimezone" . | trim }}
+            {{- if ne $tz "" }}
+            - name: TZ
+              value: {{ $tz | quote }}
+            {{- end }}
+          
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          
+          volumeMounts:
+            {{- /* the API token CMS calls the kube-apiserver with (instance status and
+                   the gateway-token Secret). Both paths run only in cp, so this is cp-only, and
+                   its volume below carries the IDENTICAL gate. Never on the fluent-bit sidecar. */}}
+            {{- if eq (include "bcceCommon.installMode" .) "cp" }}
+            {{- include "bcceCommon.saToken.volumeMount" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.secrets.log4j2.create }}
+            - name: {{ .Values.volumeMounts.log4j2.name }}
+              mountPath: {{ .Values.volumeMounts.log4j2.mountPath }}
+              readOnly: {{ .Values.volumeMounts.log4j2.readOnly }}
+            {{- end }}
+            {{- if .Values.secrets.credentials.create }}
+            - name: {{ .Values.volumeMounts.credentials.name }}
+              mountPath: {{ .Values.volumeMounts.credentials.mountPath }}
+              readOnly: {{ .Values.volumeMounts.credentials.readOnly }}
+            {{- end }}
+            {{- if .Values.secrets.customized.create }}
+            - name: {{ .Values.volumeMounts.customized.name }}
+              mountPath: {{ .Values.volumeMounts.customized.mountPath }}
+              readOnly: {{ .Values.volumeMounts.customized.readOnly }}
+            {{- end }}
+            {{- if .Values.secrets.encryptionKey.create }}
+            - name: {{ .Values.volumeMounts.encryptionKey.name }}
+              mountPath: {{ .Values.volumeMounts.encryptionKey.mountPath }}
+              readOnly: {{ .Values.volumeMounts.encryptionKey.readOnly }}
+            {{- end }}
+            {{- if and (ne (include "bcceCommon.search.isRdbms" .) "true") (or .Values.secrets.elasticsearch.create .Values.secrets.elasticsearch.existingSecret) }}
+            - name: {{ .Values.volumeMounts.elasticsearch.name }}
+              mountPath: {{ .Values.volumeMounts.elasticsearch.mountPath }}
+              readOnly: {{ .Values.volumeMounts.elasticsearch.readOnly }}
+            {{- end }}
+            {{- /*
+              BCCE-5706 (design §3.3) — mTLS cert material (CA cert / client private key /
+              client cert), gated on either half of the four-state model being active.
+              BCCE-6140 (design §5.3, D7) — UNLIKE the elasticsearch mount above, this Secret
+              now has TWO supply modes (reference, unchanged; create, new) rather than one —
+              bcce-cms.searchCertSecretName/searchCaCertSecretKey/etc. below resolve to
+              whichever mode is active, so this gate and the volume block need no mode
+              branch of their own.
+            */}}
+            {{- if or (eq (include "bcce-cms.searchMtlsEnabled" .) "true") (include "bcce-cms.searchCaCertSecretKey" .) }}
+            - name: {{ .Values.volumeMounts.searchMtls.name }}
+              mountPath: {{ .Values.volumeMounts.searchMtls.mountPath }}
+              readOnly: {{ .Values.volumeMounts.searchMtls.readOnly }}
+            {{- end }}
+            {{- /* BCCE-6142: the augmented cacerts, read-only (gated on bcceCommon.db.tlsVerify: tier 3, or any Oracle TLS) */}}
+            {{- with (include "bcceCommon.db.trustStoreVolumeMount" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- printf "%s%s" (include "bcceCommon.protocolVolumeMounts" $protocolArgs) (include "bcceCommon.supplementVolumeMounts" $supplementArgs) | nindent 12 }}
+            {{- /* BCCE-6375: the root filesystem is read-only in cp mode; these are the only paths CMS
+                   writes there, measured on a running cp instance and traced through start.sh and
+                   bcce-artifacts-lib.sh. /tmp: Tomcat work dirs, JVM perf data, configuration
+                   import/export and the GS token export. data/. logs/: start.sh and the artifact
+                   ingest log. resources/: the staged copy of every delivered protocol and supplement.
+                   plugins/, prot/, ext/, config/: where the artifact install puts them. The cp image
+                   ships none of these with content -- the product version file lives beside plugins/,
+                   not in it (PlatformInit.resolveBCCEVersionFile) -- so plain emptyDirs hide nothing. */}}
+            {{- if $readOnlyRoot }}
+            - name: cms-tmp
+              mountPath: /tmp
+            - name: cms-data
+              mountPath: /usr/bcce-cms/data
+            - name: cms-logs
+              mountPath: /usr/bcce-cms/logs
+            - name: cms-resources
+              mountPath: /usr/bcce-cms/resources
+            - name: cms-plugins
+              mountPath: /usr/bcce-cms/plugins
+            - name: cms-prot
+              mountPath: /usr/bcce-cms/prot
+            - name: cms-ext
+              mountPath: /usr/bcce-cms/ext
+            - name: cms-config
+              mountPath: /usr/bcce-cms/config
+            {{- end }}
+            {{- /* BCCE-5687: shared log dir the fluent-bit sidecar tails (gated on global.logging.fluentbit.enabled, BCCE-6564) */}}
+            {{- with (include "bcceCommon.fluentbitAppLogMount" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+
+        {{- /* BCCE-5687: in-pod fluent-bit log shipper sidecar (gated) */}}
+        {{- with (include "bcceCommon.fluentbitSidecar" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      
+      volumes:
+        {{- /* see the cms container's volumeMounts; same cp-only gate. */}}
+        {{- if eq (include "bcceCommon.installMode" .) "cp" }}
+        {{- include "bcceCommon.saToken.volume" . | nindent 8 }}
+        {{- end }}
+        {{- /* BCCE-6375: /tmp for the init containers, whose root filesystems are read-only.
+               Kept apart from any /tmp the service container uses, so init leftovers never
+               reach the service. emptyDir: {} with no sizeLimit, as everywhere in the chart. */}}
+        - name: init-tmp
+          emptyDir: {}
+        {{- /* BCCE-6375: the main container's writable paths in cp mode -- see its volumeMounts.
+               No sizeLimit, as everywhere in the chart. cms-resources is the large one (a staged
+               copy of every delivered protocol, ~300 MB for ezcomm + pmp); those bytes used to sit
+               in the container's writable layer, which counts against the node the same way. */}}
+        {{- if $readOnlyRoot }}
+        - name: cms-tmp
+          emptyDir: {}
+        - name: cms-data
+          emptyDir: {}
+        - name: cms-logs
+          emptyDir: {}
+        - name: cms-resources
+          emptyDir: {}
+        - name: cms-plugins
+          emptyDir: {}
+        - name: cms-prot
+          emptyDir: {}
+        - name: cms-ext
+          emptyDir: {}
+        - name: cms-config
+          emptyDir: {}
+        {{- end }}
+        {{- if or .Values.secrets.log4j2.create .Values.secrets.log4j2.existingSecret }}
+        - name: {{ .Values.volumeMounts.log4j2.name }}
+          secret:
+            {{- /* BCCE-6564 D23: the pod picks its log4j2 Secret -- the -fluentbit twin (carries the /bcce-logs file appender) only with the switch on, the plain one otherwise. Both always render, so a toggle rewrites neither. existingSecret still wins. */}}
+            secretName: {{ .Values.secrets.log4j2.existingSecret | default (printf "%s-log4j2%s" (include "bcce-cms.fullname" .) (ternary "-fluentbit" "" (eq (include "bcceCommon.fluentbitEnabled" .) "true"))) }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- end }}
+        {{- if or .Values.secrets.credentials.create .Values.secrets.credentials.existingSecret }}
+        - name: {{ .Values.volumeMounts.credentials.name }}
+          secret:
+            secretName: {{ .Values.secrets.credentials.existingSecret | default (printf "%s-credentials" (include "bcce-cms.fullname" .)) }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- end }}
+        {{- if or .Values.secrets.customized.create .Values.secrets.customized.existingSecret }}
+        - name: {{ .Values.volumeMounts.customized.name }}
+          secret:
+            secretName: {{ .Values.secrets.customized.existingSecret | default (printf "%s-customized" (include "bcce-cms.fullname" .)) }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- end }}
+        {{- if or .Values.secrets.encryptionKey.create .Values.secrets.encryptionKey.existingSecret }}
+        - name: {{ .Values.volumeMounts.encryptionKey.name }}
+          secret:
+            secretName: {{ .Values.secrets.encryptionKey.existingSecret | default (printf "%s-encryption-key" (include "bcce-cms.fullname" .)) }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- end }}
+        {{- if and (ne (include "bcceCommon.search.isRdbms" .) "true") (or .Values.secrets.elasticsearch.create .Values.secrets.elasticsearch.existingSecret) }}
+        - name: {{ .Values.volumeMounts.elasticsearch.name }}
+          secret:
+            secretName: {{ include "bcce-cms.elasticsearchSecretName" . }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- end }}
+        {{- /*
+          BCCE-5706 (design §3.3, R2-N5) — the mTLS cert-material volume. `items:` is built
+          CONDITIONALLY, one entry per resolved key that is actually populated, never as a
+          fixed three-entry literal: a Kubernetes secret volume whose items: list names a key
+          absent from the Secret fails to populate the volume at all, which would break the
+          CA-only case (mtlsEnabled=false + a CA cert, §3.4's second table row) that this
+          design exists to support. Java reads the file content at these fixed local
+          filenames (ca.crt/client.key/client.crt) exactly as it would an env-var string —
+          only the input source changes, not the parsing strategy.
+          BCCE-6140 (design §5.3, D7) — secretName and the three keys below now resolve
+          through the create-mode-aware bcce-cms.search* wrappers, so this block is
+          unchanged whether the Secret came from --set-file (create mode) or already existed
+          (reference mode, unaffected).
+        */}}
+        {{- if or (eq (include "bcce-cms.searchMtlsEnabled" .) "true") (include "bcce-cms.searchCaCertSecretKey" .) }}
+        - name: {{ .Values.volumeMounts.searchMtls.name }}
+          secret:
+            secretName: {{ include "bcce-cms.searchCertSecretName" . }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+            items:
+              {{- if include "bcce-cms.searchCaCertSecretKey" . }}
+              - key: {{ include "bcce-cms.searchCaCertSecretKey" . }}
+                path: ca.crt
+              {{- end }}
+              {{- if include "bcce-cms.searchMtlsClientPrivateKeySecretKey" . }}
+              - key: {{ include "bcce-cms.searchMtlsClientPrivateKeySecretKey" . }}
+                path: client.key
+              {{- end }}
+              {{- if include "bcce-cms.searchMtlsClientCertSecretKey" . }}
+              - key: {{ include "bcce-cms.searchMtlsClientCertSecretKey" . }}
+                path: client.crt
+              {{- end }}
+        {{- end }}
+        {{- /* BCCE-6142: the CP's database CA Secret + the emptyDir the augmented cacerts
+               lives in (gated on bcceCommon.db.tlsVerify: tier 3, or any Oracle TLS) */}}
+        {{- with (include "bcceCommon.db.trustStoreVolumes" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- printf "%s%s" (include "bcceCommon.protocolVolumes" $protocolArgs) (include "bcceCommon.supplementVolumes" $supplementArgs) | nindent 8 }}
+        {{- /* BCCE-5687: shared emptyDir + fluent-bit config CM (gated) */}}
+        {{- with (include "bcceCommon.fluentbitVolumes" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      
+      # Pod placement (nodeSelector, affinity, tolerations) removed — managed by umbrella/cluster level

@@ -1,0 +1,27 @@
+{{- if .Values.configMaps.create }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bcce-is.configMapName" . }}
+  namespace: {{ include "bcce-is.namespace" . }}
+  labels:
+    {{- include "bcce-is.labels" . | nindent 4 }}
+data:
+  # Gateway database configuration
+  {{- /*
+    BCCE-5907 / BCCE-6029: the URL and driver come from the umbrella's DB
+    ConfigMap in BOTH modes, which the Deployment references directly on these
+    same property names. There is no chart-level database.url/driver left to copy
+    here, and a copy would only give the Deployment's configMapKeyRef a second
+    place to resolve against.
+  */}}
+  "gatewayProperties.server.prefix": "{{ .Values.gateway.prefix }}"
+  "gatewayProperties.server.installationName": "{{ .Values.gateway.installationName }}"
+  
+  # Hibernate database configuration
+  {{- /* BCCE-6029: driver_class and url are read from the umbrella's DB ConfigMap in both modes — see above. */}}
+  
+  # ForesightREST retry configuration
+  "fsRestProperties.retry.interval.duration": "{{ .Values.fsRest.retry.intervalDuration }}"
+  "fsRestProperties.retry.count": "{{ .Values.fsRest.retry.count }}"
+{{- end }}

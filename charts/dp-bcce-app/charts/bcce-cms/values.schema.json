@@ -1,0 +1,209 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BCCE CMS Helm Chart Values",
+  "type": "object",
+  "required": [
+    "image",
+    "secrets",
+    "service",
+    "resources"
+  ],
+  "properties": {
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1,
+      "title": "Pod Replica Count",
+      "description": "BCCE-5717 bounded this for the first time, to close a measured hole -- with no schema entry at all this chart rendered spec.replicas: -1 at rc=0, failing at ADMISSION on the data plane rather than at render. BCCE-5694 RAISED the floor from 0 to 1, and the reason is specific to this chart: bcce-cms is the service that SERVES the instance runtime endpoint. At zero replicas the Services & Health page has no runtime data about ANY service, not one missing row -- an observer cannot report its own absence. So this is the one subchart whose zero state has no legitimate meaning, and helm now rejects bcce-cms.replicaCount: 0 before any template runs. No payload, no table edit, no UI defect and no hand --set can produce a cms Deployment at zero. ⚠ This DOES give up BCCE-5717's deliberate separation of 'renderable' from 'offerable' for this chart alone (minimum: 0 closed the -1 hole while leaving the floor of 1 to the table); the separation is kept everywhere else and is worth giving up here. Second line of defence: web-server/update-rules/bcce-update-rules.js throws at module load if REPLICA_LIMITS['bcce-cms'] is not min: 1 / stoppable: false, so a violating table fails at deploy rather than at a customer's click. ⚠ Do not read the sibling bcce-is / bcce-gs floors of 0 as the same question: those are deferred-start services parked at zero on purpose (BCCE-5694), which is a phase decision, not a licence to stop the config store."
+    },
+    "restartedAt": {
+      "type": "string",
+      "title": "Restart nonce",
+      "description": "Server-stamped RFC-3339 timestamp. Changing it changes the pod template and rolls the Deployment; it configures nothing. Written only by the BCCE webserver's applyRestart (BCCE-5717)."
+    },
+    "externalHost": {
+      "type": "string",
+      "description": "Chart-level external host override. Takes precedence over global.externalHost."
+    },
+
+    "labels": {
+      "type": "object",
+      "description": "Chart-level labels, merged with global.labels by bcceCommon.objectLabels onto the metadata of every object this chart renders (never onto pod templates). Add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247).",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "annotations": {
+      "type": "object",
+      "description": "Chart-level annotations to merge with global annotations. Chart annotations win on key collision.",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+
+
+    "image": {
+      "type": "object",
+      "description": "Container image configuration",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "Container image repository",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "description": "Container image tag. Optional: leave unset to inherit global.imageTag. BCCE-6027 moved the non-empty check to bcceCommon.imageTag, which accepts either value and fails the render if neither is set — a schema cannot see the global tier."
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "description": "Kubernetes service configuration",
+      "required": ["port"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Service type",
+          "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
+        },
+        "port": {
+          "type": "integer",
+          "description": "Service port",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "targetPort": {
+          "type": "integer",
+          "description": "Target port",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "nodePort": {
+          "type": "integer",
+          "description": "Node port (for NodePort service type)",
+          "minimum": 30000,
+          "maximum": 32767
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Service annotations"
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "Resource limits and requests",
+      "required": ["limits", "requests"],
+      "properties": {
+        "limits": {
+          "type": "object",
+          "description": "Resource limits",
+          "required": ["cpu", "memory"],
+          "properties": {
+            "cpu": {
+              "type": "string",
+              "description": "CPU limit",
+              "pattern": "^[0-9]+m?$"
+            },
+            "memory": {
+              "type": "string",
+              "description": "Memory limit",
+              "pattern": "^[0-9]+[KMGTPE]i?$"
+            }
+          }
+        },
+        "requests": {
+          "type": "object",
+          "description": "Resource requests",
+          "required": ["cpu", "memory"],
+          "properties": {
+            "cpu": {
+              "type": "string",
+              "description": "CPU request",
+              "pattern": "^[0-9]+m?$"
+            },
+            "memory": {
+              "type": "string",
+              "description": "Memory request",
+              "pattern": "^[0-9]+[KMGTPE]i?$"
+            }
+          }
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "description": "Secrets configuration. The database entry was removed by BCCE-6029 along with the per-chart database.properties file it backed; the DB credential now comes from the umbrella's single Secret (global.database.{username,password} or global.database.existingSecret). `required` is empty rather than absent because every remaining entry is optional.",
+      "required": [],
+      "properties": {
+        "log4j2": {
+          "type": "object",
+          "description": "Log4j2 configuration secret"
+        },
+        "credentials": {
+          "type": "object",
+          "description": "Credentials secret"
+        },
+        "customized": {
+          "type": "object",
+          "description": "Customized properties secret"
+        },
+        "encryptionKey": {
+          "type": "object",
+          "description": "Encryption key secret"
+        },
+        "searchCert": {
+          "type": "object",
+          "description": "Search TLS certificate material, CREATE mode (BCCE-6140 design §5.3/D7). Standalone-only; retires the truststore entry that used to be here (JKS, removed by D1). See global.search.certSecretName/caCertSecretKey/etc. for the unaffected reference mode."
+        }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "description": "BCCE-4941: per-service log-level overrides. Empty string = inherit global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over the global switch.",
+      "properties": {
+        "rootLevel": {
+          "type": "string",
+          "description": "The Root logger / BCCE's own code. Effective default: INFO."
+        },
+        "frameworkLevel": {
+          "type": "string",
+          "description": "The FOUR controllable third-party loggers: org.springframework.transaction, org.springframework.orm.jpa, org.hibernate, org.hibernate.orm.connections.pooling. Effective default: ERROR. This chart pins only those four; its log4j2.xml has no Tomcat/JDK JUL loggers."
+        }
+      }
+    },
+    "volumeMounts": {
+      "type": "object",
+      "description": "Volume mounts configuration"
+    },
+
+    "podSecurityContext": {
+      "type": "object",
+      "description": "Pod security context"
+    },
+    "securityContext": {
+      "type": "object",
+      "description": "Container security context"
+    },
+    "healthcheck": {
+      "type": "object",
+      "description": "Health check configuration"
+    },
+    "serviceAccount": {
+      "type": "object",
+      "description": "Service account configuration"
+    },
+    "env": {
+      "type": "object",
+      "description": "Environment variables"
+    },
+    "javaOpts": {
+      "type": "string",
+      "description": "Java options to pass to the JVM (BCCE-6131). Consumed by bcceCommon.renderEnvWithJavaTZ."
+    },
+    "debug": {
+      "type": "boolean",
+      "description": "Enable debug mode"
+    }
+  }
+}

@@ -1,0 +1,33 @@
+TIBCO BCCE - Poller Server (PS) deployed successfully.
+
+Release: {{ .Release.Name }}
+Namespace: {{ include "bcce-ps.namespace" . }}
+
+Installation:
+  Prefix: {{ .Values.server.prefix }}
+  Name:   {{ .Values.server.installationName }}
+
+{{- /* BCCE-6029: there is no inline database.url in EITHER mode now — bcceCommon.db.url and
+       .driver resolve them from whichever source the mode selects. Only Database Type stays
+       gated: db.persistenceType is a cp-only DBCONFIG field with no standalone counterpart. */}}
+{{- if eq (include "bcceCommon.installMode" .) "cp" }}
+Database Type: {{ include "bcceCommon.db.persistenceType" . }}
+{{- end }}
+Database URL: {{ include "bcceCommon.db.url" . }}
+Driver:       {{ include "bcceCommon.db.driver" . }}
+
+CMS (TAS) URL: {{ .Values.tas.baseURL | default (printf "http://%s.%s.svc.cluster.local:6070/cms/v1" (include "bcceCommon.siblingFullname" (dict "context" . "chart" "bcce-cms")) (include "bcce-ps.namespace" .)) }}
+{{- if not .Values.tas.baseURL }}
+  (derived from bcce-cms's Service name; override with bcce-ps.tas.baseURL)
+{{- end }}
+{{- range .Values.env }}{{ if eq .name "tasProperties.server.baseURL" }}
+  ** WARNING: your values still set tasProperties.server.baseURL in bcce-ps.env.
+  ** That entry is obsolete as of BCCE-5965 and now renders the variable TWICE.
+  ** Remove it and set bcce-ps.tas.baseURL instead - see the chart's
+  ** documentation/OVERRIDABLE_VALUES.md, "Upgrading from a release that overrode env".
+{{- end }}{{ end }}
+
+Pod status:
+  kubectl get pods -l app.kubernetes.io/name={{ include "bcce-ps.name" . }} -n {{ include "bcce-ps.namespace" . }}
+  kubectl describe pod -l app.kubernetes.io/name={{ include "bcce-ps.name" . }} -n {{ include "bcce-ps.namespace" . }}
+  kubectl logs -l app.kubernetes.io/name={{ include "bcce-ps.name" . }} -n {{ include "bcce-ps.namespace" . }} -f

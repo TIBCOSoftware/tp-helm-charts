@@ -1,0 +1,1036 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BCCE Umbrella Helm Chart Values",
+  "description": "Schema for validating BCCE Umbrella Helm chart global configuration. Each subchart inherits these global values and can override them at chart level.",
+  "type": "object",
+  "required": [
+    "global"
+  ],
+  "properties": {
+    "global": {
+      "type": "object",
+      "description": "Global configuration applied across all BCCE subcharts. Each subchart can override these values at its own level.",
+      "properties": {
+        "namespace": {
+          "type": "string",
+          "description": "Kubernetes namespace where all resources will be deployed. If not set, uses the Helm release namespace.",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 63
+        },
+        "instanceName": {
+          "type": "string",
+          "description": "Optional instance identifier for multi-tenant BCCE deployments. Used as a prefix in resource names to isolate multiple BCCE instances. Capped at 54, which is TIGHTER than the 63-char Kubernetes label-value limit that bounds the neighbouring fields. The reason is that this value is not a label value in its own right: it is a PREFIX on derived names. Two consumers set the bound and both land on 54. (1) <chart>.fullname renders `printf \"%s-%s\" <instanceName> <chart> | trunc 63`, and the longest workload subchart name is 8 (bcce-cas / bcce-cms / bcce-pmp), so 54 + 1 + 8 = 63 is the longest value for which that truncation is a no-op and distinct subcharts are guaranteed distinct object names. (2) bcceCommon.fullname renders the same string into platform.tibco.com/app-id and app-name, which ARE label values and are hard-capped at 63; at 54 the longest come out at exactly 63 and none has a trailing dash, so this bound is load-bearing for a label, not only for object-name cosmetics. At 56 or more the truncated names collapse onto each other and `helm install` aborts partway with `already exists`, leaving a partial release. 55 does render distinct names today, but only because no two current subchart names share their first 7 characters: a subchart named bcce-cmi -- CMI is one of this product's own nine releases -- would truncate to the same string as bcce-cms at 55. Do not raise this bound without re-deriving it from the longest subchart name AND re-checking that no two names collide under the truncation. Suffixes built on top of fullname do not bind: the longest is bcceCommon.registrySecretName's -<chart>-registry at 18 (measured at 81 chars live), and every suffixed name lands on a Secret, ConfigMap or PVC, which are 253-char DNS-1123 subdomains; Services are the only 63-char DNS-1035 labels and they use the bare, already-truncated fullname. SEPARATELY, and NOT what this bound guards: <chart>.fullname also collapses through its `contains` short-circuit whenever the base contains a subchart name, at ANY length -- global.instanceName=bcce-as-bcce-gs is 15 characters and renders 7 duplicate names. That collapse mechanism is inherited: it predates this field feeding fullname, where the colliding base could only be the Helm release name. It is deliberately left unguarded here.",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 54
+        },
+        "installMode": {
+          "type": "string",
+          "enum": ["standalone", "cp"],
+          "default": "standalone",
+          "description": "Install mode: 'standalone' (plain Kubernetes product install, default) or 'cp' (TIBCO Platform Control Plane). Gates the storage and service-exposure defaults computed in _helpers.tpl; explicit overrides still win. NOTE: installMode does NOT by itself enable TIBCO Platform monitoring labels — a CP install must ALSO set global.cp.* (see below). The two are not interchangeable."
+        },
+        "logging": {
+          "type": "object",
+          "description": "BCCE-4941 (R1/R2): two global log-level switches reaching all eight services (bcceCommon.logging.rootLevel/.frameworkLevel). Both ship empty, not 'INFO'/'ERROR' literally — see the values.yaml comment (design decision D-F1) for why a literal default would break fsrest's raw escape hatch (R5.1) and per-service precedence (R2). A non-empty value on a subchart's own `logging.rootLevel`/`.frameworkLevel` wins over the value here. The `fluentbit` sibling (BCCE-6564) is the Fluent Bit sidecar block, unrelated to the two levels.",
+          "properties": {
+            "rootLevel": {
+              "type": "string",
+              "description": "The Root logger / BCCE's own code. Effective default: INFO."
+            },
+            "frameworkLevel": {
+              "type": "string",
+              "description": "The FOUR controllable third-party loggers: org.springframework.transaction, org.springframework.orm.jpa, org.hibernate, org.hibernate.orm.connections.pooling. Effective default: ERROR. Applies on bcce-cms/is/gs/ps/cas. This chart ALSO pins org.apache.coyote.http11.Http11Processor and sun.net.www.protocol.http.HttpURLConnection, but neither is controllable by this key or by any Log4j2 setting: both log through java.util.logging and the image has no active JUL->Log4j2 bridge (no log4j-jul jar, no -Djava.util.logging.manager). Inert, and equally inert on 1.7.x at INFO, so not a regression. MEASURED BCCE-4941: at root level ERROR bcce-gs still emitted an INFO-severity Http11Processor line in java.util.logging's own format. Tracked as a separate defect. Documented no-op on bcce-as, bcce-pmp and fsrest."
+            },
+            "fluentbit": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "BCCE-6564: the ONE Fluent Bit log-shipper sidecar block for all eight services (bcce-common templates/_fluentbit.tpl). Not a log level: a sibling of rootLevel/frameworkLevel, unrelated to them. On the Control Plane the BCCE recipe writes `enabled` from the wizard's Logs Processing switch. There is no per-service block (a chart-level logging.fluentbit fails the render) and no registry key (the sidecar uses the instance registry, bcceCommon.effectiveImageRegistry). No lifecycle key: BW's preStop sleep is deferred to a follow-up story.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "THE switch: renders the fluent-bit sidecar, its /bcce-logs emptyDir + config volumes, the pods' choice of the -log4j2-fluentbit Secret (over the plain -log4j2 one) and fsrest's FSREST_LOG_FILE on all eight services together, the pod side only. The per-service -fluentbit ConfigMap renders regardless (BCCE-6564 D18), and so do both log4j2 Secrets (D23), mounted by nobody while the switch is off. Missing = off, in every install mode. global.cp.logging.fluentbit.enabled (the Data Plane flag) is NOT read. Typed as a boolean on purpose: the template gate is Go truthiness, under which the STRING \"false\" is truthy and would silently ENABLE shipping; declaring the type here makes that mistake fail at 'helm template' instead."
+                },
+                "image": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "The sidecar image for all eight services. The registry is NOT set here: it is the instance registry (global.imageRegistry, else the CP-injected global.cp.containerRegistry).",
+                  "properties": {
+                    "repository": {"type": "string", "minLength": 1},
+                    "tag": {"type": "string", "minLength": 1, "description": "On the Control Plane the BCCE recipe supplies it from the tibco-cp-bc catalog (core.yaml fluentbitImageTag)."},
+                    "pullPolicy": {"type": "string", "enum": ["", "Always", "IfNotPresent", "Never"], "description": "Empty = global.imagePullPolicy, else IfNotPresent."}
+                  }
+                },
+                "resources": {
+                  "type": "object",
+                  "description": "Kubernetes resources for every sidecar. Defaults: requests cpu 10m / memory 10Mi, limits cpu 100m / memory 100Mi (BW's app-sidecar values). A partial override merges with them key by key."
+                }
+              }
+            }
+          }
+        },
+        "cp": {
+          "type": "object",
+          "description": "TIBCO Platform Control Plane identity, injected by the CP orchestrator on a CP-managed install. global.installMode=cp, not the presence of this block, is what gates the platform.tibco.com/* labels emitted by bcceCommon.objectLabels (object metadata, BCCE-5565) and bcceCommon.podLabels (pod templates, BCCE-5765); this block supplies their values (BCCE-6250). A standalone install renders no platform label whatever this block holds. A CP install must set BOTH global.installMode=cp AND global.cp.* — in cp mode without it the subcharts refuse to render. CONSTRAINT: every field below is emitted verbatim as a Kubernetes label VALUE and is deliberately NOT sanitised, because these are identity values read by an external system. Label values must match [a-zA-Z0-9]([-_.a-zA-Z0-9]*[a-zA-Z0-9])? with a 63-character limit; empty is allowed, commas and spaces are NOT. Each field below carries that rule as a 'pattern' plus 'maxLength', so an illegal value fails at 'helm template' and never reaches a cluster. That validation covers global.cp.* only. The residual unvalidated path is platform.tibco.com/app-version, which is always the subchart's image.tag (every chart including the helper 'required's image.tag in the same template, so global.imageTag and the chart appVersion are dead fallbacks). Docker tag grammar is LOOSER than label-value grammar — [a-zA-Z0-9_][a-zA-Z0-9._-]{0,127} allows 128 characters and permits a leading '_' or a trailing '_', '.' or '-', every one of which is an illegal label value (a leading '-' or '.' cannot arise; Docker forbids them in first position) — so a long CI tag pulls fine and then rejects every Deployment in cp mode. This is deliberately left unconstrained rather than schema-guarded, because it only applies in cp mode (standalone emits no app-version) and JSON Schema cannot be conditional on mode; constraining it unconditionally would reject tags that are legal and harmless for standalone installs. Treat it as a CP-MODE PRECONDITION owned by the CP recipe (BCCE-5973): in cp mode image.tag must ALSO satisfy the label-value grammar — at most 63 characters, with no leading or trailing '_', '-' or '.'. It fails at admission, closed and loudly, rather than deploying something silently wrong.",
+          "properties": {
+            "instanceId": {
+              "type": "string",
+              "description": "Capability instance identifier. Emitted as platform.tibco.com/capability-instance-id. Defaults to .Release.Name when unset. Must be a valid Kubernetes label value.",
+              "maxLength": 63,
+              "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+            },
+            "dataplaneId": {
+              "type": "string",
+              "description": "Dataplane identifier that scopes this capability instance. Emitted as platform.tibco.com/dataplane-id. Defaults to an empty string when unset — never fabricated. Must be a valid Kubernetes label value.",
+              "maxLength": 63,
+              "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+            },
+            "appType": {
+              "type": "string",
+              "default": "bcce",
+              "description": "Overrides platform.tibco.com/app-type on pod templates. Exists so a POC can masquerade as an allow-listed app-type (e.g. 'flogo') without a chart change, until the DP o11y collector learns 'bcce'. Must be a valid Kubernetes label value.",
+              "maxLength": 63,
+              "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+            },
+            "workloadType": {
+              "type": "string",
+              "default": "capability-service",
+              "description": "Overrides platform.tibco.com/workload-type on BOTH the pod-template labels (bcceCommon.podLabels) and the object labels (bcceCommon.objectLabels), so a workload and its own pods always report the same value to CP o11y. BCCE-5565 originally hardcoded the workload-object copy and BCCE-5765 later made only the pod copy overridable; that asymmetry is reconciled here. Must be a valid Kubernetes label value.",
+              "maxLength": 63,
+              "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+            },
+            "tags": {
+              "type": "string",
+              "description": "Free-form tag string emitted verbatim as platform.tibco.com/tags. A SINGLE scalar string, not a list — multi-tag semantics are undefined, and a comma-separated value is rejected by the API server (commas are illegal in label values), which fails every pod in cp mode while 'helm template' still succeeds. Must be a valid Kubernetes label value.",
+              "maxLength": 63,
+              "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+            },
+            "capability": {
+              "type": "object",
+              "description": "Per-capability CP settings.",
+              "properties": {
+                "pathPrefix": {
+                  "type": "string",
+                  "description": "DP-external URL path prefix (head) for this capability's browser-facing UIs; the final path is <pathPrefix>/<instance>/<segment> (segment = as|pmp|tas|gs). Fully user-configurable; the provisioning wizard default is /tibco/bcce/<dp_id>. Optional — when empty/unset the chart falls back to global.cp.resources.ingress.basePath then '/tibco/bcce' (see bcceCommon.capabilityPathPrefix). cp mode only.",
+                  "minLength": 0
+                }
+              }
+            },
+            "logging": {
+              "type": "object",
+              "description": "CP observability log-shipping settings, orchestrator-injected. cp mode only (BCCE-5972).",
+              "properties": {
+                "fluentbit": {
+                  "type": "object",
+                  "description": "In-pod fluent-bit log-shipper sidecar (bcce-common templates/_fluentbit.tpl). Each service's log4j2 BcceLogFile appender writes a formattedlog-shaped line into a shared /bcce-logs emptyDir; the sidecar tails it and OTLP-pushes to the DP otel-userapp-logs:4318 collector. The appender itself is delivered by a second Secret per service (built from config/log4j2-fluentbit.{xml,json}), always rendered and mounted only with the switch on (BCCE-6564 D23), so that it is never shipped without the /bcce-logs mount.",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean",
+                      "description": "Written by the CP orchestrator on every provision and update, from the Data Plane's isFluentBitEnabled. NOT read by this chart since BCCE-6564: the Fluent Bit sidecar follows global.logging.fluentbit.enabled alone, whatever this flag says. Still typed boolean, so a malformed injection fails loudly rather than passing unnoticed."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "database": {
+          "type": "object",
+          "description": "The ONE place the database is configured, in BOTH modes (BCCE-6029, BCCE-6036). One BCCE instance means one database: cms, is and ps all read this single tier through the bcceCommon.db.* helpers, and the per-chart database.{url,driver,username,password} that used to let them disagree are gone (setting one now fails the template via bcceCommon.assertRemovedValues). In standalone the operator fills url/driver/username/password here. In cp they are left empty and the CP orchestrator's injected External Database Resource (DBCONFIG, BCCE-5707) at global.cp.resources.dbconfig.* supplies them instead. Those four connection keys carry no 'required' entry: requiredness is mode-dependent, JSON Schema cannot branch on global.installMode, and bcceCommon.db.assertComplete already fails the render with a message naming every missing key. The three TUNING keys (profile, showSql, hikariPoolSize) are different on both counts — they are mode-invariant, read identically in standalone and cp, and always carry a shipped default, which is why 'profile' can safely be required here where the connection keys cannot. bcce-cms is their only consumer today; they were moved off bcce-cms.database.* by BCCE-6036 so a second consumer reads this tier instead of growing a competing copy.",
+          "required": ["profile"],
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "JDBC connection string, e.g. jdbc:mysql://db.example.com:3306/bcce. Standalone only — required there; in cp mode leave blank and the helpers build it from the injected DBCONFIG."
+            },
+            "driver": {
+              "type": "string",
+              "description": "JDBC driver class, e.g. com.mysql.cj.jdbc.Driver. Standalone only — required there; in cp mode leave blank and the helpers derive it from dbconfig.persistenceType. Must agree with global.database.profile."
+            },
+            "username": {
+              "type": "string",
+              "description": "Database user. Standalone only — required there unless existingSecret is set; in cp mode leave blank and the orchestrator supplies dbconfig.dbUser."
+            },
+            "password": {
+              "type": "string",
+              "description": "Database password, written into the umbrella-created Secret. Standalone only — required there unless existingSecret is set; in cp mode leave blank and the orchestrator supplies dbconfig.secretDbPassword. Prefer existingSecret over putting a live credential in a values file."
+            },
+            "oracleUrlFormat": {
+              "type": "string",
+              "enum": ["sid", "serviceName"],
+              "default": "serviceName",
+              "description": "Oracle only, cp mode only. DBCONFIG supplies a bare dbName without saying whether it is a SID or a service name, so this selects the URL form: 'serviceName' => jdbc:oracle:thin:@//host:port/NAME (default; with SSL on: jdbc:oracle:thin:@tcps://host:port/NAME?ssl_server_dn_match=false); 'sid' => jdbc:oracle:thin:@host:port:NAME (with SSL on: a TCPS connect descriptor with CONNECT_DATA=(SID=NAME) and SSL_SERVER_DN_MATCH=FALSE). A SID cannot reach a pluggable database. The default was 'sid' before BCCE-4742; set 'sid' explicitly to keep the old URL form."
+            },
+            "configMapName": {
+              "type": "string",
+              "description": "Override the name of the umbrella-created DB ConfigMap (non-secret connection fields). Blank => <instanceName|releaseName>-database-config.",
+              "minLength": 0
+            },
+            "secretName": {
+              "type": "string",
+              "description": "Override the name of the umbrella-created DB Secret (credentials). Blank => <instanceName|releaseName>-database-secret. Ignored when existingSecret is set.",
+              "minLength": 0
+            },
+            "existingSecret": {
+              "type": "string",
+              "description": "Name of an EXISTING secret carrying the database credential. When set, the umbrella does not create a Secret (bcceCommon.shouldCreateDbObjects returns false) and consumers reference this name instead. Umbrella-level escape hatch, since the umbrella cannot see each subchart's own secrets.database.existingSecret.",
+              "minLength": 0
+            },
+            "profile": {
+              "type": "string",
+              "description": "Spring profile selecting the active database dialect. Must agree with the driver/url above. Moved here from bcce-cms.database.profile by BCCE-6036. BLANK = DERIVED (BCCE-5896): in cp mode the dialect comes from global.cp.resources.dbconfig.persistenceType, translating the one engine name the two vocabularies spell differently (mssql => sqlserver); an explicit value here wins in both modes. The empty string is admitted ONLY so that blank can mean derived — it is not a usable dialect, and a blank value with no DBCONFIG to derive from is a hard render error from bcceCommon.db.springProfile. The shipped 'mysql' default was removed: it is why every non-MySQL cp deployment silently ran MySQL DDL. The KNOWN GAP of BCCE-6029/BCCE-6036 is CLOSED; see charts/bcce-cms/templates/configmap.yaml. NOTE postgres is accepted here and passed through unmapped by decision — AuditSafe's own DBType enum has no postgres member, so it is expected to surface at runtime, not at render.",
+              "enum": ["", "mysql", "oracle", "sqlserver", "postgres"]
+            },
+            "showSql": {
+              "type": "boolean",
+              "description": "Echo generated SQL to the service log. Debugging aid; leave false in production, it is noisy and can surface data values in logs. Read by bcce-cms in both modes. Moved here from bcce-cms.database.showSql by BCCE-6036. Typed as a boolean on purpose: the value is rendered through 'quote' into a ConfigMap, so the string \"false\" would land as a truthy-looking literal that the service reads as configured-on."
+            },
+            "hikariPoolSize": {
+              "type": "integer",
+              "description": "Maximum size of the HikariCP connection pool, per pod. Read by bcce-cms in both modes. Moved here from bcce-cms.database.hikariPoolSize by BCCE-6036. Note this is per-pod, not per-instance: the total connection count against the database is this multiplied by the replica count.",
+              "minimum": 1
+            }
+          }
+        },
+        "search": {
+          "type": "object",
+          "description": "The ONE place Elasticsearch/OpenSearch connectivity is configured (BCCE-6042, RENAMED from global.elasticsearch by BCCE-5706 — values tier only, every wire-level ConfigMap key/Java @Value binding stays frozen). bcce-cms is the sole consumer today (it absorbed AuditSafe's search connectivity under service consolidation) — moved here from bcce-cms.elasticsearch.* for consistency with global.database above, to fix a latent bug as a side effect (the retired chart default lived behind a YAML anchor/alias that resolved at Helm parse time, so neither -f nor --set could reach it, BCCE-5988), and (BCCE-5706) to also be readable from a CP SEARCHCONFIG Resource in cp mode via bcceCommon.search.* — see build/deployment/helm/CONTEXT.md. Chart-level elasticsearch.* on any subchart is still rejected loudly by bcceCommon.assertRemovedValues.",
+          "properties": {
+            "searchType": {
+              "type": "string",
+              "enum": ["elasticsearch", "opensearch", "rdbms"],
+              "default": "elasticsearch",
+              "description": "AuditSafe transaction store (BCCE-6370). elasticsearch|opensearch: search engine, configured by the other global.search.* keys. rdbms: no search engine — CMS reads BC_TRANSACTIONS/BC_MESSAGES through global.database, every other global.search.* key is ignored, no host is needed. Standalone only: in cp mode the attached Search Resource decides (its engine when attached, rdbms when none is attached), and rdbms together with an attached resource fails the render."
+            },
+            "host": {
+              "type": "string",
+              "description": "Elasticsearch/OpenSearch host. Ignored when the transaction store is rdbms. Otherwise required at runtime — bcce-cms's check-search-connectivity init container fails loudly if this is blank. In cp mode with a Search Resource attached, sourced from searchconfig.endpoint instead.",
+              "minLength": 0
+            },
+            "port": {
+              "type": "string",
+              "default": "9200",
+              "description": "Elasticsearch/OpenSearch port. Kept as a string to match the existing chart convention."
+            },
+            "scheme": {
+              "type": "string",
+              "enum": ["http", "https"],
+              "default": "http",
+              "description": "Connection scheme. VALUES-TIER RENAME from the old chart-local 'schema' field — the wire-level ConfigMap key and Java @Value binding stay elasticsearch_schema / elasticsearch.schema, frozen because ElasticSearchConfig.java/OpenSearchConfig.java bind that property with no default (renaming the wire-level name crash-loops CMS at Spring context refresh). Independent of mtlsEnabled below (BCCE-5706 design §3.4)."
+            },
+            "username": {
+              "type": "string",
+              "description": "Elasticsearch/OpenSearch username, written into the elasticsearch.properties Secret and (BCCE-5921) into a discrete SEARCH_USERNAME Secret key. Forced blank in cp mode (CP's Search Resource always uses apiKey auth).",
+              "minLength": 0
+            },
+            "password": {
+              "type": "string",
+              "description": "Elasticsearch/OpenSearch password. PLAIN TEXT, end to end (BCCE-5989/5992) — do not pre-base64-encode; CMS no longer decodes this value. Written into the elasticsearch.properties Secret and (BCCE-5921) into a discrete SEARCH_PASSWORD Secret key. Forced blank in cp mode.",
+              "minLength": 0
+            },
+            "hostnameVerification": {
+              "type": "string",
+              "enum": ["true", "false"],
+              "default": "false",
+              "description": "RENAMED from opensearchSslHostVerification (BCCE-5706 design §3.5/§4.3, values tier only — wire-level opensearch_ssl_host_verification/elasticsearch_ssl_host_verification ConfigMap keys stay frozen). Set to \"false\" to skip SSL host verification (applies to https/opensearch). Fixed by BCCE-6048: the ConfigMap now dual-emits this value under both opensearch_ssl_host_verification (the live source of check-search-connectivity's SSL_VERIFY env var) and elasticsearch_ssl_host_verification (the property ElasticSearchConfig/OpenSearchConfig actually bind). Default changed from \"true\" to \"false\" to match the Java client's long-standing effective behavior — this also flips the connectivity probe's default from verification-on to verification-off for any deployment that does not override this key (a real, if narrow, behavior change; the probe's certificate-chain validation was never on either way). Independent of validateCertificate below (hostname match vs. chain trust). Forced \"false\" in cp mode (matches the shared default; CP's Search Resource has no equivalent field)."
+            },
+            "index": {
+              "type": "string",
+              "default": "",
+              "description": "Index name AND the switch that selects the index MODE (BCCE-5706; the separate fixedIndexMode flag is RETIRED and hard-fails via bcceCommon.assertRemovedGlobals). BLANK (default): legacy ROLLING index — the hardcoded ELASTIC_INDEX_PREFIX (\"tcta_transaction_\") + tenant subId + monthly rollover suffix. SET: FIXED index — this value IS the complete, final index name, one static index shared across all tenants, with no subId and no monthly-rollover suffix ever appended. Wired into the CMS ConfigMap (elasticsearch_index) and read by TransactionIndexBase/TransactionIndexDAO's getIndexName()/isManagedIndex(). In cp mode sourced from the Search Resource's Index field (searchconfig.index), which CP marks OPTIONAL — so a blank CP form field selects rolling mode exactly as a blank value here does; one rule, both modes. Trimmed, so a whitespace-only value counts as blank. Whenever it is set it must be a literal lowercase complete index name matching ^[a-z0-9][a-z0-9_.-]*$ — no wildcards, no uppercase — enforced at render time in charts/bcce-cms/templates/configmap.yaml."
+            },
+            "authMode": {
+              "type": "string",
+              "enum": ["basic", "apiKey"],
+              "default": "basic",
+              "description": "Auth mode for the search client. Non-secret enum, routed through the ConfigMap (not the Secret file). ES9 only in this release (BCCE-6043) — OpenSearch has no API-Key authenticator before version 3.7; selecting authMode=apiKey with searchType=opensearch fails loudly rather than silently running an unauthenticated or mis-authenticated client. Forced \"apiKey\" in cp mode."
+            },
+            "apiKeyId": {
+              "type": "string",
+              "default": "",
+              "description": "Elasticsearch API-Key id, ES9 only (BCCE-6043). Required when authMode is \"apiKey\" and apiKeyEncoded is not set, ignored otherwise. Secret-file-only, same treatment as username/password/keystorePassword — no ConfigMap/env-var override path. Stays UNSET in cp mode — CP's Search Resource has no \"id\" component field at all.",
+              "minLength": 0
+            },
+            "apiKey": {
+              "type": "string",
+              "default": "",
+              "description": "Elasticsearch API-Key secret value, ES9 only (BCCE-6043). Required when authMode is \"apiKey\" and apiKeyEncoded is not set, ignored otherwise. This is the ES API-Key object's own secret \"api_key\" field — not CP's Search resource's \"API Key Secret Key\" (a Kubernetes Secret data key). Secret-file-only, same treatment as username/password/keystorePassword. Stays UNSET in cp mode.",
+              "minLength": 0
+            },
+            "apiKeyEncoded": {
+              "type": "string",
+              "default": "",
+              "description": "NEW (BCCE-5706 design §3.2/§3.3). A third, distinctly-named API-Key property resolving a cardinality mismatch: a CP Search Resource hands exactly one (Secret name, Secret key) pointer, but the ES9 client's Authorization header needs two independent values (api_key_id + api_key) unless the pointed-at value is already Elasticsearch's own pre-combined `encoded` token — the working hypothesis this design proceeds on. Takes precedence over apiKeyId+apiKey at the Java layer when set. Standalone: an optional plain value, same plain-text treatment as apiKeyId/apiKey. Cp mode: NEVER a resolvable value here — delivered via a discrete secretKeyRef env var pointing directly at the CP Search Resource's own named Secret instead, because CP hands a reference, not a value."
+            },
+            "mtlsEnabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "NEW (BCCE-5706 design §3.3/§3.4/§3.7), extended to OpenSearch by BCCE-6140 (design D1/§7.2) — genuine mutual-TLS support on BOTH engines now, replacing the legacy type=Cert JKS mechanism outright (that mechanism, and the type/keystorePassword fields that drove it, are retired). RENAMED from CP's own sslEnabled field — CP's toggle genuinely means mutual TLS, not general SSL. Independent of caCertSecretKey below: neither custom/private CA trust nor self-signed cert support requires presenting a client certificate. Gates ONLY the two mtlsClient*SecretKey fields."
+            },
+            "certSecretName": {
+              "type": "string",
+              "default": "",
+              "description": "NEW, RENAMED from the informal mtlsCertSecretName (BCCE-5706 design §3.5/§3.7/§4.3). The one Secret bundling ALL THREE cert-material data keys below (CA cert / client private key / client cert). Required whenever mtlsEnabled=true OR caCertSecretKey is set — not just under one specific toggle. Always assumed to already exist, in both install modes; the chart only ever points at it, never creates it.",
+              "minLength": 0
+            },
+            "caCertSecretKey": {
+              "type": "string",
+              "default": "",
+              "description": "NEW, RENAMED from the informal mtlsCaCertSecretKey (BCCE-5706 design §3.5/§3.7/§4.3). Data key, within certSecretName, holding the CA certificate (PEM X.509) — the custom/private-CA or self-signed trust anchor. Optional in both states of mtlsEnabled.",
+              "minLength": 0
+            },
+            "mtlsClientPrivateKeySecretKey": {
+              "type": "string",
+              "default": "",
+              "description": "NEW (BCCE-5706 design §3.3/§3.4/§3.7). Data key, within certSecretName, holding the client's private key. PKCS8 only, unencrypted, no password field exposed — PKCS1 and encrypted PKCS8 both fail loudly naming the expected format. Required together with mtlsClientCertSecretKey ONLY when mtlsEnabled=true; setting either while mtlsEnabled=false fails loudly at render time.",
+              "minLength": 0
+            },
+            "mtlsClientCertSecretKey": {
+              "type": "string",
+              "default": "",
+              "description": "NEW (BCCE-5706 design §3.3/§3.4/§3.7). Data key, within certSecretName, holding the client certificate (PEM X.509). Same requiredness rule as mtlsClientPrivateKeySecretKey.",
+              "minLength": 0
+            },
+            "validateCertificate": {
+              "type": "boolean",
+              "default": false,
+              "description": "NEW, RENAMED from sslRejectUnauthorized/mtlsRejectUnauthorized (BCCE-5706 design §3.5/§3.6/§4.3). true = perform real certificate-chain (PKIX) validation and reject an untrusted certificate. false = SKIP CERTIFICATE VALIDATION ENTIRELY — accept any certificate presented (CP's own default). Independent of hostnameVerification above (chain trust vs. hostname matching). In cp mode, sourced faithfully from searchconfig.sslRejectUnauthorized — no override of CP's literal value (human gate, 2026-09-02)."
+            },
+            "includeSystemTrust": {
+              "type": "boolean",
+              "default": true,
+              "description": "NEW, native-only (BCCE-5706 design §3.7) — CP's Search Resource has no equivalent field and cannot express a preference, so this is the one field with NO cp-mode branch at all: read from here in every install mode. Only meaningful when validateCertificate=true AND a CA cert is configured. RENAMED + collapsed from the enum mtlsTrustMode (additive|exclusive): true (additive) also trusts the JDK's default CAs alongside the custom one; false (exclusive) trusts only the custom CA. Default true is a deliberate human-gate override (2026-09-02) of this design's own \"false\"/exclusive recommendation."
+            }
+          }
+        },
+        "imageRegistry": {
+          "type": "string",
+          "description": "Global container registry (host:port or fully qualified). Subcharts can override with chart-level image.registry. Example: 'myregistry.example.com:5000' or 'docker.io'. PRECEDENCE (bcceCommon.effectiveImageRegistry, BCCE-6322): <subchart>.image.registry > this key > global.cp.containerRegistry.url + '/' + .repository (cp mode only; injected by the CP orchestrator) > '' (unqualified). Leave this empty on the Control Plane -- setting it there is a second source of truth for the injected value.",
+          "minLength": 0
+        },
+        "imageTag": {
+          "type": "string",
+          "description": "Global container image tag. Subcharts can override with chart-level image.tag. Used for centralized version management across all BCCE services.",
+          "minLength": 0
+        },
+        "imagePullPolicy": {
+          "type": "string",
+          "description": "Global image pull policy for all containers",
+          "enum": ["Always", "IfNotPresent", "Never"],
+          "default": "IfNotPresent"
+        },
+        "imagePullSecrets": {
+          "type": "array",
+          "description": "List of Kubernetes imagePullSecrets used by all subcharts. When registryCredentials.create=true, the created secret is automatically prepended (no manual setup needed). Subcharts can append additional secrets at chart level.",
+          "minItems": 0,
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Name of the image pull secret",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "externalHost": {
+          "type": "string",
+          "description": "External host or IP address for accessing services via NodePort or LoadBalancer. Used for constructing external service URLs. Can be overridden at chart level.",
+          "minLength": 0
+        },
+        "registryCredentials": {
+          "type": "object",
+          "description": "The ONE registry credential for the instance, because a BCCE instance pulls from one registry. There is no per-chart tier; setting one is rejected by bcceCommon.assertRemovedValues (BCCE-6009). Either the chart creates the Secret (create=true plus server/username/password/email) or you name one you made yourself (existingSecret) -- existingSecret outranks create. Whichever applies, the resulting name is added to every pod's imagePullSecrets automatically; do not also list it under global.imagePullSecrets.",
+          "properties": {
+            "create": {
+              "type": "boolean",
+              "description": "Create the dockerconfigjson Secret from the credentials in this block. IGNORED when existingSecret is set. Gate and name are decided together by bcceCommon.shouldCreateRegistrySecret, so the Secret that exists and the name every pod references cannot disagree.",
+              "default": false
+            },
+            "secretName": {
+              "type": "string",
+              "description": "Override the name of the umbrella-created registry Secret. Blank => <instanceName>-registry-secret, falling back to the release name when global.instanceName is unset. Used exactly as given when set. Consulted only when the chart is creating one; ignored when existingSecret is set.",
+              "minLength": 0
+            },
+            "existingSecret": {
+              "type": "string",
+              "description": "Name of a registry Secret that ALREADY EXISTS in the release namespace. When set, the chart creates no Secret and every pod's imagePullSecrets names this one instead. OUTRANKS create, matching global.database.existingSecret (BCCE-5905): naming a Secret you already made means the chart must not make a second one. Prefer this over putting a live registry password in a values file. Reached nothing at all before BCCE-6027 (audit A5) -- it was read from the chart tier, which BCCE-6009 had removed.",
+              "minLength": 0
+            },
+            "server": {
+              "type": "string",
+              "description": "Docker registry server (e.g., 'docker.io' or 'myregistry.example.com')",
+              "minLength": 0
+            },
+            "username": {
+              "type": "string",
+              "description": "Registry authentication username",
+              "minLength": 0
+            },
+            "password": {
+              "type": "string",
+              "description": "Registry authentication password",
+              "minLength": 0
+            },
+            "email": {
+              "type": "string",
+              "description": "Registry authentication email",
+              "minLength": 0
+            }
+          }
+        },
+        "helperImages": {
+          "type": "object",
+          "description": "Helper images used by init containers for pre-flight checks (database connectivity, elasticsearch checks, etc.). Subcharts resolve these via bcceCommon.helperImage helper.",
+          "properties": {
+            "helperUtility": {
+              "type": "object",
+              "description": "Unified helper utility image for init container operations",
+              "properties": {
+                "registry": {
+                  "type": "string",
+                  "description": "Optional registry for the helper image (if not set, uses registry from repository)",
+                  "minLength": 0
+                },
+                "repository": {
+                  "type": "string",
+                  "description": "Repository name for the helper utility image (e.g., 'bcce-helper-utility')",
+                  "minLength": 0
+                },
+                "tag": {
+                  "type": "string",
+                  "description": "Tag/version of the helper utility image",
+                  "minLength": 0
+                },
+                "pullPolicy": {
+                  "type": "string",
+                  "description": "Image pull policy for the helper utility image alone. Blank ('') inherits global.imagePullPolicy. BCCE-6027: the enum previously omitted '' and declared a default of 'IfNotPresent', for a key values.yaml did not ship and only bcce-ps read — so the declared default was not what any container got. Blank-inherits matches global.storage.mode.",
+                  "enum": ["", "Always", "IfNotPresent", "Never"],
+                  "default": ""
+                }
+              }
+            }
+          }
+        },
+        "labels": {
+          "type": "object",
+          "description": "Global labels, added to the metadata of every object the umbrella and its subcharts render (never to pod templates); chart-level labels win over global.labels on a shared key (BCCE-6249). Add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247).",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Global annotations applied to all resources created by all subcharts. Chart-level annotations will merge with these (chart annotations win on key collision).",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "timezone": {
+          "type": "string",
+          "description": "Global timezone for all services (e.g., 'UTC', 'America/New_York'). Used for JAVA_OPTS -Duser.timezone injection. Can be overridden at chart level.",
+          "minLength": 0
+        },
+        "storage": {
+          "type": "object",
+          "description": "Global storage configuration: TWO shared stores (`data`, `edi`), each carrying TWO arms (`hostPath`, `pvc`), plus mode/retain/preflight. `mode` selects an ARM, not a vocabulary -- both stores are spelt identically, which is what makes it impossible for one to acquire a leaf the other lacks (BCCE-6027 / P3-T2, design D1.1). There is NO chart-level storage tier: a per-service value can only ever de-sync a store that is shared by definition, and setting one is refused by bcceCommon.assertRemovedSubchartStorage. The `hostPath` and `pvc` nodes below, and four leaves under `edi`, are the RETIRED pre-1.8.0 spellings, declared only so their template retirement message stays reachable. CLOSED WITH additionalProperties:false (BCCE-6027 / P3-T4, defect S-10, design D1.5) on the EIGHT live nodes that have a `properties` map -- storage, preflight, data, data.hostPath, data.pvc, edi, edi.hostPath, edi.pvc -- because JSON Schema `properties` constrains a key WHEN PRESENT and says nothing about a key it has never heard of. Before this, `global.storage.data.pvc.siez=10Gi` and `global.storage.moed=pvc` both rendered rc=0 BYTE-IDENTICAL to the baseline in both install modes: accepted in total silence, reaching nothing. NOT closed, each for a measured reason: `preflight.resources` and the six annotations/labels/selector nodes have no `properties` map (closing them rejects the chart's own defaults, or the operator's own keys); the two RETIRED nodes `hostPath` and `pvc` stay open because bcceCommon.assertRemovedGlobals tests them with `hasKey $storage \"hostPath\"` / `\"pvc\"` -- NODE level -- so leaving them open routes EVERY child spelling, a typo included, to the guard's migration text instead of a terse schema error whose obvious remedy is to delete the block. `global` and `global.cp` are deliberately NOT closed here: `global.artifactDeliveryMode` ships in values.yaml and is undeclared (audit A7, still open), and fixtures/cp.yaml sets 21 leaves under an undeclared `global.cp.resources`.",
+          "additionalProperties": false,
+          "properties": {
+            "profile": {
+              "type": "string",
+              "description": "Storage profile (BCCE-6092 / S2) -- the user-facing choice, which sets BOTH shared stores together. 'ephemeral' (emptyDir; per-pod, erased on restart, no PVC, file/FTP pollers and large-file EDI must stay off), 'singleNode' (pvc at ReadWriteOnce; all store-mounting pods pinned to one node), 'multiNode' (pvc at ReadWriteMany; the production shape, requires an RWX-capable storageClass), 'hostPath' (node directories; STANDALONE ONLY -- refused in cp). Blank ('') = the install-mode default: cp => ephemeral, standalone => hostPath. `profile` sits ABOVE `mode` and derives it, plus both stores' accessModes; an explicit `mode` or per-store `accessModes` still wins.",
+              "enum": [
+                "",
+                "ephemeral",
+                "singleNode",
+                "multiNode",
+                "hostPath"
+              ],
+              "default": ""
+            },
+            "mode": {
+              "type": "string",
+              "description": "Storage mode: blank ('') = profile, else install-mode default (cp => emptyDir, standalone => hostPath), 'hostPath' (local node storage), 'pvc' (Persistent Volume Claim), or 'emptyDir' (ephemeral, per-pod, erased on restart -- BCCE-6092 / S1). This is the LOW-LEVEL ESCAPE beneath global.storage.profile; an explicit value here wins over the profile and over the install-mode default. NOTE: this enum is enforced BEFORE templates render, so it, and not the per-chart volume-arm `fail`, is what an operator normally hits on a typo; the template fail is the second line of defence and is only reachable with --skip-schema-validation. Keep the two sets identical -- the volume arms in bcce-is, bcce-ps and fsrest enumerate the same three modes.",
+              "enum": [
+                "",
+                "hostPath",
+                "pvc",
+                "emptyDir"
+              ],
+              "default": ""
+            },
+            "retain": {
+              "type": [
+                "boolean",
+                "string"
+              ],
+              "description": "Whether PersistentVolumeClaims created by this chart carry helm.sh/resource-policy: keep, so `helm uninstall` leaves the claim and its volume in place (BCCE-6027 / P2-T4, design D5). ABSENT or blank means TRUE: the resolver tests kindIs \"invalid\" before comparing to \"\", because `nil | toString` is the literal \"<nil>\" and the naive tri-state test would read a missing key as explicitly set -- which here would silently DROP the annotation and let an uninstall take the volume. On by default because with dynamic provisioning the reclaim policy belongs to the StorageClass and the chart has no other lever. COST: every uninstall then leaks a PVC and cleanup is the OPERATOR'S, manually (kubectl delete pvc) -- nothing in the chart or the CP recipe reaps them. On reinstall Helm 3 adopts a surviving claim only when release name, namespace AND the instanceBase-derived claim name all match; to adopt deliberately use global.storage.data.pvc.existingClaimName / global.storage.edi.pvc.existingClaimName. Global tier ONLY -- a per-service <chart>.storage.retain is silently ignored.",
+              "default": true
+            },
+            "resourceInstanceId": {
+              "type": "string",
+              "description": "The Control Plane STORAGE resource instance this BCCE instance uses for its shared stores (BCCE-6536, for the web server's BCCE-6535 storage fix). Written and read back ONLY by tp-iapp-bc-webserver -- at provision, and on the next update for instances provisioned before it -- so updates and the Overview know which storage is BCCE's own rather than Integration Core's Artifact Manager storage. No template reads it. Blank ('') = the instance has no storage of its own (ephemeral). ABSENT = not recorded yet (an older instance); deliberately NOT defaulted in values.yaml, because a default would erase that distinction."
+            },
+            "preflight": {
+              "type": "object",
+              "description": "Storage preflight init container (BCCE-6027 / S-3, S-4) on bcce-is, bcce-ps and fsrest. Proves each mounted store is present, is a directory and is writable by the pod's own uid before the application starts, and on failure prints the effective uid/gid/groups, the directory's owner and mode, and the remediation command. Global tier ONLY -- there is deliberately no per-service <chart>.storage.preflight spelling, because BCCE-6027 phase 3 removes the per-service storage tier.",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": [
+                    "boolean",
+                    "string"
+                  ],
+                  "description": "Whether the storage preflight runs. ABSENT or blank means ENABLED: the resolver tests kindIs \"invalid\" before comparing to \"\", because `nil | toString` is the literal \"<nil>\" and the naive tri-state test would read a missing key as explicitly set -- which for a fail-closed check silently disables it.",
+                  "default": true
+                },
+                "failClosed": {
+                  "type": [
+                    "boolean",
+                    "string"
+                  ],
+                  "description": "When false, a failed check is reported and the pod is allowed to start anyway. Governs CHECK results only: a missing or unparseable checker environment variable is a chart defect and still exits non-zero, so a check that could not run never reads as one that passed.",
+                  "default": true
+                },
+                "retryInterval": {
+                  "type": "integer",
+                  "description": "Seconds between preflight attempts.",
+                  "minimum": 1,
+                  "default": 5
+                },
+                "timeout": {
+                  "type": "integer",
+                  "description": "Total seconds before the preflight gives up. Retried at all because a CSI attach or NFS mount can still be settling; a deterministic permission defect is printed on the first attempt regardless.",
+                  "minimum": 0,
+                  "default": 60
+                },
+                "resources": {
+                  "type": "object",
+                  "description": "Resource requests/limits applied to every storage preflight init container. OPEN BY DESIGN under BCCE-6027 / P3-T4, which closed the eight storage nodes that DO have a `properties` map: this one does not, and closing it was measured to reject the chart's own shipped requests/limits ('limits','requests' were unexpected). A naive close-every-object-node walk breaks the default install here first."
+                }
+              }
+            },
+            "data": {
+              "type": "object",
+              "description": "STORE 1 of 2 -- `data`: the bcce-is <-> bcce-ps document handoff (bcce-ps writes a document, bcce-is unlinks it). ONE backing store mounted by both pods at the fixed container path /mnt/bcce/data. Carries BOTH arms; `mode` selects which one is read.",
+              "additionalProperties": false,
+              "properties": {
+                "hostPath": {
+                  "type": "object",
+                  "description": "The `hostPath` ARM of the shared `data` store: read when the resolved mode is hostPath, ignored in pvc mode. `type` is deliberately not exposed -- DirectoryOrCreate is a correctness property of this chart, not a knob.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "Directory on the NODE. Must exist on every schedulable node, owned 1100:2000 mode 2775: DirectoryOrCreate has the kubelet create it root:root 0755 and fsGroup does not correct a hostPath, which is what the storage preflight turns into a legible failure instead of an IOException.",
+                      "default": "/mnt/bcce/data"
+                    }
+                  }
+                },
+                "pvc": {
+                  "type": "object",
+                  "description": "The `pvc` ARM of the shared `data` store: read when the resolved mode is pvc, ignored in hostPath mode. Identical leaves to the other store's pvc arm by design -- `mode` selects an arm, never a vocabulary.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "existingClaimName": {
+                      "type": "string",
+                      "description": "Adopt a claim that ALREADY EXISTS: names it AND suppresses creation, so the chart mounts a volume it did not make. NOT a synonym for claimName. One of guard G-A's escapes.",
+                      "minLength": 0
+                    },
+                    "claimName": {
+                      "type": "string",
+                      "description": "Name the claim the chart CREATES, instead of the derived <instanceBase>-data-pvc. STILL CREATES -- the existingSecret/secretName shape used elsewhere in this chart. Chain: existingClaimName > claimName > derived.",
+                      "minLength": 0
+                    },
+                    "createPVC": {
+                      "type": [
+                        "boolean",
+                        "string"
+                      ],
+                      "description": "Whether the chart creates the claim (mutually exclusive with existingClaimName). Blank ('') = install-mode default: cp auto-creates when mode=pvc and no existingClaimName, standalone defaults to none. Boolean when set, to force. Resolved with the kindIs \"invalid\" tri-state, so an ABSENT key reads as blank rather than as an explicit nil.",
+                      "default": ""
+                    },
+                    "storageClass": {
+                      "type": "string",
+                      "description": "StorageClass for dynamic provisioning. Blank takes the cluster default; guard G-A refuses ReadWriteMany with no class named, because helm cannot read a class's own access modes at render time.",
+                      "minLength": 0
+                    },
+                    "size": {
+                      "type": "string",
+                      "description": "Size of the claim (e.g. '10Gi'), used only when the chart creates it. Growing it later needs allowVolumeExpansion on the StorageClass.",
+                      "default": "10Gi"
+                    },
+                    "accessModes": {
+                      "type": "array",
+                      "description": "Access modes for the claim. ReadWriteMany by default: this store is mounted by two pods that may land on different nodes.",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "ReadWriteOnce",
+                          "ReadOnlyMany",
+                          "ReadWriteMany"
+                        ]
+                      },
+                      "default": [
+                        "ReadWriteMany"
+                      ]
+                    },
+                    "volumeMode": {
+                      "type": "string",
+                      "description": "Filesystem or Block. Filesystem is the only mode BCCE can use -- the services read and write ordinary files -- so this exists to state that explicitly against a class whose default differs, not to offer Block as a supported choice.",
+                      "enum": [
+                        "Filesystem",
+                        "Block"
+                      ],
+                      "default": "Filesystem"
+                    },
+                    "annotations": {
+                      "type": "object",
+                      "description": "Extra annotations for the claim the chart creates. ADDITIVE on top of global.annotations, which already reaches this object. A key colliding with one the chart already emits is refused at render time rather than emitted twice. Free-form: OPEN BY DESIGN under BCCE-6027 / P3-T4 -- the keys here are the operator's, so there is no key namespace to close."
+                    },
+                    "labels": {
+                      "type": "object",
+                      "description": "Extra labels for the claim the chart creates. ADDITIVE on top of global.labels and the chart's own app.kubernetes.io/* set; collisions are refused at render time. Free-form: OPEN BY DESIGN under BCCE-6027 / P3-T4 -- the keys here are the operator's, so there is no key namespace to close."
+                    },
+                    "selector": {
+                      "type": "object",
+                      "description": "spec.selector for the claim the chart creates, e.g. {matchLabels: {bcce-store: data}}, for binding a specific pre-provisioned PV. A selector that matches nothing leaves the claim Pending forever, so prefer existingClaimName when the volume is already claimed. Free-form: OPEN BY DESIGN under BCCE-6027 / P3-T4 -- matchLabels/matchExpressions are Kubernetes' own vocabulary, not this chart's."
+                    }
+                  }
+                }
+              }
+            },
+            "edi": {
+              "type": "object",
+              "description": "STORE 2 of 2 -- `edi`: the bcce-is <-> fsrest EDI store (BCCE-5672). bcce-is hands fsrest ABSOLUTE canonical paths resolved in its own filesystem, so the two must share the backing store AND the container path (/mnt/bcce/fsrest-data, hardcoded on both sides). bcce-is owns/creates the claim; fsrest only references it, so exactly one PVC manifest per shared store is emitted. Carries BOTH arms, spelt identically to the `data` store. CLOSED with additionalProperties:false (BCCE-6027 / P3-T4) -- unlike the wholly-retired `hostPath` and `pvc` sibling nodes, this one is LIVE, so its namespace is closed and its five retired leaves are declared individually below to keep bcceCommon.assertRemovedGlobals reachable for each of them.",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "false = this instance has no EDI store: no claim or node directory, bcce-is gets emptyDir scratch, fsrest.enabled=true is refused, and the hostPath/pvc leaves are ignored. Default true.",
+                  "default": true
+                },
+                "hostPath": {
+                  "type": "object",
+                  "description": "The `hostPath` ARM of the shared `edi` store: read when the resolved mode is hostPath, ignored in pvc mode. `type` is deliberately not exposed -- DirectoryOrCreate is a correctness property of this chart, not a knob.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "Directory on the NODE. Must exist on every schedulable node, owned 1100:2000 mode 2775: DirectoryOrCreate has the kubelet create it root:root 0755 and fsGroup does not correct a hostPath, which is what the storage preflight turns into a legible failure instead of an IOException.",
+                      "default": "/mnt/bcce/fsrest-data"
+                    }
+                  }
+                },
+                "pvc": {
+                  "type": "object",
+                  "description": "The `pvc` ARM of the shared `edi` store: read when the resolved mode is pvc, ignored in hostPath mode. Identical leaves to the other store's pvc arm by design -- `mode` selects an arm, never a vocabulary.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "existingClaimName": {
+                      "type": "string",
+                      "description": "Adopt a claim that ALREADY EXISTS: names it AND suppresses creation, so the chart mounts a volume it did not make. NOT a synonym for claimName. One of guard G-A's escapes.",
+                      "minLength": 0
+                    },
+                    "claimName": {
+                      "type": "string",
+                      "description": "Name the claim the chart CREATES, instead of the derived <instanceBase>-edi-pvc. STILL CREATES -- the existingSecret/secretName shape used elsewhere in this chart. Chain: existingClaimName > claimName > derived.",
+                      "minLength": 0
+                    },
+                    "createPVC": {
+                      "type": [
+                        "boolean",
+                        "string"
+                      ],
+                      "description": "Whether the chart creates the claim (mutually exclusive with existingClaimName). Blank ('') = install-mode default: cp auto-creates when mode=pvc and no existingClaimName, standalone defaults to none. Boolean when set, to force. Resolved with the kindIs \"invalid\" tri-state, so an ABSENT key reads as blank rather than as an explicit nil.",
+                      "default": ""
+                    },
+                    "storageClass": {
+                      "type": "string",
+                      "description": "StorageClass for dynamic provisioning. Blank takes the cluster default; guard G-A refuses ReadWriteMany with no class named, because helm cannot read a class's own access modes at render time.",
+                      "minLength": 0
+                    },
+                    "size": {
+                      "type": "string",
+                      "description": "Size of the claim (e.g. '10Gi'), used only when the chart creates it. Growing it later needs allowVolumeExpansion on the StorageClass.",
+                      "default": "10Gi"
+                    },
+                    "accessModes": {
+                      "type": "array",
+                      "description": "Access modes for the claim. ReadWriteMany by default: this store is mounted by two pods that may land on different nodes.",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "ReadWriteOnce",
+                          "ReadOnlyMany",
+                          "ReadWriteMany"
+                        ]
+                      },
+                      "default": [
+                        "ReadWriteMany"
+                      ]
+                    },
+                    "volumeMode": {
+                      "type": "string",
+                      "description": "Filesystem or Block. Filesystem is the only mode BCCE can use -- the services read and write ordinary files -- so this exists to state that explicitly against a class whose default differs, not to offer Block as a supported choice.",
+                      "enum": [
+                        "Filesystem",
+                        "Block"
+                      ],
+                      "default": "Filesystem"
+                    },
+                    "annotations": {
+                      "type": "object",
+                      "description": "Extra annotations for the claim the chart creates. ADDITIVE on top of global.annotations, which already reaches this object. A key colliding with one the chart already emits is refused at render time rather than emitted twice. Free-form: OPEN BY DESIGN under BCCE-6027 / P3-T4 -- the keys here are the operator's, so there is no key namespace to close."
+                    },
+                    "labels": {
+                      "type": "object",
+                      "description": "Extra labels for the claim the chart creates. ADDITIVE on top of global.labels and the chart's own app.kubernetes.io/* set; collisions are refused at render time. Free-form: OPEN BY DESIGN under BCCE-6027 / P3-T4 -- the keys here are the operator's, so there is no key namespace to close."
+                    },
+                    "selector": {
+                      "type": "object",
+                      "description": "spec.selector for the claim the chart creates, e.g. {matchLabels: {bcce-store: edi}}, for binding a specific pre-provisioned PV. A selector that matches nothing leaves the claim Pending forever, so prefer existingClaimName when the volume is already claimed. Free-form: OPEN BY DESIGN under BCCE-6027 / P3-T4 -- matchLabels/matchExpressions are Kubernetes' own vocabulary, not this chart's."
+                    }
+                  }
+                },
+                "existingClaimName": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.edi.pvc.existingClaimName. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable.",
+                  "minLength": 0
+                },
+                "createPVC": {
+                  "type": [
+                    "boolean",
+                    "string"
+                  ],
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.edi.pvc.createPVC. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable. THIS ONE WAS ALSO NEVER IMPLEMENTED (defect S-8): documented in SUPPLEMENTS.md, declared in neither values.yaml nor this schema, and read by nothing, so setting it true or false both left the EDI claim rendering. Its replacement works, which is why the guard's message singles it out."
+                },
+                "storageClass": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.edi.pvc.storageClass. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable.",
+                  "minLength": 0
+                },
+                "size": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.edi.pvc.size. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable."
+                },
+                "accessModes": {
+                  "type": "array",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.edi.pvc.accessModes. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable.",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "ReadWriteOnce",
+                      "ReadOnlyMany",
+                      "ReadWriteMany"
+                    ]
+                  }
+                }
+              }
+            },
+            "hostPath": {
+              "type": "object",
+              "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.hostPath.path and global.storage.edi.hostPath.path. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable. One node held BOTH stores' node paths under the positional names primary and secondary; each path is now the hostPath arm of the store it belongs to. LEFT OPEN under BCCE-6027 / P3-T4 while its eight live siblings were closed: the guard's test is `hasKey $storage \"hostPath\"`, on the NODE, so an open node sends `primary`, `secondary` AND a misspelling such as `tertiary` to the migration message (all measured rc=1 with the guard's text). Closing it would turn the misspelling into \"additional properties not allowed\", which names no replacement key.",
+              "properties": {
+                "primary": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.hostPath.path. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable."
+                },
+                "secondary": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.edi.hostPath.path. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable."
+                }
+              }
+            },
+            "pvc": {
+              "type": "object",
+              "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.pvc.<same leaf>. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable. This node was the DATA store's pvc arm sitting one level too high, as a sibling of the other store rather than inside its own. LEFT OPEN under BCCE-6027 / P3-T4 while its eight live siblings were closed: the guard's test is `hasKey $storage \"pvc\"`, on the NODE, so an open node sends all five retired leaves AND a misspelling such as `siez` to the migration message (measured rc=1 with the guard's text). Closing it would turn the misspelling into \"additional properties not allowed\", which names no replacement key.",
+              "properties": {
+                "existingClaimName": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.pvc.existingClaimName. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable."
+                },
+                "createPVC": {
+                  "type": [
+                    "boolean",
+                    "string"
+                  ],
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.pvc.createPVC. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable."
+                },
+                "storageClass": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.pvc.storageClass. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable."
+                },
+                "size": {
+                  "type": "string",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.pvc.size. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable."
+                },
+                "accessModes": {
+                  "type": "array",
+                  "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T2, design D1.1) and refused at render time by bcceCommon.assertRemovedGlobals. Replacement: global.storage.data.pvc.accessModes. Still DECLARED here on purpose: Helm validates values against this schema BEFORE it renders, so now that P3-T4 has closed the enclosing node with additionalProperties:false, an undeclared retired key would print \"additional properties not allowed\" -- whose obvious remedy is to delete the block -- instead of the template guard's migration text, which says where the value goes. Declaring it keeps the guard reachable.",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "ReadWriteOnce",
+                      "ReadOnlyMany",
+                      "ReadWriteMany"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "license": {
+          "type": "object",
+          "description": "THE license configuration for the BCCE instance (BCCE-6027). There is no chart-level tier; bcceCommon.assertRemovedValues rejects a subchart 'license' key naming this as the replacement.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Whether THIS INSTANCE'S OWN license (file or url, below) is enabled. Defaults false (BCCE-6103) -- it used to default true paired with a filePath that was never actually bundled, so every unconfigured install created a real, empty-content license Secret and bcce-is/fsrest hard-failed at runtime with no render-time signal. Leave false to activate from the CP Data-Plane-shared license instead (useDataPlaneLicense -- false in this chart, set true by the BCCE CP recipe for every CP-provisioned instance).",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "description": "License type: 'file' (local file), 'url' (remote server)",
+              "enum": ["file", "url"],
+              "default": "file"
+            },
+            "filePath": {
+              "type": "string",
+              "description": "Path to the license file (when type=file). Chart-relative ('config/license.bin') or supplied as content via --set-file.",
+              "minLength": 0
+            },
+            "fileName": {
+              "type": "string",
+              "description": "Key the license is stored under in the Secret, and the filename it is mounted as (when type=file). Defaults to 'license.bin'.",
+              "minLength": 0
+            },
+            "mountPath": {
+              "type": "string",
+              "description": "Container path the license file is mounted at (when type=file). TIB_ACTIVATION is set to this. Empty => the consuming chart's own default, e.g. /usr/bcce-is/license.",
+              "minLength": 0
+            },
+            "serverUrl": {
+              "type": "string",
+              "description": "URL of the license server (when type=url). TIB_ACTIVATION is set to this.",
+              "minLength": 0
+            },
+            "secretName": {
+              "type": "string",
+              "description": "Name of THIS INSTANCE'S OWN license Secret (enabled=true, type=file), prefixed with the instance name (global.instanceName when set, else the release name). Shared by every service that mounts it, so it is not per-chart overridable. Defaults to 'bcce-license'.",
+              "minLength": 0
+            },
+            "useDataPlaneLicense": {
+              "type": "boolean",
+              "description": "Whether to fall back to the CP Data-Plane-shared license Secret (BCCE-6103) when neither an explicit url nor an explicit file license is configured above. Defaults FALSE in this chart -- outside a CP Data Plane there is no such Secret to reach for by default. The BCCE CP recipe sets this true for every CP-provisioned instance, where an operator who already uploaded a license at the Data Plane level (as for EMS/BW) then gets bcce-is/fsrest activated automatically. Set false at the instance level to override the recipe for a hard 'no license at all', even on CP.",
+              "default": false
+            },
+            "dataPlaneSecretName": {
+              "type": "string",
+              "description": "Name of the CP Data-Plane-shared license Secret to fall back to. Blank defaults to 'cp-license-file-secret' -- the name every namespace on a Data Plane already carries (tp-dp-license-file).",
+              "minLength": 0
+            },
+            "dataPlaneSecretKey": {
+              "type": "string",
+              "description": "Key inside dataPlaneSecretName to mount -- the filename the license was uploaded under at the Data Plane level. Blank defaults to 'license-file.bin', matching EMS's own convention (msg-ems-tp), so a license already uploaded under that name for EMS is picked up here too, by design.",
+              "minLength": 0
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "enabled": { "const": true }, "type": { "const": "file" } },
+                "required": ["enabled", "type"]
+              },
+              "then": {
+                "properties": { "filePath": { "type": "string", "minLength": 1 } },
+                "required": ["filePath"],
+                "errorMessage": "When global.license.enabled is true and global.license.type is 'file', global.license.filePath must be provided"
+              }
+            },
+            {
+              "if": {
+                "properties": { "enabled": { "const": true }, "type": { "const": "url" } },
+                "required": ["enabled", "type"]
+              },
+              "then": {
+                "properties": { "serverUrl": { "type": "string", "minLength": 1, "format": "uri" } },
+                "required": ["serverUrl"],
+                "errorMessage": "When global.license.enabled is true and global.license.type is 'url', global.license.serverUrl must be a valid absolute URL"
+              }
+            }
+          ]
+        },
+        "gsToken": {
+          "type": "object",
+          "description": "THE GS startup-token configuration for the BCCE instance (BCCE-5697). One instance-wide Secret, rendered by the umbrella at templates/secret-gs-token.yaml and mounted by bcce-gs; there is no chart-level tier, and bcceCommon.assertRemovedSubchartGsToken rejects the retired bcce-gs.secrets.combined.* keys naming this as the replacement. It is global rather than bcce-gs's because the object is PRODUCED by bcce-cms in phase 1 and CONSUMED by bcce-gs in phase 2: while bcce-gs owned it, a disabled bcce-gs (which is what the CP recipe ships) rendered no Secret at all, so the config tier had nowhere to write -- and toggling the subchart off on a live instance pruned the object and destroyed the gateway credential in it.",
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Name of a Secret you create yourself from a real token export. Takes precedence over content below. The chart still renders its own empty object at the derived name as a deliberate, unused orphan -- a template that stops rendering is an object Helm prunes on the next upgrade, and pruning this one destroys a live token. Your Secret is not touched.",
+              "default": ""
+            },
+            "content": {
+              "type": "object",
+              "description": "The token itself, for a standalone install not using existingSecret. Supply with --set-file, from LOCAL FILES ONLY -- never from a committed values.yaml, which re-creates by another route the git leak that shipped three real DMZ credentials in every chart tarball from 1.7 GA onward. Note --set-file content is recoverable afterwards in plaintext from `helm get values` and release history. hostKey, peerCert and intercompProps are REQUIRED TOGETHER: supplying some-but-not-all, or any of them as an empty file, FAILS the render, because that is the state in which the gateway starts and then dies inside ObjectInputStream. Supplying none of the three is legal -- the Secret renders empty and bcce-gs waits visibly at Init:0/1. On installMode cp, supply nothing at all: bcce-cms writes the token at runtime and the chart never supplies content. NO LEAF DEFAULTS ARE DECLARED, deliberately: there is no such thing as a default gateway credential, and the partial-configuration guard uses hasKey as its FIRST test, not its only one (BCCE-6216) -- for a key absent from content, the guard also checks global.gsToken.dir (the folder, below) before concluding the key is absent; hasKey alone would see declared blanks as supplied, which is why content leaves nothing declared rather than defaulted to \"\".",
+              "properties": {
+                "hostKey": {
+                  "type": "string",
+                  "description": "REQUIRED (with peerCert and intercompProps). Gateway server host key, as exported by bcce-cms."
+                },
+                "peerCert": {
+                  "type": "string",
+                  "description": "REQUIRED (with hostKey and intercompProps). Peer certificate for gateway authentication."
+                },
+                "intercompProps": {
+                  "type": "string",
+                  "description": "REQUIRED (with hostKey and peerCert). Inter-component communication properties."
+                },
+                "intercompJMSCert": {
+                  "type": "string",
+                  "description": "OPTIONAL -- JMS over SSL only (gs.intercomp.jms.secure=true). Never participates in the required/partial judgement."
+                },
+                "jmsOAuth2Cert": {
+                  "type": "string",
+                  "description": "OPTIONAL -- JMS OAuth2 authentication only. Never participates in the required/partial judgement."
+                }
+              }
+            },
+            "dir": {
+              "type": "string",
+              "description": "BCCE-6216: folder-based supply of the token, standalone only -- a second source BEHIND content above, never a replacement for it. Resolution per key, in order: content.<key> if present (including present-but-blank) beats .Files.Get \"<dir>/<key>\" beats absent. Default-on: no separate enable switch. Read from the UMBRELLA chart's own sandbox (bcce/config/gstoken/), never charts/bcce-gs/config/ -- .Files is sandboxed per chart, so a subchart-rooted path is unreachable from here by construction. A folder file that is empty or unreadable is indistinguishable from one never staged: both resolve absent, never blank. Set to \"\" to disable the folder fallback and require content.* explicitly. Never exclude this path in .helmignore -- that makes .Files.Get return \"\" for every key with no error, silently disabling the feature.",
+              "default": "config/gstoken"
+            }
+          }
+        },
+        "protocolDeliveryMode": {
+          "type": "string",
+          "description": "How protocol payloads reach pods. `imageVolume` = Kubernetes image volumes (containerd CRI, k8s >= 1.35). `initContainer` = init containers + emptyDir, which works everywhere including Docker Desktop. Protocols have NO Artifact Manager arm -- they ship as OCI images -- so `artifactManager` is deliberately absent from this enum and is valid only on supplementDeliveryMode (BCCE-5896). Declared here, unlike the single `global.artifactDeliveryMode` it replaced, which was absent from this schema entirely (audit A7): a typo in the old key fell through to the template's own `fail`, and only because every render path happened to call the helper that checked it.",
+          "enum": ["imageVolume", "initContainer"],
+          "default": "imageVolume"
+        },
+        "supplementDeliveryMode": {
+          "type": "string",
+          "description": "How supplement payloads reach pods. `imageVolume` and `initContainer` behave as for protocols. `artifactManager` delivers files a user uploaded through the CP provisioning wizard via the DP's Artifact Manager -- reading them back if AM holds them, otherwise asking AM to fetch them from the Control Plane first (BCCE-5896 D-G) -- and REQUIRES global.cp.dataplaneId plus a non-empty `files` list AND a `stagingPath` on every supplements[] entry. None of the three can be enforced here: dataplaneId is a sibling of the array's parent, and the other two are only required in this mode, which an items subschema cannot see. The template enforces all three (bcceCommon.supplementInitContainers). Do not read the two entry forms below as interchangeable per mode: under artifactManager an image-backed source (`repo`+`tag`) is IGNORED, not rejected (BCCE-5896 decision 7).",
+          "enum": ["imageVolume", "initContainer", "artifactManager"],
+          "default": "imageVolume"
+        },
+        "protocols": {
+          "type": "array",
+          "description": "Selected protocol contributions delivered as read-only k8s image volumes to bcce-is/bcce-ps/bcce-cms. Written by the provisioning wizard (BCCE-5639); a subchart may override with its own chart-level 'protocols' list. Empty (default) => no protocols mounted.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "version", "repo", "tag"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Protocol short-name (also the prot/<id> dir and the mount subdir), e.g. 'edi', 'ezcomm'.",
+                "minLength": 1
+              },
+              "version": {
+                "type": "string",
+                "description": "Protocol contribution version (payload dir /opt/tibco/bcce-protocol/<id>/<version>).",
+                "minLength": 1
+              },
+              "repo": {
+                "type": "string",
+                "description": "REPOSITORY NAME ONLY of the protocol contribution image, e.g. 'bcce-protocol-ezcomm' -- no registry host and no tag. The chart composes <registry>/<repo>:<tag> in bcceCommon.artifactImage, which is the ONLY place the three pieces meet (BCCE-6322). The CP catalog supplies this value and the provisioning wizard passes it through unglued; it replaces the pre-composed `image` key, which is no longer read anywhere in this chart. Writing a registry into this field double-prefixes it: <registry>/<yours>/<repo>:<tag>. The pattern forbids '/' for exactly that reason -- a path segment here is silently wrong at rc=0, and the step-3 recipe editor is a hand-editing path that reaches it.",
+                "pattern": "^[a-z0-9][a-z0-9._-]*$",
+                "minLength": 1
+              },
+              "tag": {
+                "type": "string",
+                "description": "Image tag of the protocol contribution image, e.g. '1.8.0.007-CP-T01' -- the catalog's `imageTag` for the selected version. SEPARATE FROM `version`, which names the protocol CONTRIBUTION and appears in the mount path /opt/tibco/bcce-protocol/<id>/<version>; the two move independently and a rebuild changes only this one. The pattern is the DOCKER TAG grammar -- a word character, then word characters, '.' and '-', bounded at 128 by maxLength -- and is deliberately NOT the lowercase-only pattern on `repo` beside it: tags are case-sensitive and the CP catalog ships uppercase ones, '1.8.0.007-CP-T01' above being a real shipped value, so reusing `repo`'s pattern here would reject the tags this chart is actually provisioned with. What it does catch is whitespace and other out-of-grammar characters, which bcceCommon.artifactImage would otherwise splice into a rendered `reference:` at rc=0 (BCCE-6322).",
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*$",
+                "minLength": 1
+              },
+              "pullPolicy": {
+                "type": "string",
+                "description": "Image pull policy for the protocol image volume. Optional; template defaults to IfNotPresent.",
+                "enum": ["Always", "IfNotPresent", "Never"],
+                "default": "IfNotPresent"
+              }
+            }
+          }
+        },
+        "supplements": {
+          "type": "array",
+          "description": "Selected runtime supplement bundles (JDBC drivers + FESI) delivered to bcce-is/bcce-ps/bcce-cms. Written by the provisioning wizard (BCCE-5639); a subchart may override with its own chart-level 'supplements' list. Empty (default) => nothing mounted. An entry has TWO possible sources, selected by global.supplementDeliveryMode: a prebuilt bundle image named by `repo` + `tag` (the imageVolume/initContainer modes) or a `files` list (what the user uploaded through the wizard, the artifactManager mode). The bundle is named by repository and tag, NOT by a pre-composed reference: the chart prefixes the registry itself in bcceCommon.artifactImage (BCCE-6322). See the anyOf note on the items schema.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "anyOf": [
+              { "required": ["repo", "tag"] },
+              { "required": ["files"] }
+            ],
+            "description": "anyOf, NOT oneOf, AND NOT a bare relaxation of the old required:[id,image] (BCCE-5896; first branch re-pointed from `image` to `repo`+`tag` by BCCE-6322). Three things are being expressed at once. (1) An entry needs a SOURCE: `{id}` alone must not validate, because it renders a volume and a mount with nothing to fill them -- a supplement that is silently absent at runtime, which is the S-10 failure shape this schema exists to stop. The image-backed source is now the PAIR `repo`+`tag` rather than a pre-composed `image`, so both are required together: a `repo` with no `tag` names no artifact, and the chart composes the registry itself. (2) It is anyOf rather than oneOf because an entry carrying BOTH sources is legal: under artifactManager an image-backed source is IGNORED rather than rejected (decision 7), so oneOf would refuse a values file the chart deliberately accepts. (3) Neither branch can be tied to the mode that uses it, because an items subschema cannot see global.supplementDeliveryMode -- a sibling of the array's parent. The template closes that half, and the two guards are deliberately BOTH kept rather than one replacing the other: bcceCommon.supplementInitContainers fails on a missing `files` under artifactManager, and bcceCommon.artifactImage fails on a missing `repo`/`tag` under the image-backed modes -- in supplementVolumes under imageVolume, and in supplementInitContainers under initContainer.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Bundle id (also the mount subdir); normally 'supplements'.",
+                "minLength": 1
+              },
+              "repo": {
+                "type": "string",
+                "description": "REPOSITORY NAME ONLY of the supplements bundle image, e.g. 'bcce-supplements' -- no registry host and no tag. The chart composes <registry>/<repo>:<tag> in bcceCommon.artifactImage (BCCE-6322); it replaces the pre-composed `image` key, which is no longer read anywhere in this chart. Required WITH `tag` under imageVolume and initContainer delivery; ignored under artifactManager, which fetches `files` instead. The pattern forbids '/': a path segment here double-prefixes the composed name, silently, at rc=0.",
+                "pattern": "^[a-z0-9][a-z0-9._-]*$",
+                "minLength": 1
+              },
+              "tag": {
+                "type": "string",
+                "description": "Image tag of the supplements bundle image, e.g. '1.8.0.007'. Required WITH `repo` under imageVolume and initContainer delivery; ignored under artifactManager. Same DOCKER TAG grammar as global.protocols[].tag -- a word character, then word characters, '.' and '-', bounded at 128 by maxLength -- and deliberately NOT the lowercase-only pattern on `repo` above. Note the trap this shares a grammar to avoid: the supplements tag the CP catalog ships today is all-numeric ('1.7.1.007' at the time of writing), so a lowercase-only pattern would happen to accept it and the mistake would surface only on the first bundle rebuilt with an uppercase suffix -- which is what the protocol images already carry. The two tag fields are one grammar so neither can be reasoned about alone.",
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*$",
+                "minLength": 1
+              },
+              "pullPolicy": {
+                "type": "string",
+                "description": "Image pull policy for the supplements image volume. Optional; template defaults to IfNotPresent. Ignored under artifactManager, which pulls no image of its own.",
+                "enum": ["Always", "IfNotPresent", "Never"],
+                "default": "IfNotPresent"
+              },
+              "files": {
+                "type": "array",
+                "description": "EVERY file to fetch from Artifact Manager, as a {name, md5} pair, including supplements.json -- bcce-artifacts-lib.sh installs nothing without the manifest. Required under artifactManager delivery, meaningless otherwise. BARE STRINGS ARE THE PRE-BCCE-5896-t36 SHAPE AND ARE REJECTED, here and again in the template: without a digest the init container can only establish that a file is PRESENT, and Artifact Manager reports success even when what it stored is a cp-proxy 401 page or a previous upload of the same name. An instance carrying the old shape needs re-provisioning (or the supplement re-uploading) from a wizard new enough to send digests. THIS LIST IS ALSO PART OF THE CHANGE DETECTOR: the files live outside the release, so only what appears in these values can roll the pods. Since BCCE-5896 D-G every upload gets a fresh random uploadId and therefore a new `stagingPath`, and since t36 a changed file changes its `md5` here -- so the same filename carrying new bytes now does roll the pods, which it did not before.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "md5"],
+                  "description": "One uploaded file and the digest it must match. Both fields reach a shell loop in the fetch init container (the copy arms use exec form; a loop cannot), so both are quoted there AND constrained here -- the patterns are a SECURITY CONTROL paired with that quoting, not tidiness.",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "A bare filename. Forbidding '/' stops path traversal out of the artifact directory, which shell quoting alone would faithfully preserve, and requiring an alphanumeric first character stops '..'. Widening this pattern means re-reading the init container's quoting first.",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                      "minLength": 1
+                    },
+                    "md5": {
+                      "type": "string",
+                      "description": "Lowercase hex md5 of the uploaded bytes, as the CP web-server computed it while the upload streamed in (formidable hashAlgorithm 'md5') and returned it from POST /cp/bcce/v1/files/store. The init container compares this against md5sum of every file it fetches -- before the fetch, where a mismatch means stale bytes and triggers a re-fetch, and after it, where a mismatch fails the pod. It must come from OUTSIDE the fetched set: supplements.json cannot vouch for itself, being one of the files fetched. A corruption check, not a security control.",
+                      "pattern": "^[a-f0-9]{32}$"
+                    }
+                  }
+                },
+                "minItems": 1
+              },
+              "stagingPath": {
+                "type": "string",
+                "description": "Where Artifact Manager fetches this supplement FROM: the docroot-relative path of the staged upload on the Control Plane file server, `bcce-uploads/<subscriptionId>/<dataPlaneId>/<uploadId>`, written verbatim by the provisioning wizard. Required under artifactManager delivery, meaningless otherwise (the template enforces that pairing, since an items subschema cannot see global.supplementDeliveryMode). It is NOT the path files are stored at -- that is composed by the chart from global.cp.dataplaneId and the instance name. BCCE-5896 D-G: the init container POSTs /v1/artifacts itself when the read-back misses, and this is the only coordinate in the recipe that names the source, so an entry without it can never trigger a fetch. Store it BARE: the leading and trailing slashes AM's naive URL concatenation requires are added by the template, and a value carrying its own would produce `//` and a 401 that AM stores as the artifact.",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

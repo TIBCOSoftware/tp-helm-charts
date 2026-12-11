@@ -1,0 +1,939 @@
+# ============================================================================
+# BCCE ConfigStore Management Server (CMS) Helm Chart Values
+# ============================================================================
+
+# ============================================================================
+# CHART-LEVEL OVERRIDES
+# These values override the corresponding global values for this chart only
+# Global configuration is inherited from the umbrella chart (bcce)
+# ============================================================================
+
+# NOTE: chart-level `namespace` was REMOVED. All services in a BCCE instance must
+# share one namespace (cross-service URLs resolve siblings in the caller's own
+# namespace). Use umbrella global.namespace; setting it here now fails the render.
+
+# Chart-level external host
+# Precedence: externalHost > global.externalHost
+externalHost: ""
+
+# NOTE: chart-level `imagePullSecrets` was REMOVED (BCCE-6009).
+# It was read by NOTHING anywhere in the chart tree - declared in 8 subcharts, zero
+# consumers - so the comment above was never true. Use global.imagePullSecrets.
+
+# Chart-level labels
+# Merge with global labels (chart labels win on key collision)
+labels: {}
+
+# Chart-level annotations
+# Merge with global annotations (chart annotations win on key collision)
+annotations: {}
+
+# NOTE: chart-level `registryCredentials` was REMOVED (BCCE-6009, category G).
+# A BCCE instance pulls from ONE registry, so it needs ONE credential. The chart tier
+# created a near-duplicate dockerconfigjson Secret per service holding the same
+# password (measured: 6 charts with create=true -> 5 Secrets, vs 1 via global).
+# Use global.registryCredentials, or global.registryCredentials.existingSecret.
+
+# NOTE: chart-level `helperImages` was REMOVED (BCCE-6009, category G).
+# The helper utility is one shared image for the whole instance — no deployment needs
+# bcce-cms to use a different one from its siblings — so it has a single tier:
+# global.helperImages.helperUtility.{registry,repository,tag}.
+# Removing the chart tier also removes the partial-override trap it carried: setting
+# only `registry` or only `repository` aborted the render, and setting only `tag`
+# emitted `image: <registry>/:<tag>` — an empty repository that passes YAML, schema
+# and lint, then fails at pull time.
+
+# ============================================================================
+# REPLICA COUNT
+# ============================================================================
+replicaCount: 1
+
+# ============================================================================
+# CONTAINER IMAGE CONFIGURATION
+# ============================================================================
+# Do not modify these settings unless you want a chart level overrides
+# It will default to the global values by default
+image:
+  # NOTE: chart-level `registry` was REMOVED (BCCE-6009, category G). Services,
+  # protocols, supplements and the helper utility all come from ONE registry ->
+  # global.imageRegistry. BCCE-6322 removed the per-artifact registry override along
+  # with the `image` key it rode on: an artifact is named by `repo` + `tag` and the
+  # chart prefixes the registry itself, in bcceCommon.artifactImage.
+  
+  # Image repository (name without registry and tag)
+  # If registry is set, use just image name: bcce-cms
+  # If registry is empty, use full path: <REGISTRY_HOST>:<REGISTRY_PORT>/bcce-cms
+  #
+  # ⚠ IN cp MODE THIS VALUE IS A BASE, NOT THE FINAL REPOSITORY (BCCE-6322).
+  # BCCE ships three CMS images that differ ONLY in the bundled search client, and in cp
+  # the operator chooses the engine on the CP Search Resource. So while this value is
+  # still `bcce-cms`, bcceCommon.resolveImage appends the variant that matches that
+  # choice, via bcceCommon.cmsImageVariantSuffix:
+  #
+  #     installMode   Search Resource   image repository
+  #     cp            none attached     bcce-cms        <- CORRECT: no backend, no client
+  #                                                        (the rdbms transaction store, BCCE-6370)
+  #     cp            Elasticsearch     bcce-cms-es9       to get wrong. Not a defect,
+  #     cp            OpenSearch        bcce-cms-os        do not "promote" it to -es9.
+  #     standalone    anything          bcce-cms        <- never derived; set it yourself
+  #
+  # CP offers Elasticsearch and OpenSearch only, so `bcce-cms` (the es8/RHLC client, which
+  # cannot do API-Key auth) is never selected by a cp instance that HAS a Search Resource.
+  #
+  # SETTING THIS TO ANYTHING ELSE TURNS THE DERIVE OFF, by design. The suffix is appended
+  # only while the base is still the unmodified chart name, so `bcce-cms-es9` stays
+  # `bcce-cms-es9` (it does not become `bcce-cms-es9-es9`) and an operator's own mirror
+  # name such as `my-cms` is passed through untouched. Pin a variant here if you want to
+  # override the engine-derived choice.
+  #
+  # STANDALONE IS UNTOUCHED: the derive is gated on installMode==cp, so a standalone
+  # render is byte-identical with or without this feature — including a standalone
+  # instance whose global.search.searchType is opensearch. Choose the image yourself there.
+  #
+  # BCCE-6370 (rdbms): every image runs global.search.searchType=rdbms — an es8/es9/os image
+  # carries a search client that never connects. The product build also produces an ES-free
+  # rdbms variant (CMS/build-rdbms.sh, services/cms.rdbms); build-images.sh names it bcce-cms
+  # like every variant, so you select it by tag (image.tag / global.imageTag), not by
+  # repository. The cp derive does not select it (no bcce-cms-rdbms repository is published
+  # by the CP buildpack yet).
+  repository: "bcce-cms"
+  
+  # Image tag
+  # The version of BCCE that you would be installing
+  tag: ""
+  # MANDATORY: set a non-empty image tag (e.g. 1.6.1.004)
+
+  # NOTE: `pullPolicy` and `pullSecrets` were REMOVED here (BCCE-6009, category G).
+  #
+  # pullPolicy  -> use global.imagePullPolicy. Pull policy is a property of the
+  #   environment, not of this service; no deployment needs bcce-cms to pull
+  #   differently from its siblings. The chart tier was also non-empty, which made
+  #   global.imagePullPolicy unreachable for every chart that shipped one.
+  #
+  # pullSecrets -> use global.imagePullSecrets. The chart tier did not merge with the
+  #   global list, it REPLACED it — and silently discarded the Secret that
+  #   registryCredentials.create had just generated.
+
+# ============================================================================
+# INIT CONTAINERS CONFIGURATION
+# ============================================================================
+# Init containers run before the main application container
+# They are executed in the order listed below
+initContainers:
+  # Database connectivity check
+  # Ensures database is accessible before starting the main application
+  checkDbConnectivity:
+    enabled: true
+    timeout: 30
+    retries: 3
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+  # Search (Elasticsearch/OpenSearch) connectivity check.
+  #
+  # PORTED FROM THE 1.7.x LINE, where it lived on auditsafe-ds
+  # (charts/auditsafe-ds/templates/deployment.yaml). 1.8.0 folded AuditSafe DS into
+  # bcce-cms, so the check has to come with it — CMS now loads
+  # elasticsearch.properties itself and cannot do audit work without a reachable
+  # search engine. Without this container a bad or missing search host is not
+  # noticed until CMS is already running and audit writes fail.
+  #
+  # Defaults match the 1.7.x source (enabled/30/3) so the ported behaviour is the
+  # same, not a re-specification.
+  #
+  # ⚠️ SUPERSEDED 2026-09-09 (BCCE-5706). This block used to say a blank host would
+  # "FAIL HERE, loudly ... which is the intended behaviour", on the stated premise
+  # that "there is no CP Resource supplying it yet ... Until then". That premise no
+  # longer holds: BCCE-5706 delivered exactly that resource (CP SEARCHCONFIG), so the
+  # stopgap has reached the "until then" it was scoped to.
+  #
+  # This flag is now ANDed, IN CP MODE ONLY, with bcceCommon.search.present in
+  # templates/deployment.yaml: on cp the container runs only when a Search Resource is
+  # actually attached. `enabled: false` still opts out deliberately, in either mode.
+  #
+  # STANDALONE IS UNCHANGED — the probe still runs whenever this flag is true, and a
+  # blank global.search.host still fails loudly here. That is deliberate (decision
+  # 2026-09-10), not an oversight: the two modes declare different contracts. cp says
+  # search is OPTIONAL (capability manifest SEARCHCONFIG "required": false, and the
+  # 1.8.0 recipe), so a searchless instance is legitimate and must not be bricked.
+  # Standalone declares global.search.host required at runtime and has no
+  # optional-search concept, so this probe remains its only blank-host signal — which
+  # is precisely what the superseded text below was arguing for, and it still holds
+  # for this mode.
+  #
+  # MEASURED on a live DP before the fix: a cp-mode instance with no Search Resource
+  # attached never started, because this probe aborted on a blank SEARCH_HOST before
+  # the main container ran — while the 1.8.0 recipe declares search OPTIONAL.
+  #
+  # ⚠️ UNRESOLVED, and worth a decision rather than a default: the superseded text also
+  # argued "CMS genuinely needs search, and failing at init is far better than a green
+  # pod whose audit path is dead". That argument does NOT rest on the stale premise and
+  # may still be correct. It contradicts both the 1.8.0 recipe ("Search connectivity is
+  # now OPTIONAL") and the CP capability manifest (SEARCHCONFIG "required": false). If
+  # CMS genuinely cannot function without search, the right fix is to make the resource
+  # REQUIRED in the manifest — not to keep a probe that fails only after provisioning
+  # has already been allowed to proceed without one.
+  #
+  # BCCE-6370: that question is now answered by the rdbms transaction store — a cp
+  # instance with no Search Resource IS an rdbms instance, and audit lives in the database.
+  # The probe is never rendered in rdbms mode (either install mode), whatever this flag says.
+  checkSearchConnectivity:
+    enabled: true
+    timeout: 30
+    retries: 3
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+# ============================================================================
+# DATABASE CONFIGURATION
+# ============================================================================
+# Nothing about the database is configured here any more, and this chart has no
+# `database:` key at all — the same shape as every other subchart.
+#
+# BCCE-6029 moved the CONNECTION (url/driver/username/password) to
+# global.database.* in the umbrella, because one BCCE instance means one database
+# and cms/is/ps must all agree on it. BCCE-6036 moved the remaining dialect and
+# behaviour knobs to the same tier: they describe that one instance-wide database
+# too, they are read identically in standalone and cp, and keeping them here made
+# cms the last chart with a database section for three values.
+#
+# Setting ANY of these at this level is now a hard render error naming the
+# replacement (bcceCommon.assertRemovedValues) rather than a silently ignored key.
+#
+# NOTE: url removed (BCCE-6029). Use global.database.url.
+# NOTE: driver removed (BCCE-6029). Use global.database.driver.
+# NOTE: username removed (BCCE-6029). Use global.database.username.
+# NOTE: password removed (BCCE-6029). Use global.database.password,
+#       or global.database.existingSecret to supply your own Secret.
+# NOTE: profile removed (BCCE-6036). Use global.database.profile.
+# NOTE: showSql removed (BCCE-6036). Use global.database.showSql.
+# NOTE: hikariPoolSize removed (BCCE-6036). Use global.database.hikariPoolSize.
+
+# ============================================================================
+# BCCE CONFIGURATION
+# ============================================================================
+bcce:
+  # REST API rate limiting
+  rest:
+    rateLimit: 3  # Max bcce login calls per second from each pod
+  # Installation configuration
+  installation:
+    prefix: "AX.BCCE"
+    name: "BCCE-CONTAINER"
+  # Admin password expiry (months)
+  admin:
+    pwdExpiredMonth: 6  # Default: 6 months (max: 240)
+
+# ============================================================================
+# CMS SERVICE CONFIGURATION
+# ============================================================================
+cms:
+  # Server configuration
+  server:
+    port: 6070
+  # Disable UAC
+  disableUac: false
+  # SSO redirect URLs (set when as_https / pmp_https are enabled)
+  asRedirectUrl: ""    # e.g. https://host:port/sso/oidc/callback
+  pmpRedirectUrl: ""   # e.g. https://host:port/sso/oidc/callback
+  # ForesightREST, for PMP's Self-Validation Tool. CMS posts the partner's
+  # document to fsrest and reads the verdict back. Same property name bcce-is uses
+  # (fsRestProperties.server.baseUrl), so keep the two in step.
+  fsRest:
+    # Blank = derive http://<release>-fsrest.<namespace>.svc.cluster.local:8080/ForesightREST
+    # in the deployment template, from the fsrest SUBCHART's own name. Set only for a
+    # genuinely custom URL (e.g. an fsrest outside the cluster).
+    #
+    # NOT bcce-cms:6070 -- CMS does not serve /ForesightREST (403, unmapped). fsrest is
+    # its own optional subchart on 8080 and was NOT folded into CMS by the 1.8.0
+    # consolidation; the cms:6070 URLs in charts/fsrest are fsrest's callbacks INTO CMS,
+    # which is the other direction. See BCCE-6027.
+    #
+    # NOTE: blanking this does NOT blank the env var. `default`
+    # treats "" as empty and substitutes the derived URL, so the rendered value is never
+    # empty and CMS's null-client guard is unreachable from a helm install. It
+    # still protects a non-helm run. bcce-is behaves identically — that parity is the point.
+    baseUrl: ""
+
+# ============================================================================
+# TCTA CONFIGURATION
+# ============================================================================
+tcta:
+  restRateLimit: 3   # Max TCTA REST calls per second from each pod
+
+# ============================================================================
+# TAS CONFIGURATION
+# ============================================================================
+tas:
+  resendDelayTime: "15"   # Minutes before failed TAS audit messages are resent
+
+# ============================================================================
+# ELASTICSEARCH / OPENSEARCH CONFIGURATION
+# ============================================================================
+# Nothing about search connectivity is configured here any more, and this
+# chart has no `elasticsearch:` key at all (BCCE-6042). bcce-cms is the sole
+# consumer of Elasticsearch/OpenSearch on 1.8.0, but the connection moved to
+# the same global tier as database: for consistency, to leave room for Phase
+# 4's CP Search resource, and to fix a latent bug — the old chart default was
+# populated by the umbrella's _sharedElasticsearch YAML anchor/alias, which
+# resolves at Helm parse time, so neither -f nor --set could reach it and the
+# override was discarded silently (BCCE-5988). A plain global key has no such
+# indirection.
+#
+# Setting ANY of these at this level is now a hard render error naming the
+# replacement (bcceCommon.assertRemovedValues) rather than a silently ignored
+# or silently-overridden key.
+#
+# BCCE-5706: the global tier itself was RENAMED, global.elasticsearch ->
+# global.search (values tier only — every wire-level ConfigMap key/Java @Value
+# binding stays frozen at its existing elasticsearch_*/elasticsearch.* name).
+# Every "Use global.elasticsearch.X" note below now reads global.search.X.
+#
+# NOTE: searchType removed (BCCE-6042). Use global.search.searchType.
+# NOTE: type removed (BCCE-6042), and RETIRED OUTRIGHT (BCCE-6140 design D2/§3) —
+#       superseding the BCCE-5706-era "KEPT, OpenSearch-only" note this used to
+#       carry. global.search.type now hard-fails on any value: PEM is the only
+#       trust mechanism on BOTH engines (D1), so OpenSearchClient's ESType
+#       switch that `type` drove is deleted too. See global.search.type's own
+#       retirement message (bcceCommon.assertRemovedGlobals) for the migration.
+# NOTE: schema removed (BCCE-6042), and RENAMED. Use global.search.scheme
+#       (http|https). The wire-level ConfigMap key/Java property stay
+#       elasticsearch_schema/elasticsearch.schema — only this values-tier name
+#       changed.
+# NOTE: host removed (BCCE-6042). Use global.search.host.
+# NOTE: port removed (BCCE-6042). Use global.search.port.
+# NOTE: opensearchSslHostVerification removed (BCCE-6042), and RENAMED
+#       (BCCE-5706 design §3.5/§4.3). Use global.search.hostnameVerification —
+#       the wire-level opensearch_ssl_host_verification/
+#       elasticsearch_ssl_host_verification ConfigMap keys stay frozen.
+# NOTE: username removed (BCCE-6042). Use global.search.username.
+# NOTE: password removed (BCCE-6042). Use global.search.password
+#       (plain text — see BCCE-5989/5992).
+# NOTE: keystore removed (BCCE-6042), and RETIRED OUTRIGHT (BCCE-5706 design
+#       §3.3) — there is no replacement value; it was never wired to anything
+#       reaching the running JVM in the first place. Use
+#       global.search.caCertSecretKey to name a trust anchor via the new
+#       PEM-based mTLS mechanism, or global.search.mtlsEnabled — the
+#       authoritative switch for full mutual TLS in standalone (BCCE-6147:
+#       flat, not derived from the client-cert pair; cp is unaffected and
+#       keeps deriving) — instead.
+# NOTE: keystorePassword removed (BCCE-6042), and RETIRED OUTRIGHT (BCCE-6140
+#       design D1/H-D2) — superseding the BCCE-5706-era "KEPT, OpenSearch-only"
+#       note this used to carry. global.search.keystorePassword now hard-fails
+#       on any value: it backed the JKS truststore load that D1 deletes.
+#
+# BCCE-5706 (design §3.1-§3.7) added eight new fields to global.search — see
+# build/deployment/helm/bcce/values.yaml for the full documented list:
+# apiKeyEncoded, mtlsEnabled (BCCE-6147: standalone-authoritative, flat — see its own
+# comment there; cp still derives, unaffected), certSecretName, caCertSecretKey,
+# mtlsClientPrivateKeySecretKey, mtlsClientCertSecretKey, validateCertificate,
+# includeSystemTrust. None of these have a chart-level equivalent to retire —
+# they are new, global-tier-only fields.
+
+# ============================================================================
+# SERVICE CONFIGURATION
+# ============================================================================
+service:
+  type: ClusterIP
+  # MANDATORY: set the service port
+  port: 6070
+  targetPort: 6070
+  annotations: {}
+  # External access configuration (NodePort/LoadBalancer exposure)
+  externalAccess:
+    enabled: false
+    # External host/IP for accessing the service (NodePort/LoadBalancer)
+    # If not set, falls back to global.externalHost
+    host: ""
+    # NodePort for external access (only used if enabled: true)
+    nodePort: 30001
+
+# ============================================================================
+# WEB-UI / HTTP INGRESS (CP mode) — BCCE-5946 T11
+# ============================================================================
+# bcce-cms (ConfigStore Management Server) is a Spring Boot REST app on port
+# 6070. In CP mode it CAN be exposed on the DP's own ingress controller (nginx
+# OR traefik — controller-agnostic via bcceCommon.capabilityIngress) under the
+# shared-host + instance-subpath model:
+#   host = <global.cp.resources.ingress.fqdn> (verbatim, shared across instances)
+#   path = <prefix>/<instance>/cms   (prefix = global.cp.capability.pathPrefix,
+#          fully configurable; wizard default /tibco/bcce/<dp_id>)
+# Delegates to the shared bcceCommon.capabilityIngress helper.
+#
+# OPT-IN / DEFAULT OFF (important): the helper AUTO-ENABLES ingress in CP mode
+# when `enabled` is ABSENT. bcce-cms must therefore ship an EXPLICIT
+# `enabled: false` so cms stays un-exposed unless the operator opts in with
+# `bcce-cms.ingress.enabled: true`. Do NOT remove the explicit false.
+ingress:
+  # DEFAULT OFF — explicit false is mandatory (the helper defaults absent -> true).
+  # Opt in per install with `bcce-cms.ingress.enabled: true`.
+  enabled: false
+  # Path segment under <prefix>/<instance>/  → <prefix>/<instance>/cms
+  pathSegment: cms
+  # Spring Boot REST app (not an SPA) → strip the instance subpath with no
+  # SPA/index.html fallback. Use `context` instead ONLY if cms is given a fixed
+  # server.servlet.context-path (BCCE-5946 D1: rewriteonly).
+  rewriteMode: rewriteonly
+  # bcce-cms service port (Spring Boot REST listener).
+  port: 6070
+  # nginx proxy buffer (large SSO/cookie headers under the subpath).
+  proxyBufferSize: "16k"
+  # Max upload/request body size (nginx client_max_body_size). Raises nginx's
+  # 1m default so large config imports through the ingress don't hit HTTP 413.
+  proxyBodySize: "200m"
+  # backendProtocol MUST be HTTP (BCCE-5955): CP terminates TLS at the ingress; cms
+  # runs plain HTTP. The chart does NO backend-HTTPS on any controller and fails fast
+  # if an HTTPS backend is configured (backendProtocol: HTTPS or ssl.enabled: true).
+  # Extra annotations merged onto the generated Ingress (optional).
+  annotations: {}
+
+# ============================================================================
+# CP AGENT-PATH ROUTE (BCCE-6226; flavour matrix completed by BCCE-6324)
+# ============================================================================
+# The Control Plane's route INTO this instance's cms, over the standard CP->DP
+# agent path (dp-proxy -> tibtunnel -> the DP agent ingress controller). This is
+# NOT the user-facing `ingress:` block above: different value tree
+# (global.cp.routeResources vs global.cp.resources), different class, different
+# host, different path head, different rewrite annotation. Do not merge them.
+#
+# ⚠ THE DEFAULTS ARE DELIBERATELY OPPOSITE AND THAT IS NOT AN OVERSIGHT.
+# `ingress.enabled` ships false (the cms console is opt-in); this ships true.
+# A user-facing console is a choice. The agent route is infrastructure: an
+# instance the Control Plane cannot query is a broken instance, so its default
+# must be "reachable". Do not "fix" the inconsistency.
+#
+# Rendered only when global.installMode == cp AND agentIngress.enabled.
+# The controller, class, host and fqdn all come from global.cp.routeResources.*,
+# which the umbrella values.yaml DOCUMENTS BUT DELIBERATELY DOES NOT DECLARE
+# (see its own note at the CP AGENT PATH block: declaring a live global.cp leaks
+# CP-only platform labels into standalone installs, measured). The template reads
+# every node with `dig` for exactly that reason. Nothing about the route is
+# configured here beyond the on/off switch and extra annotations.
+#
+# [BCCE-6324] The object emitted is NOT always an Ingress: openshiftRouter emits a
+# route.openshift.io/v1 Route, and a gatewayapi controller name emits a
+# gateway.networking.k8s.io/v1 HTTPRoute — alongside a named controller's object, or
+# instead of the built-in Ingress when no ingressController is set.
+agentIngress:
+  enabled: true
+  # [BCCE-6324] Annotations for the BUILT-IN ("") agent Ingress only — the DP's own
+  # haProxy controller. These are bwprovisioner's chart defaults (its
+  # ingress.annotations), carried by the live BW agent route on the same controller.
+  # Named controllers never get them, as in BW. Override a key through `annotations`
+  # below, or remove one by setting it to null.
+  builtinAnnotations:
+    haproxy.org/cors-enable: "true"
+    haproxy.org/load-balance: leastconn
+    haproxy.org/src-ip-header: X-Real-IP
+  # Extra annotations laid over EVERY Ingress or Route this route renders (optional):
+  # over builtinAnnotations on the built-in Ingress, and over the DP admin's
+  # global.cp.routeResources.ingress.annotations on a named controller (haProxy |
+  # nginx | traefik Ingress, openshiftRouter Route). On a shared key this value wins.
+  # The DP admin's annotations are bwprovisioner's behaviour; this layer is BCCE's own.
+  #
+  # ⚠ NOT applied to the HTTPRoute, matching bwprovisioner, whose gatewayapi block
+  # likewise carries no annotations stanza. Gateway-API routing behaviour is
+  # configured through filters and the parent Gateway, not through annotations, so
+  # an ingress-controller annotation forwarded there would be inert rather than wrong.
+  annotations: {}
+
+# ============================================================================
+# HEALTH CHECK CONFIGURATION
+# ============================================================================
+healthcheck:
+  enabled: true
+
+  liveness:
+    path: /cms/v1/serverInfo/status
+    initialDelaySeconds: 180
+    periodSeconds: 60
+    timeoutSeconds: 10
+    failureThreshold: 3
+  readiness:
+
+    path: /cms/v1/serverInfo/status
+    initialDelaySeconds: 180
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+# ============================================================================
+# RESOURCES
+# ============================================================================
+# Resource requests and limits for the main application container.
+# - 'requests' is what Kubernetes reserves for scheduling (baseline).
+# - 'limits' caps the container at runtime to prevent resource hogging.
+# Adjust according to your workload and node sizes.
+#
+# To override at install-time:
+# - Helm CLI (example): --set bcce-cms.resources.requests.cpu=500m
+# - Or set a profile in your custom-values.yaml and pass with -f
+#
+# Note: Init containers should use their own resource blocks if they
+# need different resource profiles (see initContainers.checkDbConnectivity.resources).
+#
+# Recommended starting defaults are provided below; tune by monitoring CPU/memory.
+#
+# Quick tuning tips:
+# - If pods are Pending, increase requests or check node capacity.
+# - If pods are OOMKilled, increase memory limits.
+# - If CPU throttling occurs, increase CPU limits/requests.
+#
+# See also: `kubectl top pods` and your cluster monitoring for actual usage.
+resources:
+  # MANDATORY: resource limits and requests are required by the schema
+  limits:
+    # MANDATORY: CPU limit (e.g. 500m)
+    cpu: 500m
+    # MANDATORY: Memory limit (e.g. 3Gi) -- raised from 2Gi (BCCE-6131) to give the
+    # newly-explicit -Xms512m -Xmx1024m heap room for non-heap footprint.
+    memory: 3Gi
+  requests:
+    # MANDATORY: CPU request (e.g. 500m)
+    cpu: 500m
+    # MANDATORY: Memory request (e.g. 1Gi) -- raised from 1Gi (BCCE-6131). MEASURED on
+    # cluster bcce180 at revision 6: CMS idles at 1148Mi RSS (heap committed 770Mi,
+    # Metaspace 142Mi), i.e. 112% of a 1Gi request, making it Burstable and a prime
+    # eviction candidate under node pressure before it had done any work. Once the
+    # -Xmx1024m heap is fully resident the working set lands near 1.4Gi, so 1536Mi is
+    # the steady state this pod should actually be guaranteed. The 3Gi limit is
+    # unchanged -- this corrects the request, which was the wrong number, not the cap.
+    memory: 1536Mi
+
+# ============================================================================
+# POD SECURITY CONTEXT
+# ============================================================================
+# Kubernetes `podSecurityContext` applies at the Pod level and controls
+# security attributes that are shared by all containers in the Pod. Use this
+# to set UID/GID defaults, file system group ownership and behavior that the
+# kernel enforces for all containers. These settings are applied by the
+# kubelet when the Pod is created.
+#
+# Common fields and guidance:
+# - `runAsUser`: the default UID for processes in all containers. Use this to
+#   avoid running as root (recommended for security). Example: 1000
+# - `runAsGroup`: the default GID for processes in all containers. Example: 2000
+# - `fsGroup`: controls the group ownership of mounted volumes. Files created
+#   by the container will be owned by this GID. Useful for shared volume access.
+# - `runAsNonRoot`: set to `true` to ensure containers do not run as UID 0.
+# - `fsGroupChangePolicy`: controls how the kubelet changes ownership on mounts
+#   (e.g., `Always`, `OnRootMismatch`). Use with care on large volumes.
+#
+# Notes:
+# - These values apply to all containers in the Pod. If a particular container
+#   needs a different UID/GID, configure `securityContext` on the specific
+#   container instead.
+# - Be careful changing `fsGroup` on large PVCs as it can cause long startup
+#   times while ownership is updated.
+#
+# BCCE-6027 (S-4): fsGroup is 2000, not the legacy 3000. CMS/Dockerfile does
+# `groupadd bcceGroup --gid 2000` + `useradd bcceUser --uid 1100 --gid 2000`, so 2000 is the
+# process's own gid; gid 3000 exists in no image in the fleet.
+#
+# fsGroup is NOT inert here even though bcce-cms has no data volume. Per design
+# D3.2 the kubelet applies fsGroup to secret/configMap/projected volumes, and this
+# pod mounts six (search-mtls gated off by default; BCCE-6140 retired the separate
+# truststore mount, D1): log4j, credentials, customized, encryption-key, elasticsearch,
+# search-mtls. Under 3000 those were group-owned by a gid the process is
+# not a member of, and readable only because every one of them rendered with
+# defaultMode unset, i.e. 0644 world-readable. Same latent shape as S-18.
+#
+# BCCE-6027 (P1-T20): that world-readable fallback is now CLOSED -- every one of those
+# volumes sets `defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}` (0640), so
+# the world bit is gone and the GROUP bit is what grants access. That makes the fsGroup
+# value above load-bearing rather than merely tidy: with 0640 and the legacy 3000 the
+# process would have had NO path to its own credentials at all, where before it still
+# had the world bit to fall back on. 2000 is what makes 0640 work here.
+#
+# Blast radius is nil: secret volumes are tmpfs, rebuilt on every pod start, so
+# there is no on-disk state to migrate. No fsGroupChangePolicy here -- that exists
+# to avoid a recursive chown of a large store, and these volumes are tiny.
+#
+# BCCE-6027 (S-25): seccompProfile RuntimeDefault, at POD level -- seccomp is one of
+# the few securityContext fields a container genuinely inherits, so one entry covers
+# the app container and every init container. PSA `restricted` requires it on every
+# workload and it was set on none.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1100
+  runAsGroup: 2000
+  fsGroup: 2000
+  seccompProfile:
+    type: RuntimeDefault
+
+# ============================================================================
+# CONTAINER SECURITY CONTEXT
+# ============================================================================
+# Kubernetes `securityContext` for containers controls process-level security
+# settings specific to each container. This block sets defaults for the main
+# application container (the `containers[*].securityContext` in the Deployment).
+#
+# Common fields and guidance:
+# - `allowPrivilegeEscalation`: when `false` prevents processes from gaining
+#    more privileges (recommended `false`).
+# - `readOnlyRootFilesystem`: when `true` makes the root filesystem read-only
+#    which improves security; set to `false` only if the app needs to write to
+#    the container filesystem.
+# - `capabilities`: drop Linux capabilities you don't need (drop `ALL` then
+#    add back specific ones only if required). Avoid granting `CAP_NET_RAW` unless
+#    required.
+# - `runAsNonRoot` and `runAsUser`: ensure the container runs as a non-root UID.
+#
+# Notes:
+# - `podSecurityContext` is applied before `securityContext` and container-level
+#   `securityContext` can override pod defaults for that specific container.
+# - When using `readOnlyRootFilesystem: true` you may need to provide writable
+#   `emptyDir` or PVC mounts for application state or temp directories.
+# - Test security changes in a controlled environment to verify behavior.
+# - BCCE-6375: in cp mode the Deployment FORCES readOnlyRootFilesystem to true,
+#   whatever is set below, and mounts emptyDirs at the only paths CMS writes
+#   (measured): /tmp, and data, logs, resources, plugins, prot, ext and config
+#   under /usr/bcce-cms. The `false` below is therefore the STANDALONE value.
+#   Standalone stays writable on purpose: its images carry their protocols baked
+#   into plugins/ and config/, an emptyDir there would hide them, and CMS
+#   deregisters every protocol it cannot find in plugins/ at startup.
+#
+# BCCE-6027 (P1-T19): identity REMOVED from this block -- it held `runAsNonRoot: true`
+# and `runAsUser: 1100`, byte-identical to podSecurityContext above. Same redundancy
+# P1-T19 deleted from the wait-for-cms init containers in bcce-cas and fsrest, just in
+# the main container: this container runs the POD'S OWN image, so it can never need an
+# identity the pod does not have, and the duplicate only created a second place for the
+# two to drift. Effective identity is unchanged (1100:2000, runAsNonRoot true, all
+# inherited). Identity is overridden per container ONLY when the container runs a
+# DIFFERENT image whose required identity differs -- fleet-wide that is exactly three
+# containers, none of them here. What stays is hardening, and it stays because it must:
+# these three are container-only fields that no pod can express and no container
+# inherits, so moving them up would silently delete them.
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+
+# ============================================================================
+# SERVICE ACCOUNT
+# ============================================================================
+serviceAccount:
+  # Specifies whether a service account should be created
+  create: true
+  # Annotations to add to the service account
+  annotations: {}
+  # The name of the service account to use.
+  name: ""
+
+# ============================================================================
+# RBAC
+# ============================================================================
+# [BCCE-5697 / W6] CMS is the ONLY BCCE service that talks to the Kubernetes
+# API, and only in cp mode: it writes the GS startup token into the Secret the
+# chart renders empty. One rule, one named object, get/update/patch.
+#
+# The Role and RoleBinding are ALSO gated on installMode=cp, so this flag alone
+# does not produce them -- on standalone the same Secret is a chart-built
+# operator credential and granting CMS write access to it caused a measured
+# silent overwrite/revert ping-pong.
+#
+# 🟡 Development scaffold. CP's position (PCP-23352) is that capability charts
+# should not create RBAC at all; W13 deletes these once dp-configure-namespace
+# ships the grant (PCP-23315). Do not build anything on this flag's existence.
+rbac:
+  create: true
+
+# ============================================================================
+# TIMEZONE CONFIGURATION
+# ============================================================================
+# - Set to a valid TZ name (for example: "UTC" or "America/Los_Angeles").
+# - Per-chart `timezone` overrides the umbrella `global.timezone` fallback.
+# - When an effective timezone exists, the chart will add a `TZ` env var. For
+#   `JAVA_OPTS`: if a `JAVA_OPTS` entry is already present (via `javaOpts`
+#   above, or via a literal entry re-added to `env`), the chart appends
+#   `-Duser.timezone=<tz>` to it. If no `JAVA_OPTS` entry is present at all,
+#   the chart CREATES one containing only `-Duser.timezone=<tz>` (BCCE-6131:
+#   this sentence corrects an earlier version of this comment, which claimed
+#   the chart would never do this -- it already did, independent of this
+#   ticket; see bcceCommon.renderEnvWithJavaTZ in bcce-common/templates/
+#   _helpers.tpl). This chart's own `javaOpts` default above means that path
+#   is no longer reachable at the shipped defaults -- it only fires for an
+#   operator who blanks `javaOpts` back out while leaving a timezone set.
+timezone: ""
+
+# ============================================================================
+# LOGGING
+# ============================================================================
+# The Fluent Bit log-shipper sidecar is NOT configured here (BCCE-6564): it is ONE
+# instance-wide setting, global.logging.fluentbit.{enabled,image,resources} in the umbrella
+# values.yaml. A `logging.fluentbit` block on this or any other subchart fails the render.
+#
+# The BcceLogFile appender the sidecar tails is NOT in config/log4j2.xml — it lives in the
+# sibling asset config/log4j2-fluentbit.xml, rendered as the -log4j2-fluentbit Secret on every
+# install (BCCE-6564 D23); the pod mounts it on the same switch that mounts /bcce-logs.
+# Appender and mount ship together or not at all; see the header of that asset for the
+# measured reason. Edits to config/log4j2.xml
+# must be mirrored into config/log4j2-fluentbit.xml or they apply only with the switch off.
+logging:
+  # BCCE-4941 (R1/R2): per-service log-level overrides. Empty = inherit global.logging.*
+  # (INFO/ERROR if that's also unset — see bcceCommon.logging.rootLevel/.frameworkLevel).
+  # A non-empty value here wins over global.logging.*.
+  rootLevel: ""        # effective default: INFO
+  frameworkLevel: ""   # effective default: ERROR (org.hibernate, Spring tx/orm, pooling)
+
+# ============================================================================
+# SECRETS CONFIGURATION
+# ============================================================================
+secrets:
+  # NOTE: database removed (BCCE-6029). It backed a per-chart database.properties
+  #       file that CMSUtil loaded AFTER its environment and applied over it, so a
+  #       chart-level credential silently outranked the shared one. The file, its
+  #       volume and its Secret are all retired; the credential now reaches the pod
+  #       only as env from the umbrella's single Secret. Use
+  #       global.database.{username,password}, or global.database.existingSecret.
+
+  # Log4j2 secret configuration (mounted as volume: bcce-cms-log4j)
+  # Set create=false and provide existingSecret to use shared log4j config
+  log4j2:
+    name: "bcce-cms-log4j2"
+    create: true
+    existingSecret: ""  # Set to "common-log4j2" to use a shared log4j2 secret
+    # Path used by .Files.Get when the file is bundled in the chart.
+    # You can provide the file content at install time using Helm's --set-file, for example:
+    #   helm install bcce-cms ./bcce-cms --set-file secrets.log4j2.configFile=./my-log4j2.xml
+    # In that case the file contents will be available to the template via .Values.secrets.log4j2.configFile
+    configFile: "config/log4j2.xml"
+    mountPath: "/usr/bcce-cms/log4j"
+    key: "log4j2.xml"  # BCCE-4941 (R6): was secrets.log4j2.keys.config, converged across all
+                        # seven log4j services onto this one leaf name.
+
+  # Credentials secret (mounted as volume: bcce-cms-credentials)
+  # Set create=false and provide existingSecret to use shared credentials
+  credentials:
+    name: "bcce-cms-credentials"
+    create: true
+    existingSecret: ""  # Set to "common-credentials" to use a shared credentials secret
+    # Path used by .Files.Get when the file is bundled in the chart.
+    # You can provide the file content at install time using Helm's --set-file, for example:
+    #   helm install bcce-cms ./bcce-cms --set-file secrets.credentials.configFile=./my-credentials.properties
+    # In that case the file contents will be available to the template via .Values.secrets.credentials.configFile
+    configFile: "config/credentials.properties"
+    mountPath: "/usr/bcce-cms/credentials"
+    keys:
+      config: "credentials.properties"
+      
+  # Customized properties secret (mounted as volume: bcce-cms-customized)
+  customized:
+    name: "bcce-cms-customized"
+    create: true
+    existingSecret: ""
+    # Path used by .Files.Get when the file is bundled in the chart.
+    # You can provide the file content at install time using Helm's --set-file, for example:
+    #   helm install bcce-cms ./bcce-cms --set-file secrets.customized.configFile=./my-customized.properties
+    # In that case the file contents will be available to the template via .Values.secrets.customized.configFile
+    configFile: "config/customized.properties"
+    mountPath: "/usr/bcce-cms/customized"
+    keys:
+      properties: "customized.properties"
+      
+  # Encryption key secret (mounted as volume: bcce-cms-encryption-key)
+  encryptionKey:
+    name: "bcce-cms-encryption-key"
+    create: true
+    existingSecret: ""
+    # Path used by .Files.Get when the file is bundled in the chart.
+    # You can provide the file content at install time using Helm's --set-file, for example:
+    #   helm install bcce-cms ./bcce-cms --set-file secrets.encryptionKey.configFile=./my-encryption_key.properties
+    # In that case the file contents will be available to the template via .Values.secrets.encryptionKey.configFile
+    configFile: "config/encryption_key.properties"
+    mountPath: "/usr/bcce-cms/key"
+    keys:
+      properties: "encryption_key.properties"
+
+  # Elasticsearch/OpenSearch properties secret (mounted as volume: bcce-cms-elasticsearch)
+  # Contains connection credentials; bundled default: config/elasticsearch.properties
+  # Not created or mounted when the transaction store is rdbms (BCCE-6370), whatever
+  # create/existingSecret say.
+  elasticsearch:
+    name: "bcce-cms-elasticsearch"
+    create: true
+    existingSecret: ""
+    configFile: "config/elasticsearch.properties"
+    mountPath: "/usr/bcce-cms/elasticsearch"
+    keys:
+      properties: "elasticsearch.properties"
+
+  # BCCE-6140 (design §5.3/D7) — Search TLS certificate material, CREATE mode.
+  # RETIRES `truststore` above (D1: JKS is gone, PEM is the only trust mechanism on both
+  # engines). The existing REFERENCE mode (global.search.certSecretName + the three
+  # *SecretKey fields, always assumed to already exist) is unaffected — this adds a second,
+  # chart-created supply mode so a standalone install needs no separate `kubectl create
+  # secret` step, mirroring what `truststore.create` used to offer for JKS.
+  # STANDALONE ONLY (secret-search-cert.yaml fails the render in cp mode) — in cp mode the
+  # cert Secret is always a reference the CP hands us, never a value Helm can see.
+  # Fails the render if BOTH this and global.search.certSecretName are set (ambiguous).
+  # Fails the render when the transaction store is rdbms (BCCE-6370, decision O4) — there
+  # is no search engine for the certificate to secure.
+  #   --set-file bcce-cms.secrets.searchCert.caCert=./ca.crt
+  #   --set-file bcce-cms.secrets.searchCert.clientKey=./client.key   # mTLS only
+  #   --set-file bcce-cms.secrets.searchCert.clientCert=./client.crt  # mTLS only
+  searchCert:
+    name: "bcce-cms-search-cert"
+    create: false
+    caCert: ""
+    clientKey: ""
+    clientCert: ""
+    keys:
+      caCert: "caCert"
+      clientKey: "clientKey"
+      clientCert: "clientCert"
+
+# ============================================================================
+# VOLUME MOUNTS
+# ============================================================================
+volumeMounts:
+  # NOTE: database removed (BCCE-6029) — nothing is mounted for the database any
+  #       more; see the secrets.database note above.
+
+  # Log4j2 configuration volume mount
+  log4j2:
+    name: "bcce-cms-log4j"
+    mountPath: "/usr/bcce-cms/log4j"
+    readOnly: true
+    secretName: "bcce-cms-log4j2"
+    
+  # Credentials volume mount
+  credentials:
+    name: "bcce-cms-credentials"
+    mountPath: "/usr/bcce-cms/credentials"
+    readOnly: true
+    secretName: "bcce-cms-credentials"
+    
+  # Customized properties volume mount
+  customized:
+    name: "bcce-cms-customized"
+    mountPath: "/usr/bcce-cms/customized"
+    readOnly: true
+    secretName: "bcce-cms-customized"
+    
+  # Encryption key volume mount
+  encryptionKey:
+    name: "bcce-cms-encryption-key"
+    mountPath: "/usr/bcce-cms/key"
+    readOnly: true
+    secretName: "bcce-cms-encryption-key"
+
+  # Elasticsearch properties volume mount
+  elasticsearch:
+    name: "bcce-cms-elasticsearch"
+    mountPath: "/usr/bcce-cms/elasticsearch"
+    readOnly: true
+    secretName: "bcce-cms-elasticsearch"
+
+  # BCCE-5706 — mTLS cert-material volume mount (CA cert / client private key / client
+  # cert, PEM). Active when a client-certificate pair or caCertSecretKey is set.
+  # BCCE-6140: the truststore mount this comment used to contrast against is GONE (JKS
+  # retired, D1), and secretName is no longer always an already-existing Secret — the
+  # Secret may now be CHART-OWNED in standalone create mode
+  # (bcce-cms.secrets.searchCert.create, design §5.3/D7). Reference mode — naming an
+  # existing Secret via bcceCommon.search.certSecretName — is still the only option in
+  # cp mode, where CP hands a reference rather than a value.
+  searchMtls:
+    name: "bcce-cms-search-mtls"
+    mountPath: "/usr/bcce-cms/search-mtls"
+    readOnly: true
+
+# ============================================================================
+# ENVIRONMENT VARIABLES
+# ============================================================================
+# NOTE: JAVA_OPTS moved off this dict to the `javaOpts` scalar under JAVA OPTIONS
+# below (BCCE-6131), matching the gs/is/ps convention consumed by
+# bcceCommon.renderEnvWithJavaTZ. A literal JAVA_OPTS entry left in this dict
+# would shadow that scalar.
+env: {}
+
+# ============================================================================
+# JAVA OPTIONS
+# ============================================================================
+# ActiveProcessorCount below MUST equal max(1, floor(resources.limits.cpu in millicores / 1000)).
+# Sub-1-CPU limits (cms, cas: 500m) floor to 0 and clamp to 1 -- do not compute a lower value.
+# No template derives this automatically (BCCE-6131 non-goal) -- if you change limits.cpu,
+# change this value too. bcce-cms: limits.cpu is 500m -> ActiveProcessorCount=1.
+#
+# -XX:+UseG1GC is explicit, not incidental: cms sits at a sub-1-CPU limit, so
+# ActiveProcessorCount can never legally rise to 2 here without lying to the JVM about
+# a CPU budget that doesn't exist -- this flag is the ONLY way to keep G1 on this chart
+# (see the identical note in bcce-is/values.yaml for the HotSpot ergonomics mechanism).
+javaOpts: "-Xms512m -Xmx1024m -XX:ActiveProcessorCount=1 -XX:+UseG1GC"
+
+# ============================================================================
+# PROTOCOL CONTRIBUTIONS  (image-volume delivery — k8s >= 1.35)
+# ============================================================================
+# Each entry = ONE selected protocol, delivered as a read-only Kubernetes `image`
+# volume mounted exactly where the base image's artifactshandler.sh/setup.sh look:
+#   /app/artifacts/protocols/<id>-<version>
+# For CMS the shared artifacts lib copies each protocol's admin-plugins/* into
+# plugins/<Proto>/ (and, for protocols like EDI, jars into cms/lib) per the
+# protocol's serviceFiles."bcce-cms" manifest — so the AS/CMS UI can manage it.
+#
+# INHERITANCE: leave empty (default) to inherit global.protocols from the umbrella
+# values.yaml — configure protocols ONCE there and is/ps/cms all get them. Set
+# entries here only to OVERRIDE for THIS service (non-empty wins, empty inherits).
+#
+# Requires: base image with the shared artifacts lib whose CMD is scripts/start.sh,
+# k8s >= 1.35 (image VolumeSource), containerd 2.x / CRI-O.
+#
+# Fields per entry:
+#   id         protocol short-name (also the mount subdir)
+#   version    protocol version (contribution dir /opt/tibco/bcce-protocol/<id>/<version>)
+#   repo       repository NAME ONLY of the contribution image, e.g. bcce-protocol-ezcomm
+#              — no registry host and no tag; the chart composes <registry>/<repo>:<tag>
+#              in bcceCommon.artifactImage (BCCE-6322)
+#   tag        image tag of that image; a DIFFERENT key from `version` above
+#   pullPolicy Never (kind-loaded / preloaded) | IfNotPresent | Always (registry)
+protocols: []
+#  - id: ezcomm
+#    version: "1.7.0"
+#    repo: bcce-protocol-ezcomm
+#    tag: "1.7.0.020"
+#    pullPolicy: IfNotPresent
+#  - id: edi
+#    version: "1.6.1"
+#    repo: bcce-protocol-edi
+#    tag: "1.6.1.003"
+#    pullPolicy: IfNotPresent
+
+# ============================================================================
+# RUNTIME SUPPLEMENTS  (image-volume delivery — k8s >= 1.35)
+# ============================================================================
+# JDBC drivers (MySQL, Oracle, MSSQL) delivered at runtime on a dedicated channel,
+# exactly like protocols. The base CMS image names these jars on the classpath but
+# ships them absent; the supplements image supplies them and the shared artifacts
+# lib (_install_supplements) copies each into $APP_HOME/lib per the
+# supplements.json serviceFiles map. NOTE: CMS does NOT receive fesi (only is/ps).
+#
+# Mounted read-only where _ingest_supplements looks:
+#   /app/artifacts/supplements/<id>
+# subPath selects the payload dir inside the supplements image. INHERITANCE: leave
+# empty to inherit global.supplements (configure once); set here to override for
+# THIS service only (non-empty wins, empty inherits global).
+#
+# Fields per entry:
+#   id         supplements bundle id (also the mount subdir); normally "supplements"
+#   repo       repository NAME ONLY of the supplements bundle image, e.g.
+#              bcce-supplements — no registry host and no tag; the chart composes
+#              <registry>/<repo>:<tag> in bcceCommon.artifactImage (BCCE-6322)
+#   tag        image tag of that image, required together with `repo`
+#   pullPolicy Never (kind-loaded / preloaded) | IfNotPresent | Always (registry)
+supplements: []
+#  - id: supplements
+#    repo: bcce-supplements
+#    tag: "1.7.1.003"
+#    pullPolicy: IfNotPresent

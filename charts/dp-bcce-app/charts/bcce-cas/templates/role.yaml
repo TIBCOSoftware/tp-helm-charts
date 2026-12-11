@@ -1,0 +1,26 @@
+{{- /*
+  [BCCE-4742] NO Role is created on cp. CP infra owns the runtime grant: one
+  `<dataPlaneId>-bcce` Role per capability per DATA PLANE (not per instance), rendered by
+  dp-configure-namespace and bound to the shared Data Plane service account that every
+  BCCE pod runs as (bcceCommon.serviceAccountName). A per-instance Role from this chart
+  would duplicate that grant and bind a ServiceAccount this chart no longer creates.
+
+  THE GATE IS THE INSTALL MODE, NOT A VALUES FLAG, deliberately. The CP recipe's
+  `global.rbac.create: false` was inert -- no template in this chart ever read it -- and a
+  switch that can be mis-set or silently ignored is the exact failure this replaces.
+
+  Standalone is untouched: rbac.create alone still decides, as before.
+*/ -}}
+{{- if and .Values.rbac.create (ne (include "bcceCommon.installMode" .) "cp") -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "bcce-cas.fullname" . }}
+  namespace: {{ include "bcce-cas.namespace" . }}
+  labels:
+    {{- include "bcce-cas.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets", "pods", "services"]
+    verbs: ["get", "list", "watch"]
+{{- end }}

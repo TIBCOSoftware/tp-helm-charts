@@ -1,0 +1,53 @@
+# License files should not be committed
+# Copy your license file here but do not commit it
+license.txt
+license.bin
+*.lic
+*.license
+
+# ----------------------------------------------------------------------------
+# [BCCE-5697 / v3] GS STARTUP-TOKEN MATERIAL. Never commit any of this.
+#
+# THIS IS BELT-AND-BRACES, AND IT IS HERE BECAUSE THE PREVIOUS BELT BROKE. The
+# identical block in charts/bcce-gs/config/.gitignore was added by W2, AFTER
+# three real DMZ credentials had been committed and shipped in every chart
+# tarball since 1.7 GA -- the patterns in place at the time (`hostkey.*`, lower
+# -case k, requiring an extension) matched nothing against a file actually named
+# `hostKey`, and `peerCert` and `intercompProps` had no pattern at all.
+#
+# v3 removed the chart-side token DIRECTORY outright: there was no
+# global.gsToken.dir and no `config/gstoken`, because a chart cannot .Files.Get
+# outside its own sandbox, which is exactly what made the Secret unmovable.
+# Token content was supplied as VALUES only:
+#
+#   --set-file global.gsToken.content.hostKey=./hostKey
+#
+# [BCCE-6216] THAT IS NO LONGER CURRENT. global.gsToken.dir now EXISTS again,
+# default "config/gstoken" -- this directory, at the UMBRELLA, which is the one
+# place a chart-owned .Files.Get CAN reach (secret-gs-token.yaml lives here, not
+# under charts/bcce-gs/). It is a SECOND source behind content.* above, not a
+# replacement, and it ships no default content -- same posture as the files
+# staged for --set-file, just read directly instead of passed on the command
+# line. This is why the patterns below were already here before BCCE-6216: v3
+# anticipated operators staging --set-file source files in this directory even
+# without a folder-read mechanism, and that happened to be exactly right.
+#
+# THE SENTENCE THAT USED TO BE HERE -- "G17's PKG family asserts none of them
+# ever reaches a packaged tarball" -- WAS FALSE, discovered and corrected
+# 2026-09-30 (BCCE-6216 PLAN.md §6 risk 2). No such guard family exists:
+# bcce/tests/ holds seven suites (gtier_cms, four namespace_*, namespace_guard,
+# pullpolicy_reach), none of which packages a chart or inspects a tarball. This
+# is recorded as a correction, not silently dropped, because an engineer reading
+# only this diff would otherwise have no way to learn a previously-asserted
+# guard never existed. NOTHING BACKSTOPS THE PACKAGING RISK: staging a real
+# token here before running `helm package`/`build-chart.sh` ships it inside the
+# tarball with its bytes intact, same as it would via --set-file source files
+# living here. .gitignore only ever covered the COMMIT route, never packaging --
+# that was true before this correction and remains true after it.
+# ----------------------------------------------------------------------------
+gstoken/
+hostKey
+peerCert
+intercompProps
+intercompJMSCert
+jmsOAuth2Cert
