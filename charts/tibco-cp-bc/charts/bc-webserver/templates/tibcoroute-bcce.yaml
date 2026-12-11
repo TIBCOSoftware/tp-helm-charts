@@ -1,0 +1,104 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# TIBCO Route definition; this is where you define your microservice endpoints
+apiVersion: cloud.tibco.com/v1
+kind: TibcoRoute
+metadata:
+  name: {{ include "bc-webserver.consts.appName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bc-webserver.shared.labels.standard" . | nindent 4 }}
+spec:
+  serviceName: {{ include "bc-webserver.consts.appName" . }}
+  env:
+    - name: TSC_DNS_DOMAIN
+      valueFrom:
+        configMapKeyRef:
+          name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+          key: TSC_DNS_DOMAIN
+  endpoints:
+    - path: /cp/bcce/web-ui-content
+      internalPath: /
+      port: 4000
+      protocol: http
+      proxies:
+        - listener: virtual
+          config: secure
+          fqdn: "${TSC_DNS_DOMAIN}"
+          methods:
+            - GET
+          configVariables:
+            SECURE_REDIRECT_SKIP_ACCTS_CHECK: "true"
+            SECURE_REDIRECT_SKIP_EULA_CHECK: "true"
+            SECURE_REDIRECT_SKIP_ORG_CHECK: "true"
+          enableRedirects: true
+          allowClientCache: true
+          allowXFrameOptions: false
+    # BCCE-6524: the Fresco provisioning-wizard widget (BCCE-6488) that the CP mounts as a modal
+    # on its capability-select page (CP import map: bcce-provision-wizard). The web server serves
+    # only this widget folder under /cp/bcce/widgets/. No client cache: main.js is not
+    # content-hashed, so a cached copy would outlive an upgrade.
+    - path: /cp/bcce/widgets/bcce-provision-wizard-widget
+      internalPath: /cp/bcce/widgets/bcce-provision-wizard-widget
+      port: 4000
+      protocol: http
+      proxies:
+        - listener: virtual
+          config: secure
+          fqdn: "${TSC_DNS_DOMAIN}"
+          methods:
+            - GET
+          configVariables:
+            SECURE_REDIRECT_SKIP_ACCTS_CHECK: "true"
+            SECURE_REDIRECT_SKIP_EULA_CHECK: "true"
+            SECURE_REDIRECT_SKIP_ORG_CHECK: "true"
+          enableRedirects: false
+          allowClientCache: false
+          allowXFrameOptions: false
+    - path: /cp/bcce/v1
+      internalPath: /tp-cp-bcce-ws/v1
+      port: 4000
+      protocol: http
+      proxies:
+        - listener: virtual
+          config: secure
+          fqdn: "${TSC_DNS_DOMAIN}"
+          configVariables:
+            SECURE_REDIRECT_SKIP_ACCTS_CHECK: "true"
+            SECURE_REDIRECT_SKIP_EULA_CHECK: "true"
+            SECURE_REDIRECT_SKIP_ORG_CHECK: "true"
+          allowClientCache: false
+          allowXFrameOptions: false
+          enableRedirects: false
+    - path: /cp/v1/contributors/bcce/bcce-cp-config.json
+      internalPath: /bcce-cp-config.json
+      port: 4000
+      protocol: http
+      proxies:
+        - listener: virtual
+          config: secure
+          fqdn: "${TSC_DNS_DOMAIN}"
+          configVariables:
+            SECURE_REDIRECT_SKIP_ACCTS_CHECK: "true"
+            SECURE_REDIRECT_SKIP_EULA_CHECK: "true"
+            SECURE_REDIRECT_SKIP_ORG_CHECK: "true"
+          allowClientCache: false
+          allowXFrameOptions: false
+          enableRedirects: false
+    - internalPath: /cp/bcce-api/v1
+      path: /cp/bcce-api/v1
+      port: 4000
+      protocol: http
+      proxies:
+        - allowClientCache: true
+          allowXFrameOptions: false
+          config: secure
+          configVariables:
+            SECURE_REDIRECT_SKIP_ACCTS_CHECK: "true"
+            SECURE_REDIRECT_SKIP_EULA_CHECK: "true"
+            SECURE_REDIRECT_SKIP_ORG_CHECK: "true"
+          enableRedirects: true
+          fqdn: ${TSC_DNS_DOMAIN}
+          listener: virtual

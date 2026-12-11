@@ -1,0 +1,461 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+#
+# ═══════════════════════════════════════════════════════════════════════════════════════
+# CAPABILITY VERSION 1.8.0 — THE ANCHOR FILE OF THIS VERSION DIRECTORY
+#
+# Everything this capability version offers lives under catalog/1.8.0/ and nowhere else:
+#   core.yaml          this file: chart pin, product tags, subcharts, bcce[], supplements
+#   protocols/*.yaml   image-volume protocols
+#   services/*.yaml    umbrella-subchart services (fsrest)
+#   components/*.yaml  dual-delivery components (pmp)
+#
+# The directory name IS the capability version, and it must match a recipes/bcce/<ver>/
+# folder — either one without the other is a render failure. A unit is offered on a
+# capability version only if a fragment for it exists in THAT directory; adding it to one
+# directory does not fan out, and the omission is silent. Grep the id across catalog/*/
+# when adding or bumping one.
+#
+# ── FRAGMENT SCHEMA (identical for protocols/, services/ and components/) ──────────────
+#   id            stable machine id; the FILENAME MUST EQUAL IT
+#   displayName   wizard label
+#   repo          image-volume repo (protocols)
+#   subchart      umbrella subchart key (services/components). Declaring it makes the unit
+#                 an INDEPENDENT SERIES — see serviceImageTags under bcce[] below
+#   protocolRepo  image-volume repo (dual-delivery components)
+#   versions[]:
+#     version            clean 3-segment numeric, quoted. The ordinal NEVER goes here.
+#                        It is NOT an image subPath — the subPath is version-less. What it
+#                        reaches is the mountPath /app/artifacts/protocols/<id>-<version>
+#                        and the recipe's global.protocols[].version, which the day-2 flow
+#                        re-reads and the read-only recipe editor shows.
+#     hotfix             INTEGER ordinal, 0 = GA. The only place an HF/EB lives, and what
+#                        sorts an HF above its GA.
+#     type               GA | HF | EB   (EB = Engineering Build, not Emergency)
+#     status             released (default) | preview | withdrawn
+#     imageTag           full opaque tag; never parsed. On the FRAGMENT axes two versions
+#                        of one unit may NOT share it — one releasing unit is one image,
+#                        and two entries on one tag cannot be told apart when a deployed
+#                        instance is resolved back to its entry. The bcce[] axis is the
+#                        opposite; see below.
+#     default            true on EXACTLY ONE entry of the list. AUTHORED, never computed —
+#                        zero or two is a render failure. It is the wizard's pre-selection
+#                        and nothing else, so an HF/EB ships WITHOUT it. On the fragment
+#                        axes the count is over the AUTHORED versions[], not the
+#                        floor-filtered list, so a default on a floor-gated entry is legal
+#                        and simply emits no default on the versions that filter it out.
+#     requiresBcce       { version, minHotfix } BOTH MANDATORY; optional belowBcce.
+#                        Floor-gates the unit on the GA-vs-HF axis WITHIN this capability
+#                        version, against this directory's own bcce[] ordinals:
+#                        `minHotfix: 1` offers it from 1.8.0-HF-001 up and never on plain
+#                        GA; belowBcce closes the window again. State minHotfix EXPLICITLY
+#                        (0 for a GA floor) — omitting it silently WIDENS the floor, with
+#                        no channel to detect that. Author it from the image's own
+#                        protocol.json minBcceVersion.
+#     requiresProtocols [id]   requiresServices [id]   requiresAnyProtocol (components)
+#   gatedBy       optional; `edi` = emitted only while tibco-cp-bc global.bcce.edi.enabled is on (still validated when off).
+#
+#   There is NO `latest:` flag, and the two version-picking answers are different fields:
+#   `latestReleased` is COMPUTED (max ordinal over released entries); `default` is
+#   AUTHORED. Do not conflate them.
+#   The display string "1.8.0-HF-001" is DERIVED from version + hotfix + type. It is a
+#   label and a map key: never compared, never a path, never a capability version.
+#
+# ── SEMVER FIREWALL (a render failure, not a test) ──
+#   This directory's NAME and chartVersion below must both be clean numeric. A hyphen on
+#   the capability axis is a strconv.Atoi failure that makes BCCE VANISH from
+#   /v1/capabilities-metadata. Not a mis-sort — a disappearance.
+# ═══════════════════════════════════════════════════════════════════════════════════════
+
+# bcce umbrella chart version in ChartMuseum -> recipe helmCharts[0].version. Pulled by
+# EXACT version, so a -prerelease suffix resolves here; it is a chart pin, not a capability
+# axis, and is therefore outside the semver firewall above.
+#
+# ████████████████████████████████████████████████████████████████████████████████████████
+# ██  ⚠⚠ CAPABILITY VERSION 1.8.0 IS NOT INSTALLABLE FROM THIS BRANCH RIGHT NOW. ⚠⚠     ██
+# ██  BCCE-6322, committed 2026-10-12. Read this before deploying from here.            ██
+# ██                                                                                    ██
+# ██  The pin below is "1.8.0-alpha.10", the committable value — and that chart does    ██
+# ██  NOT carry the four resolvers this recipe now depends on (see the table). The      ██
+# ██  recipe was committed ahead of the chart DELIBERATELY, as a decision, so the two   ██
+# ██  halves of the change live together in history rather than drifting apart. The     ██
+# ██  consequence is accepted and stated here rather than discovered: provisioning      ██
+# ██  1.8.0 from this branch FAILS at install until the chart ships.                    ██
+# ██                                                                                    ██
+# ██  TO MAKE IT INSTALLABLE, in this order:                                            ██
+# ██    1. build + PUBLISH a bcce umbrella chart from bcce@3f5ff2654 (or later) to the  ██
+# ██       real repo — ChartMuseum / JFrog / gh-pages, not a local mirror;              ██
+# ██    2. repin the line below to that published version;                              ██
+# ██    3. ship tp-iapp-bc-webserver@a40adf4 (or later) in the SAME release.            ██
+# ██                                                                                    ██
+# ██  FOR LOCAL KIND TESTING, repin to a locally published build (1.8.933 was the one   ██
+# ██  this work was verified against) and DO NOT COMMIT that value: it exists nowhere   ██
+# ██  but ~/bccelocal/localdockerkindhub/data/chart-repo/charts, and any other          ██
+# ██  environment resolves it to "chart not found".                                     ██
+# ██                                                                                    ██
+# ██  WHY IT IS PINNED HERE AT ALL — and the sequencing trap it exposes:                 ██
+# ██  BCCE-6322 round 2 deleted three registry lines from recipes/bcce/1.8.0/recipe.yaml ██
+# ██  (global.imageRegistry, helperImages.helperUtility.registry, global.imagePullSecrets ██
+# ██  = ${DP_ID}) because the CHART now resolves all three from the orchestrator's        ██
+# ██  injected global.cp.containerRegistry, via bcceCommon.effectiveImageRegistry.        ██
+# ██  THAT DEFINE DOES NOT EXIST IN 1.8.0-alpha.10, OR IN ANY PUBLISHED bcce CHART.       ██
+# ██  MEASURED 2026-10-10, re-measured 2026-10-12 over all 25 bcce-1.8* tgz in the local  ██
+# ██  mirror — only alpha.1..11 and 1.8.0 are PUBLISHED; 1.8.9xx are local test builds.   ██
+# ██      tar -xzOf bcce-<ver>.tgz \                                                      ██
+# ██        bcce/charts/bcce-common/templates/_helpers.tpl | grep -c <define>             ██
+# ██      ...run once per column, with <define> one of these FOUR:                        ██
+# ██          effImgReg = bcceCommon.effectiveImageRegistry                               ██
+# ██          cmsVar    = bcceCommon.cmsImageVariantSuffix                                ██
+# ██          artImg    = bcceCommon.artifactImage                                        ██
+# ██          logRoot   = bcceCommon.logging.rootLevel    <- part B; 0 here means the     ██
+# ██                                                        wizard's debug switch is a LIE██
+# ██                            effImgReg   cmsVar   artImg   logRoot                     ██
+# ██      1.8.0-alpha.10             0        0        0         0      <- PINNED         ██
+# ██      1.8.930                    0        0        0         5                        ██
+# ██      1.8.931                   13        0        0         5                        ██
+# ██      1.8.932                   13        6        0         5                        ██
+# ██      1.8.933                   14        6        7         5      <- LOCAL          ██
+# ██  The other 20 charts in the mirror (1.8.0, the alphas, and the 1.8.9xx test builds   ██
+# ██  below 930) are 0 on all four columns. ⚠ A HIGHER VERSION NUMBER PROVES NOTHING:     ██
+# ██  the columns moved independently, and 1.8.930 satisfies logRoot while failing the    ██
+# ██  other three. Re-run the grep against the tgz you are actually pinning.              ██
+# ██                                                                                      ██
+# ██  ⚠ THE COMBINATION BELOW IS EXACTLY WHAT IS COMMITTED, AND IT IS KNOWN-BROKEN.       ██
+# ██  The recipe deletions sit alongside the alpha.10 pin. An earlier revision of this    ██
+# ██  banner forbade that pairing (code-review finding R-1); it was committed anyway, as  ██
+# ██  a deliberate call, so the recipe and the chart change stay together in history.     ██
+# ██  What R-1 measured still holds and is the cost being accepted: with a chart that     ██
+# ██  lacks the resolvers, 25 of 27 images render unqualified (-> Docker Hub) and         ██
+# ██  imagePullSecrets is dropped from 5 of 7 podspecs, with helm reporting success.      ██
+# ██  Round 6 makes the failure LOUDER rather than silent — the old schema rejects the    ██
+# ██  new artifact shape outright — but do not read "it fails fast" as "it is fine".      ██
+# ██  PART B ADDS A SECOND ACCEPTED COST, and it is the opposite shape: the wizard ships  ██
+# ██  a VISIBLE "Enable debug logging" switch which, at this pin, an operator can turn    ██
+# ██  on and which changes nothing at all.                                                ██
+# ██                                                                                      ██
+# ██  ⚠ ROUND 4 ADDED A FOURTH, INDEPENDENT COUPLING with its own resolver                ██
+# ██    (bcceCommon.cmsImageVariantSuffix). 1.8.931 satisfied the registry coupling and   ██
+# ██    NOT that one, which is why the pin moved to 1.8.932 — the first chart carrying    ██
+# ██    BOTH. Its account is in the recipe, at the `NO image: BLOCK HERE` comment.        ██
+# ██                                                                                      ██
+# ██  ⚠ ROUND 6 ADDED A FIFTH COUPLING, AND IT IS THE HARDEST ONE: bcceCommon.            ██
+# ██    artifactImage. The wizard STOPPED composing <registry>/<repo>:<tag> and now emits ██
+# ██    global.protocols[]  = {id, version, repo, tag, pullPolicy}                        ██
+# ██    global.supplements[] = {id, repo, tag, pullPolicy}  (image arm)                   ██
+# ██    MEASURED in published 1.8.932 and earlier: those schemas REQUIRE `image` and set  ██
+# ██    additionalProperties:false, so the new shape is rejected TWICE — missing `image`, ██
+# ██    and `repo`/`tag` not allowed. There is NO compatible intermediate state: an old   ██
+# ██    chart rejects a new recipe AND a new chart rejects an old one. 1.8.933 is the     ██
+# ██    first chart carrying all four resolvers.                                          ██
+# ██    Check ALL FOUR columns above before committing either.                            ██
+# ██                                                                                      ██
+# ██  ⚠ PART B ADDED THE logRoot COLUMN, AND IT IS THE ONE THAT FAILS SILENTLY.           ██
+# ██    recipes/bcce/1.8.0/recipe.yaml now emits global.logging.rootLevel from the        ██
+# ██    ${BCCE_ROOT_LOG_LEVEL} token, behind the wizard's "Enable debug logging"          ██
+# ██    switch. Against a chart with logRoot = 0 the key is still ACCEPTED: the           ██
+# ██    umbrella's root schema declares `global` without additionalProperties, which      ██
+# ██    JSON Schema defaults to true. MEASURED against 1.8.0-alpha.10 with                ██
+# ██    rootLevel: "DEBUG" — helm rc=0, no stderr, ZERO BCCE_LOG_LEVEL occurrences,       ██
+# ██    and the render differs from baseline only in the two random oauth2 hook-Job       ██
+# ██    name suffixes, which differ between ANY two renders of identical input.           ██
+# ██                                                                                      ██
+# ██    Unlike the deletions above, which render something WRONG, this key renders        ██
+# ██    NOTHING and reports success — a CP operator is shown a control that cannot work.  ██
+# ██    The three image columns fail loudly (unqualified images, a rejected artifact      ██
+# ██    schema); this one leaves no trace to find. The wizard's own help text says the    ██
+# ██    control needs a chart built with log-level support (BCCE-4941) — one string, no   ██
+# ██    mechanism — and that is the only mitigation this change ships. It deliberately    ██
+# ██    names no version: the first chart carrying the resolver is 1.8.930, a LOCAL-only  ██
+# ██    build, and naming it in shipped UI copy would point a customer at something they  ██
+# ██    cannot obtain. Repoint that string when a real chart ships.                       ██
+# ██                                                                                      ██
+# ██  ⚠ THE WIZARD SHIPS WITH IT. Chart and tp-iapp-bc-webserver must land in ONE         ██
+# ██    release — and any instance provisioned BEFORE it loses day-2 Update for protocol  ██
+# ██    and supplement changes (it is pinned to its provisioning-time chart for life) and ██
+# ██    must be re-provisioned. The read side degrades SILENTLY.                          ██
+# ████████████████████████████████████████████████████████████████████████████████████████
+
+# With global.bcce.edi.enabled false the recipe sends global.storage.edi.enabled, so the bcce chart pinned here must declare it.
+chartVersion: "1.8.0-alpha.22"
+
+# Product image tag -> recipe global.imageTag. recipes/bcce/1.8.0/recipe.yaml reads it as
+# `.ver.imageTag`, and `.ver` IS this parsed file — so it is THIS key that renders there, not
+# bcce[].imageTag below. LIVE, and the single knob that tags a whole instance: that recipe
+# pins NO per-subchart image.tag anywhere, so all 8 subcharts above resolve their tag from
+# here. The chain is bcceCommon.imageTag, and it is the whole chain:
+#     <subchart>.image.tag  >  global.imageTag  >  (nothing — hard fail)
+# There is deliberately NO Chart.AppVersion fallback. appVersion is the 3-segment chart
+# version while real tags are 4-segment V-builds, so the fallback produced a syntactically
+# valid, non-existent tag that failed at the kubelet as ImagePullBackOff long after Helm had
+# reported success; an unset tag is now an error you get from `helm install` instead.
+#
+# ⚠️ IT WAS INERT UNTIL BCCE-5919 / BCCE-6027, and the comment here used to say so. Two
+# mechanisms made it inert and BOTH are gone: the umbrella defined `imageTag: &imageTag ""`
+# and aliased it into the service blocks, which YAML resolves at PARSE time so no override
+# could ever reach them; and three competing per-chart guards (`minLength: 1` + `required:
+# [tag]` in five subchart values.schema.json, a `required` at the top of all eight service
+# deployment.yaml, and hand-rolled bcce-gs/bcce-ps copies of the precedence chain) each
+# demanded the per-chart value, so global.imageTag could not win even where the anchor was
+# not hiding it. Liveness is a property of the CHART LINE, not of this key — so re-measure the
+# chart a capability version PINS before asserting either way. MEASURED on the 1.7.x line
+# (chart 1.7.16, the pin carried by capability version 1.7.1 until BCCE-6322 removed it): it
+# predates the fix, still carries the anchor, and global.imageTag is inert there.
+#
+# ⚠️ `imageTag` AND `bcce[].imageTag` ARE TWO LIVE VALUES ONE WORD APART. This one is the
+# capability-version seed the recipe renders, and it sits on the product MINOR — which is not
+# the shape a real tag has, since service images ship as 4-segment V-builds (the same fact
+# bcceCommon.imageTag cites for refusing an appVersion fallback). It satisfies "a tag was
+# chosen" and little more.
+# bcce[].imageTag is the 4-segment product build the operator selects, and it WINS: at
+# provision time the wizard's applySelectionToRecipe overwrites global.imageTag with the
+# selected entry's tag and stamps every subchart's image.tag from it — disabled ones too,
+# with serviceImageTags overriding first, and the independent-series subcharts (fsrest,
+# bcce-pmp) stamped from their own fragments instead. So editing THIS key moves what an
+# un-overwritten render emits; editing bcce[].imageTag moves what an instance actually runs.
+imageTag: "1.8.0"
+
+# Init-container helper image (bcce-helper-utility), which EVERY service runs before it
+# starts. MANDATORY: the umbrella ships no default, so an absent value renders
+# `bcce-helper-utility:` and the provision dies at init.
+#
+# ⚠️ BCCE-6323 RETIRED THE INDEPENDENT VERSION LINE THIS KEY WAS INTRODUCED FOR. It used to
+# read "it sits on its OWN version line — built separately, on the product MINOR, and not one
+# of the images built at bcce[].imageTag — so it cannot ride that tag." That is no longer
+# true: tp-iapp-bc-buildpack now builds the helper under make-build.sh like every other image
+# and tags it <version>.<build><suffix> from the SAME product build number, so the value below
+# moved from 1.8.0-CP-T06 to 1.8.0.018-CP.
+#
+# The key still works and is still mandatory — it is a string, and the per-entry override
+# below is unaffected — but its original REASON is gone. Do not re-derive the old sentence
+# from the key's existence. If the helper ever needs to move independently of the product
+# build again, the route is a helper_build_num key in installation.properties, not a
+# hand-authored tag here.
+#
+# This is the capability-version DEFAULT. A bcce[] entry may declare its own helperImageTag
+# to override it; omit the key to inherit this one. An empty value on an entry is a render
+# failure, because it would inherit while reading as an override.
+# ⚠️ An entry-level override reaches the deployed pod only once the provisioning UI stamps
+# it: the recipe renders global.helperImages.helperUtility.tag from THIS value, at
+# recipe-render time. Do not author one before that path is in place.
+#
+# ⚠️ The 1.8.0.018-CP image ships NO third-party JDBC driver (BCCE-6323, AC 1), the same
+# way the service images do not. On CP it resolves one at runtime from the instance's
+# supplements bundle — the same upload the service containers consume — so an instance with
+# NO supplement bundle now FAILS its database probe instead of passing on a bundled driver its
+# service containers never had. That is the removal of a false positive and it needs a release
+# note, not a rollback.
+#
+# 🔴 ROLLBACK: THIS TAG AND THE bcce UMBRELLA CHART MOVE TOGETHER, IN BOTH DIRECTIONS.
+# Neither half is safe to move alone, and the tag is the more tempting half to touch under
+# pressure. MEASURED on the published images, 2026-10-11:
+#
+#   this value rolled back to 1.8.0-CP-T06, chart left forward
+#       → /app in T06 holds ONLY bcce-helper-utility.jar; there is no
+#         /app/bcce-helper-utility.sh, and its ENTRYPOINT is ["java","-jar",...].
+#         The 1.8.0 chart's bcce-is check-db-schema invokes the WRAPPER by absolute path, so
+#         that container gets ENOENT on every retry for its full 600 s timeout and the pod
+#         never starts. T06 is a superset in DRIVER CONTENT only — it is NOT a superset of the
+#         filesystem this chart addresses.
+#
+#   chart rolled back, this value left forward
+#       → `java -jar` still runs (Main-Class is retained deliberately), but the old chart does
+#         not mount the supplements bundle onto the probes, so no driver is found and every DB
+#         probe fails with the "NO JDBC DRIVER ON THE CLASSPATH" diagnostic.
+#
+# The second failure is at least self-describing; the first is an exec error with no BCCE
+# message at all. Roll the pair, or roll neither.
+helperImageTag: "1.8.0.018-CP"
+
+# Artifact delivery, SPLIT PER ARTIFACT KIND — the single artifactDeliveryMode key is
+# retired and the chart hard-fails on it.
+#
+# BOTH KEYS ARE WIZARD DEFAULTS NOW (BCCE-6322). NEITHER IS RENDERED INTO THE RECIPE.
+# Each recipe carries a token — ${PROTOCOL_DELIVERY_MODE} and ${SUPPLEMENT_DELIVERY_MODE} —
+# that bc-webserver substitutes at provision time, and the values here ride out in
+# catalog.json as the value the provisioning UI pre-selects. So editing either one moves what
+# a NEW instance defaults to; it moves nothing on an instance already running.
+#
+#   protocolDeliveryMode    imageVolume | initContainer.
+#                           ⚠️ ITS AXIS IS THE DATA PLANE, NOT THIS CAPABILITY VERSION. It was
+#                           a per-version constant rendered straight into the recipe until
+#                           BCCE-6322, and that was the wrong channel: what the value depends
+#                           on is the cluster's k8s version and container RUNTIME, which one
+#                           recipe shared by every Data Plane cannot express. imageVolume
+#                           needs k8s >= 1.35 AND containerd; on anything else — Docker
+#                           Desktop and other cri-dockerd clusters — it fails as BCCE-5980
+#                           did: helm reports success and every affected pod then sits in
+#                           CreateContainerError. initContainer works on every runtime, which
+#                           is why it is the default here and why a CP whose Data Planes all
+#                           run containerd >= 1.35 is the only one that should change it.
+#   supplementDeliveryMode  imageVolume | initContainer | artifactManager.
+#                           Its axis is the INSTANCE: the mode follows what the OPERATOR
+#                           supplied, so two instances of the same BCCE version on one Data
+#                           Plane legitimately differ — one uploads its own jars while the
+#                           next names a prebuilt image.
+#
+# The two therefore reach the chart the same way for DIFFERENT reasons, and the difference is
+# worth keeping in mind before anyone "tidies" them into one key: the payload we ship (OCI
+# protocol images) versus the payload only the operator has (JDBC/FESI jars).
+# ⚠️ artifactManager IS SUPPLEMENT-ONLY and the chart's protocol key REJECTS it. Protocols
+# ship as OCI images named in catalog/<ver>/protocols/*.yaml and have no Artifact Manager arm
+# at all; supplements have one because the JDBC drivers cannot be shipped, so the operator
+# uploads them and bcce fetches them from the DP's Artifact Manager.
+protocolDeliveryMode: "initContainer"
+supplementDeliveryMode: "artifactManager"
+
+# BCCE-6564: the Fluent Bit sidecar image tag (common-fluentbit) for every BCCE service of an
+# instance of THIS capability version, when the instance's Fluent Bit switch is on. The recipe
+# puts it in global.logging.fluentbit.image.tag. It lives here, not in tibco-cp-bc values, so the
+# recipe keeps reading only this file. Keep it equal to tibco-cp-bc
+# global.tibco.logging.fluentbit.image.tag (the CP bc-webserver's own sidecar), the tag BW uses.
+# Missing or empty fails the render.
+fluentbitImageTag: "5.1.5"
+
+# Umbrella subcharts of THIS capability version — the image-bearing ones. Two jobs: it states
+# what this version has (bcce-aus, auditsafe-ds and auditsafe-ws existed on the 1.7.x line
+# and NOT here), and it is the universe the serviceImageTags allow-list is derived from.
+# bcce-common is excluded: it is a library chart with no image.
+# ⚠️ THIS KEY IS MANDATORY ON EVERY CAPABILITY VERSION, AND THERE IS NO FALLBACK. BCCE-6322
+# removed the default the template used to carry — it was the 1.7.x set, which that same
+# ticket deleted from this chart, and a version authored without this key inherited it and
+# could then name a subchart it does not have in serviceImageTags, silently. An absent, empty
+# or non-list value is now a RENDER FAILURE naming the capability version at fault.
+# See the `subcharts` guards in templates/_catalog.tpl.
+# BCCE-6352: no bcce-cas. CAS is not supported in BCCE on CP phase 1, so this capability
+# version does not offer it (the umbrella still ships the subchart, disabled, for standalone).
+subcharts:
+  - bcce-as
+  - bcce-cms
+  - bcce-gs
+  - bcce-is
+  - bcce-pmp
+  - bcce-ps
+  - fsrest
+
+# The BCCE product versions this capability version offers.
+#   version / hotfix / type / default / helperImageTag   as described above.
+#   imageTag          the product tag. An HF/EB DELIBERATELY SHARES its GA's tag: the
+#                     services it did not rebuild must keep running the GA build, and they
+#                     are stamped with exactly that tag. This axis therefore has NO imageTag
+#                     uniqueness guard — the fragment axes do, for the opposite reason.
+#   serviceImageTags  sparse per-subchart overrides layered on imageTag, for a hotfix that
+#                     rebuilt only some images.
+#                     LEGAL KEYS ARE DERIVED: `subcharts` above MINUS every subchart that is
+#                     its own releasing unit on the services/ or components/ axis. Here that
+#                     removes `fsrest` and `bcce-pmp`, leaving 5:
+#                         bcce-as  bcce-cms  bcce-gs  bcce-is  bcce-ps
+#                     Naming an independent series — or a subchart this version does not
+#                     have — is a RENDER FAILURE. Those own their tag in their own fragment
+#                     and the product stamp loop skips them, so the override would silently
+#                     no-op; bump them in catalog/1.8.0/services/fsrest.yaml and
+#                     catalog/1.8.0/components/pmp.yaml instead.
+bcce:
+  - version: "1.8.0"
+    hotfix: 0
+    type: GA
+    
+#
+    #
+    # Still NOT an officially released tag — replace before shipping.
+    imageTag: "1.8.0.018-CP"
+    displayName: "BCCE 1.8.0"
+    default: true
+
+  # ── WORKED EXAMPLE — AUTHORING A HOTFIX OR AN ENGINEERING BUILD ───────────────────
+  # Commented out: documentation, not an offering. Field meanings are above; NNN and MMM
+  # are placeholders, not published builds.
+  #
+  # A hotfix that rebuilt exactly one service. It carries no `default:` — that stays on the
+  # GA, and it is what makes an HF or an Engineering Build safe to offer at all:
+  # selectable, never pre-selected.
+  #
+  #   - version: "1.8.0"
+  #     hotfix: 1
+  #     type: HF
+  #     imageTag: "1.8.0.NNN"              # EXACTLY the GA entry's tag
+  #     serviceImageTags:
+  #       bcce-as: "1.8.0.NNN-HF-001"      # only what this hotfix actually rebuilt
+  #
+  # A CUMULATIVE hotfix carries the PREVIOUS hotfix's overrides PLUS its own. An instance on
+  # HF-002 runs both builds, so both keys must be listed — dropping the inherited one
+  # silently reverts that service to the GA build:
+  #
+  #   - version: "1.8.0"
+  #     hotfix: 2
+  #     type: HF
+  #     imageTag: "1.8.0.NNN"
+  #     serviceImageTags:
+  #       bcce-as: "1.8.0.NNN-HF-001"      # inherited from HF-001
+  #       bcce-cms: "1.8.0.NNN-HF-002"     # new in HF-002
+  #
+  # An Engineering Build. Ordinal 3 because 1 and 2 are taken, so it renders 1.8.0-EB-003.
+  # This one also replaces the helper image — a fix to the init container itself, which
+  # serviceImageTags cannot express because the helper is not a subchart:
+  #
+  #   - version: "1.8.0"
+  #     hotfix: 3
+  #     type: EB
+  #     imageTag: "1.8.0.NNN-EB-003"
+  #     helperImageTag: "1.8.0-MMM-helperfix"
+
+# User-supplied supplement image (JDBC drivers + FESI jars), delivered per
+# supplementDeliveryMode above. Version-less by contract: the umbrella's global.supplements[]
+# takes {id, repo, tag} only -- the chart composes the registry, so no pre-composed image
+# reference is ever written into the recipe (BCCE-6322).
+#   id            supplement id; it mounts at /app/artifacts/supplements/<id>
+#   displayName   wizard label
+#   repo          image repo. Passed through to global.supplements[].repo VERBATIM — the wizard
+#                 does not glue it to anything. The chart composes <registry>/<repo>:<tag> in
+#                 bcceCommon.artifactImage, resolving <registry> from global.imageRegistry or,
+#                 in cp mode, the orchestrator-injected global.cp.containerRegistry
+#   imageTag      bundle tag. This entry PRE-FILLS the wizard's Image/Tag fields; the
+#                 operator can override at provision time
+#   requiredJars  per database, the EXACT jar filename this release's classpath pins. The
+#                 classpath is an explicit ~250-entry list with no wildcard over `lib/`, so a
+#                 driver uploaded under any other name is installed and then referenced by
+#                 NOTHING — no error, no log line, just an absent driver at startup. This key
+#                 is what lets the wizard validate the name instead of merely suggesting it,
+#                 and it lives in the catalog because it is a property of the RELEASE: one
+#                 wizard build serves every BCCE version at once.
+#                 ⚠️ A key here is a PACKAGING statement, never a product-support claim. It says
+#                 "if you upload a driver for this database, it must be named exactly this",
+#                 and nothing more. Whether BusinessConnect SUPPORTS a database is a separate,
+#                 product question — the wizard tracks it in a hard-coded list
+#                 (`isUnsupportedDatabase`, empty since 1.8.0 supports PostgreSQL — BCCE-6511),
+#                 deliberately NOT derived from this map, so adding a key here cannot flip a
+#                 support claim in the UI. See the comment on that getter in
+#                 version-protocol-selector.component.ts.
+#                 ⚠️ No FESI key — it belongs to bcce-is/bcce-ps, which are keyed by SERVICE
+#                 rather than by database. Add it under its own key, not here.
+#
+# ⚠️ NEVER SET THIS LIST TO []. The chart then renders zero supplement volumes at exit 0 with
+# no warning, and CMS/IS/PS start with a JDBC driver configured but absent.
+# The tag below is on the 1.7.1 line and that is correct, not an oversight: the chart-side
+# mechanism is identical between the lines, so the bundle is payload-compatible by construction.
+# Rebuilding it on the 1.8.0 line is release hygiene, not a fix.
+# ⚠️ CORRECTED 2026-10-12 (BCCE-6323). This note used to go on to claim the bundle "ships exactly
+# the jars this version's classpath names". That is no longer true of POSTGRES and is measured:
+# `bcce-supplements:1.7.1.006` and `:1.7.1.006-CP-T07` carry mysql / ojdbc8 / mssql / fesi and NO
+# PostgreSQL driver. requiredJars.postgres below therefore states a FILENAME CONTRACT — what the
+# driver must be called if one is supplied — not a promise about this bundle's contents. The
+# buildpack's fixture now packages postgresql-42.7.13.jar, so a REBUILT bundle will carry it; a
+# previously published tag will not. Do not read the two as the same statement.
+supplements:
+  - id: supplements
+    displayName: "BCCE Supplements (JDBC drivers + FESI)"
+    repo: bcce-supplements
+    imageTag: "1.7.1.007"
+    requiredJars:
+      mysql: [ "mysql-connector-j-26.10.0.jar" ]
+      oracle: [ "ojdbc8-23.26.3.0.0.jar" ]
+      mssql: [ "mssql-jdbc-13.6.0.jre11.jar" ]
+      # BCCE-6323. The filename is what build-images.sh:162 pins as default_postgresql_jar, so
+      # it is the name the 1.8.0 service classpaths carry. It replaced a comment asserting
+      # "no postgres key, deliberately — detectDatabaseType rejects it", whose second clause was
+      # false on trunk: DatabaseChecker.detectDatabaseType returns POSTGRES for a
+      # `jdbc:postgresql:` URL (:459-460 at the time of writing) and getDriverClassName returns
+      # org.postgresql.Driver (:501). The key is live in the wizard: 1.8.0 supports PostgreSQL
+      # (BCCE-5861, AuditSafe's PostgreSQL DDL BCCE-5744 now in CMS), so since BCCE-6511 the upload
+      # hint names this jar and the filename check applies, as for the other three databases.
+      postgres: [ "postgresql-42.7.13.jar" ]

@@ -1,0 +1,146 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bc-recipes.appName" . }}-script
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bc-recipes.labels" . | nindent 4 }}
+data:
+  run.sh: |
+    #!/busybox/sh
+
+    set -euo pipefail
+
+    echo "Capability name: ${CAPABILITY_NAME}"
+    echo "Recipe mount location: ${RECIPE_MOUNT_LOCATION}"
+    echo "Recipe target location: ${RECIPE_TARGET_LOCATION}"
+    echo "Latest capability version: ${LATEST_VERSION}"
+    echo "Recipe overwrite behaviour enabled: ${OVERWRITE_RECIPE}"
+
+    VERSION_FILE_NAME=version.json
+    LATEST_VERSION_FILE_NAME=latest.json
+    PACKAGE_FILE_NAME=package.json
+    RECIPE_FILE_NAME=recipe.yaml
+    VERSIONS_FILE_NAME=versions.json
+    CATALOG_FILE_NAME=catalog.json
+
+    CAP_DIR="${RECIPE_TARGET_LOCATION}/${CAPABILITY_NAME}"
+
+    # BCCE-5644: append THIS capability version's catalog into its freshly-copied recipe.yaml
+    # under helmCharts[0].catalog. `catalog:` is emitted at 6 spaces (a SIBLING of `values:` /
+    # `flags:` under helmCharts[0]) and the catalog JSON is indented 8 spaces as its value — so
+    # it surfaces to the wizard via /v1/capabilities-metadata but is NOT part of
+    # helmCharts[0].values and therefore never reaches helm. Mirrors the indent-and-merge
+    # approach in tibco-cp-messaging/recipes/extract-recipe-packages.sh.
+    # BCCE-6009: the catalog source is now PER VERSION (arg 2), not a single global file.
+    # Only ever called right after a fresh copy of recipe.yaml, so it is idempotent.
+    inject_catalog() {
+      target_recipe="$1"
+      src_dir="$2"
+      echo "Injecting ${src_dir}/${CATALOG_FILE_NAME} into ${target_recipe} under helmCharts[0].catalog"
+      echo "      catalog:" >> "${target_recipe}"
+      sed 's/^/        /' "${src_dir}/${CATALOG_FILE_NAME}" >> "${target_recipe}"
+    }
+
+    changed=false
+
+    # BCCE-6009: ONE ConfigMap volume per capability version, each mounted at
+    # ${RECIPE_MOUNT_LOCATION}/<capabilityVersion>. The capability version is the DIRECTORY
+    # NAME — there is no RECIPE_RELEASE_VERSION env var any more.
+    for srcDir in "${RECIPE_MOUNT_LOCATION}"/*/ ; do
+      [ -d "${srcDir}" ] || continue          # unexpanded glob (no versions mounted)
+      srcDir="${srcDir%/}"
+      version="${srcDir##*/}"                 # POSIX basename — no busybox applet needed
+      dst="${CAP_DIR}/${version}"
+
+      echo "--- capability version ${version} ---"
+      mkdir -p "${dst}"
+
+      if [ "${OVERWRITE_RECIPE}" = true ]; then
+        echo "Overwriting the recipes at ${dst}/"
+        cp "${srcDir}/${VERSION_FILE_NAME}" "${dst}/."
+        cp "${srcDir}/${PACKAGE_FILE_NAME}" "${dst}/."
+        cp "${srcDir}/${RECIPE_FILE_NAME}"  "${dst}/."
+        inject_catalog "${dst}/${RECIPE_FILE_NAME}" "${srcDir}"
+        changed=true
+      else
+        if [ ! -f "${dst}/${VERSION_FILE_NAME}" ]; then
+          echo "Copying the ${VERSION_FILE_NAME} at ${dst}/"
+          cp "${srcDir}/${VERSION_FILE_NAME}" "${dst}/."
+          changed=true
+        fi
+        if [ ! -f "${dst}/${PACKAGE_FILE_NAME}" ]; then
+          echo "Copying the ${PACKAGE_FILE_NAME} at ${dst}/"
+          cp "${srcDir}/${PACKAGE_FILE_NAME}" "${dst}/."
+          changed=true
+        fi
+        if [ ! -f "${dst}/${RECIPE_FILE_NAME}" ]; then
+          echo "Copying the ${RECIPE_FILE_NAME} at ${dst}/"
+          cp "${srcDir}/${RECIPE_FILE_NAME}" "${dst}/."
+          inject_catalog "${dst}/${RECIPE_FILE_NAME}" "${srcDir}"
+          changed=true
+        fi
+      fi
+    done
+
+    # BCCE-6009: LATEST_VERSION replaces IS_LATEST — with N versions in one release, a boolean
+    # could not say WHICH one is latest. Empty = do not (re)write latest.json.
+    if [ -n "${LATEST_VERSION}" ]; then
+      if [ -f "${CAP_DIR}/${LATEST_VERSION}/${VERSION_FILE_NAME}" ]; then
+        echo "Copying ${CAP_DIR}/${LATEST_VERSION}/${VERSION_FILE_NAME} to ${CAP_DIR}/${LATEST_VERSION_FILE_NAME}"
+        cp "${CAP_DIR}/${LATEST_VERSION}/${VERSION_FILE_NAME}" "${CAP_DIR}/${LATEST_VERSION_FILE_NAME}"
+      else
+        echo "ERROR: LATEST_VERSION=${LATEST_VERSION} has no ${VERSION_FILE_NAME} on the PVC"
+        exit 1
+      fi
+    fi
+
+    # delete unsupported versions
+    for unsupported_recipe_version in ${SPACE_SEPARATED_UNSUPPORTED_RECIPE_VERSIONS}; do
+      # guard on existence: the pre-BCCE-6009 loop set changed=true unconditionally, so every
+      # run reported a change even when the directory had never existed.
+      if [ -d "${CAP_DIR}/${unsupported_recipe_version}" ]; then
+        echo "Deleting unsupported recipe version ${CAP_DIR}/${unsupported_recipe_version}"
+        rm -rf "${CAP_DIR}/${unsupported_recipe_version}"
+        changed=true
+      fi
+    done
+
+    if [ "${changed}" = "true" ]; then
+      # Rebuild versions.json by globbing the version directories ON THE PVC (which may include
+      # versions written by an EARLIER chart release, not just the ones mounted now).
+      # Order is emitted semver-DESCENDING (`sort -Vr`) to match the EMS "latest is first"
+      # convention. The orchestrator does not care — every consumer is a linear equality scan
+      # and "latest" comes from latest.json — but it is one pipe and it insures against any
+      # future consumer that reads versions[0].
+      # The loop body MUST be if/fi: under `set -euo pipefail` a trailing `[ ... ] && echo`
+      # returns 1 on the last non-matching entry, which fails the command substitution and
+      # kills the whole script. (It fires on latest.json.)
+      sortedVersions=$(ls -1 "${CAP_DIR}" | while read -r entry; do
+                         if [ -f "${CAP_DIR}/${entry}/${VERSION_FILE_NAME}" ]; then echo "${entry}"; fi
+                       done | sort -Vr)
+
+      VERSIONS_FILE_CONTENT="["
+      first=true
+      for version in ${sortedVersions}; do
+        versionContent=$(cat "${CAP_DIR}/${version}/${VERSION_FILE_NAME}")
+        if [ "${first}" = "true" ]; then
+          first=false
+        else
+          VERSIONS_FILE_CONTENT="${VERSIONS_FILE_CONTENT},"
+        fi
+        VERSIONS_FILE_CONTENT="${VERSIONS_FILE_CONTENT} ${versionContent}"
+      done
+      VERSIONS_FILE_CONTENT="${VERSIONS_FILE_CONTENT} ]"
+
+      echo "${VERSIONS_FILE_CONTENT}" > "${CAP_DIR}/${VERSIONS_FILE_NAME}"
+      echo "Populated ${CAP_DIR}/${VERSIONS_FILE_NAME} as ${VERSIONS_FILE_CONTENT}"
+    else
+      echo "Recipes are already present"
+    fi
+
+    echo "== DONE =="

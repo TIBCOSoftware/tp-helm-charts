@@ -1,0 +1,59 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+#
+# ── BCCE-6009 catalog fragment ───────────────────────────────────── OWNER: EDI (EDICE)
+# CAPABILITY VERSION 1.8.0 ONLY. Fragments are PER CAPABILITY VERSION: this file governs
+# what 1.8.0 offers and nothing else. Shipping a new EDI build means editing this file AND
+# its counterpart under every other catalog/<ver>/protocols/ that should get it — see the
+# trade-off recorded in catalog/1.8.0/core.yaml. Fragment schema: same file.
+#
+# TWO DIFFERENT SOURCES, on purpose:
+#   requiresBcce  <- MEASURED out of the shipped image's own protocol.json `minBcceVersion`
+#                    (docker run --rm --entrypoint sh bcce-protocol-edi:1.6.1.003 \
+#                     -c 'cat /opt/tibco/bcce-protocol/edi/1.6.1/protocol.json')
+#   imageTag      <- the tag the CP catalog actually deploys today. The image's own `tag`
+#                    field says 1.6.1.003; the deployed tag is the -IV re-tag. MEASURED:
+#                    1.6.1.003, 1.6.1.003-IV and 1.6.1.003-bcce5565 are all image ID
+#                    sha256:8e23d8d71ca4… — the suffixes are re-tags of identical bytes.
+#
+# This is a GENUINE 1.8.0-LINE artifact, built for this capability version — not a
+# 1.7.x carry-forward. Its own protocol.json declares minBcceVersion 1.8.0, so it is
+# offered on the 1.8.0 line only and the earlier roll-forward question does not apply.
+id: edi
+displayName: "EDI"
+gatedBy: edi  # offered only while tibco-cp-bc global.bcce.edi.enabled is on
+repo: bcce-protocol-edi
+versions:
+  - version: "1.7.0"
+    hotfix: 0
+    type: GA
+    default: true
+    imageTag: "1.7.0.018-CP"
+    requiresBcce: { version: "1.8.0", minHotfix: 0 }
+    requiresServices: ["fsrest"]
+
+  # ── WORKED EXAMPLE — A FLOOR-GATED PROTOCOL HOTFIX ────────────────────────────────
+  # Commented out on purpose: documentation, not an offering. MMM is a placeholder.
+  #
+  # requiresBcce.minHotfix is the floor on the GA-vs-HF axis WITHIN this capability
+  # version. `minHotfix: 1` means this build is offered only once BCCE 1.8.0-HF-001 or
+  # above is the selected product version, and is absent on plain 1.8.0 GA — use it when a
+  # protocol build genuinely needs a product hotfix. State it explicitly (0 for a GA
+  # floor): an omitted floor silently WIDENS it, with no channel to detect that.
+  #
+  # ⚠️ ON THE FRAGMENT AXES TWO VERSIONS MAY NOT SHARE AN imageTag, and the render enforces
+  # it. One releasing unit is one image, so two entries on the same tag cannot be told
+  # apart when a deployed instance is resolved back to its catalog entry. This is the
+  # OPPOSITE of the bcce axis, where sharing the product tag is required.
+  #
+  # ⚠️ THE ORDINAL LABELS THE TAG, NEVER THE PAYLOAD. `version` stays the clean "1.7.0";
+  # the ordinal lives in `hotfix`. What reaches global.protocols[].version is that clean
+  # value, not the "1.7.0-HF-001" display string the wizard shows.
+  #
+  #   - version: "1.7.0"
+  #     hotfix: 1
+  #     type: HF
+  #     imageTag: "1.7.0.MMM-HF-001"       # MUST differ from the GA entry's tag above
+  #     requiresBcce: { version: "1.8.0", minHotfix: 1 }
+  #     requiresServices: ["fsrest"]
