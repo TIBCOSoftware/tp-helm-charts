@@ -1,0 +1,86 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+global:
+  tibco:
+    containerRegistry:
+      url: ""
+      username: ""
+      password: ""
+      repository: ""
+      imagePullSecretName: ""
+    controlPlaneInstanceId: ""
+    enableResourceConstraints: true
+  external:
+    storage:
+      pvcName: "control-plane-pvc"
+
+imagePullSecret:
+
+capabilities:
+  bcce:
+    # if set to true then existing recipe will be overwritten by latest recipe.
+    overwriteRecipe: "true"
+    # Capability version that latest.json points at. Replaces the old global `isLatest`
+    # boolean.
+    latestVersion: "1.8.0"
+    # Capability versions to RETIRE (delete) from the CP config PVC. Fed to the Job as
+    # SPACE_SEPARATED_UNSUPPORTED_RECIPE_VERSIONS.
+    unsupportedVersions: ["1.19.0", "1.19.1"]
+    # ══════════════════════════════════════════════════════════════════════════════════
+    # THE PER-CAPABILITY-VERSION DATA IS NOT HERE. It lives under catalog/<version>/.
+    # To add a capability version: create catalog/<new>/ (core.yaml + the fragment dirs)
+    # AND recipes/bcce/<new>/{version.json,package.json,recipe.yaml}. Shipping one without
+    # the other is a render failure in both directions. No template edit.
+    # ══════════════════════════════════════════════════════════════════════════════════
+image:
+  name: common-distroless-base-debian-debug
+  registry: ""
+  repo: ""
+  tag: 13.6
+  pullPolicy: IfNotPresent
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: "Always"
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+      - CAP_NET_RAW
+
+scripts:
+  resources:
+    requests:
+      cpu: 150m
+      memory: 150Mi
+    limits:
+      cpu: 300m
+      memory: 300Mi
+
+recipeCleanupJob: false
+# Set to true to enable the cleanup job that removes old BCCE recipes after the chart is deleted.
+# This job runs as a Helm hook and is triggered post-delete.
+# Note: This job does not run during Helm upgrade or rollback operations.
+
+probes:
+  startupProbe: {}
+  # enable startup probe only if security policy is blocking you from deployment, otherwise its not recommended to use it
+  #  exec:
+  #    command:
+  #    - touch
+  #    - /tmp/healthy
+  #  initialDelaySeconds: 5
+  #  periodSeconds: 5
+  #  failureThreshold: 5
+  #  successThreshold: 1
+  #  timeoutSeconds: 5

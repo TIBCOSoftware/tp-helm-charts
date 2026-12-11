@@ -1,0 +1,264 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+{{/*
+BCCE-6009: bc-recipes emits ONE ConfigMap per CAPABILITY VERSION, discovered from the
+frozen directories under recipes/bcce/<capabilityVersion>/. The capability version is the
+BCCE APPLICATION version (e.g. 1.8.0) — NOT .Chart.Version. BCCE-6313 moved this chart
+off the platform train onto the product's own first-release line (1.0.x, as MFT and BPM do),
+so .Chart.Version no longer resembles a capability version at all. SB/Flogo/MCP-Hub use
+.Chart.AppVersion; BW/DevHub/EMS use a literal; BCCE was the only capability deriving it
+from .Chart.Version.
+
+version.json / package.json / recipe.yaml are FROZEN FILES: a change made for a new
+capability version is structurally incapable of touching an older one. recipe.yaml is the
+only one run through `tpl`, and its scope is the PER-VERSION sub-tree exposed as `.ver` — so
+recipes/bcce/1.8.0/recipe.yaml can only ever read catalog/1.8.0/core.yaml. catalog.json is
+NOT frozen — it is the part that gets bumped every protocol build, so it is computed at
+render time from that same per-version directory: core.yaml for the product versions and
+supplements, and catalog/<ver>/{protocols,services,components}/*.yaml for the rest.
+See templates/_catalog.tpl.
+
+⚠️ `.ver` USED TO BE capabilities.bcce.versions."<ver>" IN values.yaml. It is now the parsed
+catalog/<ver>/core.yaml. The shape is unchanged (chartVersion / imageTag /
+protocol/supplementDeliveryMode / subcharts) so the frozen recipes did not have to change, but the data
+is chart CONTENT now and is no longer overridable with --set. See values.yaml.
+
+MEASURED: .Files cannot see templates/ (glob -> 0 hits) but does see recipes/ and catalog/,
+INCLUDING NESTED DIRECTORIES — .Files.Glob "catalog/1.8.0/protocols/*.yaml" resolves and `*`
+does not cross a `/`; `helm package` carries the nested tree; .helmignore excludes neither.
+*/}}
+{{/* BCCE-6009 SEMVER FIREWALL — runs before anything else reads a version string. The
+     capability axis is parsed by strconv.Atoi into a Postgres integer[], so a hyphen, a plus
+     or a fourth segment there is not a mis-sort: it makes BCCE VANISH from
+     /v1/capabilities-metadata. Fail at render, not in production. The definition and the
+     full evidence live in templates/_catalog.tpl. */}}
+{{- $_ := include "bc-recipes.semver-firewall" (dict "root" $) }}
+{{/* BCCE-6009: the per-version definitions MOVED from values.yaml into catalog/<ver>/core.yaml,
+     which is chart CONTENT read through .Files — so `--set capabilities.bcce.versions...` and a
+     `-f` overlay are no longer read at all. Without this guard that failure is SILENT: the flag
+     is accepted, nothing consumes it, and the chart renders the committed value while the
+     operator believes they overrode it. MEASURED before this guard existed, against
+     capability version 1.7.1 — since removed by BCCE-6322, and the finding is about the
+     VALUES PATH rather than that version, so it still stands:
+     `--set-string 'capabilities.bcce.versions.1\.7\.1.chartVersion=9.9.9'` -> 0 occurrences of
+     9.9.9 in the render, recipe still pinned 1.7.15, exit 0. Make it loud instead. */}}
+{{- if .Values.capabilities.bcce.versions }}
+  {{- fail (printf "BCCE-6009: capabilities.bcce.versions is set in values (keys: %v) but it MOVED to catalog/<capabilityVersion>/core.yaml and is NO LONGER READ — anything set here is silently ignored. Edit the core.yaml of the capability version you mean, or remove this block" (keys .Values.capabilities.bcce.versions | sortAlpha)) }}
+{{- end }}
+{{- $versions := list }}
+{{- range $path, $_ := .Files.Glob "recipes/bcce/*/version.json" }}
+  {{- $versions = append $versions (base (dir $path)) }}
+{{- end }}
+{{- if not $versions }}
+  {{- fail "BCCE-6009: no capability versions found under recipes/bcce/*/version.json" }}
+{{- end }}
+{{- if not (has .Values.capabilities.bcce.latestVersion $versions) }}
+  {{- fail (printf "BCCE-6009: capabilities.bcce.latestVersion=%q is not one of the capability versions %v" .Values.capabilities.bcce.latestVersion $versions) }}
+{{- end }}
+{{/* THE TWO PER-VERSION DIRECTORIES MUST BE THE SAME SET, both ways. recipes/bcce/<v>/ holds
+     what gets copied to the PVC; catalog/<v>/ holds what that version offers. Shipping one
+     without the other is silent in opposite directions — a recipe with no catalog would
+     render a version with no BCCE entries at all, and a catalog with no recipe is dead
+     weight that is packaged, reviewed and never read. This is the guard that replaces
+     "recipes/bcce/<v> exists but capabilities.bcce.versions.<v> is missing from values". */}}
+{{- $catalogVersions := list }}
+{{- range $path, $_ := .Files.Glob "catalog/*/core.yaml" }}
+  {{- $catalogVersions = append $catalogVersions (base (dir $path)) }}
+{{- end }}
+{{- range $c := $catalogVersions }}
+  {{- if not (has $c $versions) }}
+    {{- fail (printf "BCCE-6009: catalog/%s/ exists but there is no recipes/bcce/%s/version.json — an orphan catalog directory is packaged and never rendered. Capability versions found under recipes/bcce/: %v" $c $c $versions) }}
+  {{- end }}
+{{- end }}
+{{/* The guard above only proves latestVersion is a version this release SHIPS. It says nothing
+     about retirement — and retirement is what makes latest.json and versions.json diverge.
+     run.sh copies every mounted version, THEN writes latest.json, THEN deletes the versions in
+     SPACE_SEPARATED_UNSUPPORTED_RECIPE_VERSIONS, THEN rebuilds versions.json by globbing the PVC
+     (recipe-script.yaml:54-111). So a version that is both shipped and retired is written and
+     immediately removed: versions.json omits it, and if it is also latestVersion, latest.json
+     was already written from it and now points at a directory that does not exist. CP
+     provisioning has NO version picker — every new provision takes latestVersion — so the whole
+     capability fails with a silent "recipe not found". Retirement and this release's contents
+     must therefore be disjoint: to retire a version, delete its recipes/bcce/<v>/ directory AND
+     its catalog/<v>/ directory in the same change.
+     BCCE-6322 retired 1.7.1 exactly that way — both directories, one change — and did NOT add
+     it to unsupportedVersions. That is deliberate and it is the distinction to carry forward:
+     unsupportedVersions makes run.sh DELETE a version already sitting on a CP's config PVC, so
+     it is for a version that SHIPPED. 1.7.1 never did. ⚠️ UNVERIFIED, and worth a look before
+     anyone calls this done: a dev/test CP that installed an EARLIER build of this chart may
+     still carry a stale .../capabilities/platform/bcce/1.7.1/ directory on its config PVC.
+     Deleting the directory here does not sweep that one — latest.json points at 1.8.0, so
+     nothing reads it, but nothing removes it either. */}}
+{{- $declaredVersions := $catalogVersions | sortAlpha }}
+{{- range $u := .Values.capabilities.bcce.unsupportedVersions }}
+  {{- if eq $u $.Values.capabilities.bcce.latestVersion }}
+    {{- fail (printf "BCCE-6009: capabilities.bcce.unsupportedVersions contains %q, which is also capabilities.bcce.latestVersion — latest.json would point at a version this run deletes, and every new provision would fail with a silent \"recipe not found\"" $u) }}
+  {{- end }}
+  {{- if has $u $versions }}
+    {{- fail (printf "BCCE-6009: capabilities.bcce.unsupportedVersions contains %q, which this release also ships under recipes/bcce/ %v — run.sh would copy it and then delete it. Retire a version by REMOVING it from the chart, not by shipping and deleting it in one run" $u $versions) }}
+  {{- end }}
+  {{- if has $u $declaredVersions }}
+    {{- fail (printf "BCCE-6009: capabilities.bcce.unsupportedVersions contains %q, which still has a catalog/%s/ directory %v — delete that directory in the same change that retires the version" $u $u $declaredVersions) }}
+  {{- end }}
+{{- end }}
+
+{{- range $ver := $versions }}
+{{/* The per-version block, formerly capabilities.bcce.versions.<ver> in values.yaml, is now
+     catalog/<ver>/core.yaml. bc-recipes.core fails if it is missing or has no chartVersion. */}}
+{{- $vv := include "bc-recipes.core" (dict "root" $ "ver" $ver) | fromYaml }}
+{{/* THE DIRECTORY NAME IS THE TRUTH — assert the frozen version.json agrees with it, so a
+     copy-pasted directory can never ship a capability version whose folder and payload
+     disagree (the orchestrator keys off BOTH: the folder for the file path, the JSON for
+     the version list). */}}
+{{- $declared := (get ($.Files.Get (printf "recipes/bcce/%s/version.json" $ver) | fromJson) "capabilityVersion") }}
+{{- if ne $declared $ver }}
+  {{- fail (printf "BCCE-6009: recipes/bcce/%s/version.json declares capabilityVersion %q — it must equal the directory name %q" $ver $declared $ver) }}
+{{- end }}
+{{/* THE VERSION latest.json POINTS AT MUST OFFER AT LEAST ONE PROTOCOL. MEASURED in the wizard:
+     canAddProtocol is `protocolRows.length < protocols.length` -> `0 < 0`, permanently false
+     (version-protocol-selector.component.ts:123) and that button is the only caller of
+     addProtocol(); computeValid() then demands >=1 complete protocol row UNCONDITIONALLY
+     (:362-364), with no "the catalog offers none, skip" branch. So an empty catalog.protocols
+     is a DEAD END, not a visible error: the BCCE version dropdown works, Next never enables.
+     CP provisioning has no version picker — every new provision takes latestVersion — so
+     shipping an empty-protocol version as latest means no BCCE instance can be created at all.
+     Only latestVersion is guarded: a NON-latest version with no protocols is unreachable from
+     the wizard and therefore inert.
+     This asks the COMPUTED question, not the authored one. The protocol list is no longer
+     written in values — it falls out of catalog/<ver>/protocols/*.yaml. With the fragments now
+     PER CAPABILITY VERSION the reachable failure has shifted and grown more likely: it used to
+     be "every fragment's floor excludes the latest BCCE version" (a floor typo), and it is now
+     mostly "nobody created catalog/<ver>/protocols/ for the new version, or copied the wrong
+     files into it". Both render exit 0 with an empty list exactly as an authored [] used to.
+     This guard still covers only latestVersion, because that is the only version CP can reach
+     (there is no version picker in provisioning); a non-latest version with an empty or absent
+     protocols/ directory renders silently and is inert. */}}
+{{- if eq $ver $.Values.capabilities.bcce.latestVersion }}
+  {{- $protoCount := include "bc-recipes.catalog.protocol-count" (dict "ver" $ver "vv" $vv "root" $) | int }}
+  {{- if eq $protoCount 0 }}
+    {{- fail (printf "BCCE-6009: capabilities.bcce.latestVersion=%q has an empty COMPUTED protocol list — catalog/%s/protocols/ holds no fragment whose requiresBcce floor this version's BCCE entries clear (most likely the directory is missing or empty). The wizard cannot create a protocol row and Next can never be enabled, so the capability would be unprovisionable" $ver $ver) }}
+  {{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  # Dots ARE legal in a ConfigMap name (DNS-1123 SUBDOMAIN, cf. kube-root-ca.crt), but the
+  # Job's VOLUME name is a DNS_LABEL and rejects them — so dots are replaced here too, and
+  # the same expression is used in both places. One rule, no exception to remember.
+  name: {{ include "bc-recipes.appName" $ }}-bcce-{{ $ver | replace "." "-" }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "bc-recipes.labels" $ | nindent 4 }}
+    platform.tibco.com/capability-version: {{ $ver | quote }}
+data:
+  version.json: |
+{{ $.Files.Get (printf "recipes/bcce/%s/version.json" $ver) | trimSuffix "\n" | indent 4 }}
+  package.json: |
+{{ $.Files.Get (printf "recipes/bcce/%s/package.json" $ver) | trimSuffix "\n" | indent 4 }}
+  # Version catalog (BCCE-5644) shipped as its OWN file, EMS-style — NOT inlined in the
+  # recipe body. run.sh injects each version's catalog.json into THAT version's recipe.yaml
+  # under helmCharts[0].catalog at install time, so the wizard reads it from
+  # GET /v1/capabilities-metadata?capability-version=<ver>.
+  catalog.json: |
+{{ include "bc-recipes.catalog" (dict "ver" $ver "vv" $vv "root" $) | indent 4 }}
+  recipe.yaml: |
+{{- /* The recipe's tpl scope also carries .ediEnabled, the resolved EDI switch ("true"/"false"). */}}
+{{ tpl ($.Files.Get (printf "recipes/bcce/%s/recipe.yaml" $ver)) (dict "ver" $vv "capabilityVersion" $ver "ediEnabled" (include "bc-recipes.ediEnabled" $) "Values" $.Values "Chart" $.Chart "Release" $.Release "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template) | trimSuffix "\n" | indent 4 }}
+{{- end }}
+
+---
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "bc-recipes.appName" . }}-bcce-{{ randAlphaNum 4 | lower }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bc-recipes.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        {{- include "bc-recipes.labels" . | nindent 8 }}
+    spec:
+    {{- if .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+    {{- end }}
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: bcce
+        image: {{ include "bc-recipes.image.registry" .}}{{"/"}}{{ include "bc-recipes.image.repository" .}}{{"/"}}{{ .Values.image.name }}:{{ .Values.image.tag}}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        {{- with .Values.probes.startupProbe }}
+        startupProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- if .Values.securityContext }}
+        securityContext:
+        {{- toYaml .Values.securityContext | nindent 10 }}
+        {{- end }}
+        {{- if $.Values.global.tibco.enableResourceConstraints }}
+        resources:
+        {{- toYaml .Values.scripts.resources | nindent 10 }}
+        {{- end }}
+        env:
+        - name: CAPABILITY_NAME
+          value: "bcce"
+        - name: RECIPE_MOUNT_LOCATION
+          value: "/opt/tibco/recipe"
+        - name: RECIPE_TARGET_LOCATION
+          value: "/private/tsc/config/capabilities/platform"
+        # RECIPE_RELEASE_VERSION is GONE. run.sh now loops over the subdirectories of
+        # RECIPE_MOUNT_LOCATION and takes each capability version from the directory name.
+        # IS_LATEST is GONE — it could not express "one of N". LATEST_VERSION names the
+        # single version copied to latest.json; empty = do not write latest.json.
+        - name: LATEST_VERSION
+          value: {{ .Values.capabilities.bcce.latestVersion | quote }}
+        - name: SPACE_SEPARATED_UNSUPPORTED_RECIPE_VERSIONS
+          value: {{ join " " .Values.capabilities.bcce.unsupportedVersions | quote }}
+        - name: OVERWRITE_RECIPE
+          value: {{ .Values.capabilities.bcce.overwriteRecipe | quote }}
+        volumeMounts:
+        {{- range $ver := $versions }}
+        # Volume name: DNS_LABEL, dots REJECTED by the apiserver -> replace with "-".
+        # mountPath: a filesystem path, keeps the dotted version verbatim; run.sh reads
+        # the capability version back off this directory name.
+        - name: recipe-{{ $ver | replace "." "-" }}
+          mountPath: /opt/tibco/recipe/{{ $ver }}
+        {{- end }}
+        - name: scripts-config-volume
+          mountPath: /opt/tibco/scripts
+        - name: store-vol
+          mountPath: /private/tsc/config
+          subPath: tsc/config
+        - name: tmp-vol
+          mountPath: /tmp
+        command: ["sh"]
+        args: ["-c", "/opt/tibco/scripts/run.sh"]
+      restartPolicy: Never
+      volumes:
+        {{- range $ver := $versions }}
+        - name: recipe-{{ $ver | replace "." "-" }}
+          configMap:
+            name: {{ include "bc-recipes.appName" $ }}-bcce-{{ $ver | replace "." "-" }}
+        {{- end }}
+        - name: scripts-config-volume
+          configMap:
+            name: {{ include "bc-recipes.appName" . }}-script
+            defaultMode: 0777
+        - name: store-vol
+          persistentVolumeClaim:
+            claimName: {{ include "bc-recipes.pvc-name" . }}
+        - emptyDir: {}
+          name: tmp-vol
+{{- if (include "bc-recipes.container-registry.secret" .) }}
+      imagePullSecrets:
+        - name: {{ include "bc-recipes.container-registry.secret" . }}
+{{- end }}

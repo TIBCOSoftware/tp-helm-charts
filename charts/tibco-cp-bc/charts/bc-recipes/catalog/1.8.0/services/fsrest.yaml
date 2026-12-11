@@ -1,0 +1,65 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+#
+# ── BCCE-6009 catalog fragment ──────────────────────────────── OWNER: ForesightREST
+# CAPABILITY VERSION 1.8.0 ONLY. Fragment schema + the per-version-duplication trade-off:
+# catalog/1.8.0/core.yaml.
+#
+# A SERVICE, NOT A PROTOCOL — it installs via the `fsrest` umbrella subchart
+# (fsrest.enabled + fsrest.image.tag), not via an image volume. Because it carries a
+# `subchart` key the wizard puts it in independentSubcharts, so it keeps its OWN imageTag
+# instead of being stamped with the core product tag
+# (provision-capability.component.ts:589-600).
+#
+# ⚠️ ITS FLOOR IS NOT FROM A protocol.json, AND CANNOT BE.
+# MEASURED: the fsrest image has no /opt/tibco at all and ships no protocol.json
+#   (docker run --rm --entrypoint sh fsrest:1.2.0.028 -c 'find / -name protocol.json ...'
+#    -> no hits). Only image-volume protocol images carry that record.
+# The floor below is transcribed from the two things that DO evidence it:
+#   1. the umbrella packages fsrest as a subchart pinned to the BCCE product line —
+#      bcce/build/deployment/helm/charts/fsrest/Chart.yaml: version 1.7.1, appVersion 1.2.0
+#      (subchart rides the product line; the IMAGE is the independent 1.2.x series);
+#   2. the CP catalog asserted exactly this pairing —
+#      compatibility[bcceVersion 1.7.1].services.fsrest = ["1.2.0"] — until BCCE-6322
+#      removed capability version 1.7.1. That row is no longer rendered, so this is cited
+#      as provenance for the floor, not as something you can still read out of a render.
+# Stage 3's CI generator cannot verify this one against an image. Flagged in the BCCE-6009
+# Phase 2 report as the single floor in the set that is not image-derived.
+#
+# This is a GENUINE 1.8.0-LINE artifact, built for this capability version — not a
+# 1.7.x carry-forward. Its own protocol.json declares minBcceVersion 1.8.0, so it is
+# offered on the 1.8.0 line only and the earlier roll-forward question does not apply.
+id: fsrest
+displayName: "TIBCO ForesightREST (FsREST)"
+gatedBy: edi  # gated with edi, the only unit that requires it
+subchart: fsrest
+versions:
+  - version: "1.2.0"
+    hotfix: 0
+    type: GA
+    default: true
+    imageTag: "1.2.0.028-CP"
+    requiresBcce: { version: "1.8.0", minHotfix: 0 }
+
+  # ── WORKED EXAMPLE — AN ENGINEERING BUILD ON AN INDEPENDENT-SERIES SERVICE ────────
+  # Commented out on purpose: documentation, not an offering. MMM is a placeholder.
+  #
+  # Because this fragment declares `subchart:`, it owns an INDEPENDENT VERSION SERIES: the
+  # tag below is stamped straight onto fsrest.image.tag and never interacts with the BCCE
+  # product tag. That is what "independent" means here, and it has a mirror image —
+  # naming `fsrest` in core.yaml's serviceImageTags is a RENDER FAILURE, because the
+  # product stamp loop skips this subchart and the override would silently no-op. A
+  # rebuild of it belongs HERE.
+  #
+  # Left at `minHotfix: 0` so it is offered on BCCE GA as well — an Engineering Build is
+  # selectable on any compatible product version. It carries no `default:`, which is what
+  # keeps it from ever becoming the pre-selection.
+  #
+  # As on every fragment axis, its imageTag MUST differ from the GA entry's above.
+  #
+  #   - version: "1.2.0"
+  #     hotfix: 1
+  #     type: EB
+  #     imageTag: "1.2.0.MMM-EB-001"
+  #     requiresBcce: { version: "1.8.0", minHotfix: 0 }

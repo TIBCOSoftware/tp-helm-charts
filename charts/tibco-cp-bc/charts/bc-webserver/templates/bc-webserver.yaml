@@ -1,0 +1,267 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# TP iApp BC WebServer Deployment definition;
+# this defines the resources for the pod, liveness and readiness probes
+# along with the environment variables required by the microservice
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bc-webserver.consts.appName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bc-webserver.shared.labels.standard" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "bc-webserver.shared.labels.selector" . | nindent 6 }}
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        {{- include "bc-webserver.shared.labels.standard" . | nindent 8 }}
+        networking.platform.tibco.com/internet-egress: enable
+        networking.platform.tibco.com/cluster-egress: enable
+{{- if $.Values.global.tibco.logging.fluentbit.enabled }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/fluentbit-configmap.yaml") . | sha256sum }}
+{{- end }}
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: {{ include "bc-webserver.service-account-name" . }}
+      {{- if $.Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: "kubernetes.io/hostname"
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            {{- include "bc-webserver.shared.labels.standard" . | nindent 12 }}
+      - maxSkew: 1
+        topologyKey: "topology.kubernetes.io/zone"
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            {{- include "bc-webserver.shared.labels.standard" . | nindent 12 }}
+      terminationGracePeriodSeconds: 15
+      containers:
+      - name: tp-iapp-bc-webserver
+        image: {{ include "bc-webserver.image.registry" . }}{{"/"}}{{ include "bc-webserver.bcce.image.repository" . }}{{"/"}}tp-bc-webserver:{{ $.Values.config.BC_WEBSERVER_IMAGE_TAG }}
+        imagePullPolicy: IfNotPresent
+        {{- if $.Values.securityContext }}
+        securityContext:
+        {{- toYaml $.Values.securityContext | nindent 10 }}
+        {{- end }}
+        {{- if $.Values.global.tibco.enableResourceConstraints }}
+        resources:
+        {{- toYaml $.Values.bcwebserver.resources | nindent 10 }}
+        {{- end }}
+        ports:
+        - containerPort: 4000
+          name: bcce
+        {{- with $.Values.probes.startupProbe }}
+        startupProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with $.Values.probes.readinessProbe }}
+        readinessProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with $.Values.probes.livenessProbe }}
+        livenessProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        env:
+        - name: TP_CP_MONITORING_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_MONITORING_HOST
+        - name: SYSTEM_WHO
+          value: {{ include "bc-webserver.cp-instance-id" . }}
+        - name: TP_CP_QUERYNODE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_QUERYNODE_HOST
+        - name: TSC_DNS_DOMAIN
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TSC_DNS_DOMAIN
+        - name: REGION
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: REGION
+        - name: TP_CP_USER_SUB_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_USER_SUB_HOST
+        - name: TP_CP_ORCH_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_ORCH_HOST
+        - name: CP_INSTANCE_ID
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bc-webserver.cp-env-configmap" . }}
+              key: CP_INSTANCE_ID
+        - name: TP_CP_WEB_SERVER_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_WEB_SERVER_HOST
+        - name: SYSTEM_INTERNAL_COMPUTE_SERVICE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: SYSTEM_INTERNAL_COMPUTE_SERVICE_HOST
+        - name: TP_DP_PROXY_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_DP_PROXY_HOST
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: TP_CP_PERMISSIONS_ENGINE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_PERMISSIONS_ENGINE_HOST
+        - name: TP_CP_O11Y_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_O11Y_HOST
+        - name: HTTP_REQUEST_TIMEOUT
+          value: {{ .Values.config.HTTP_REQUEST_TIMEOUT | quote }}
+        - name: WEB_SERVER_LOG_ENABLED
+          value: {{ .Values.config.WEB_SERVER_LOG_ENABLED | quote }}
+        {{- /* Retention of the supplement uploads staged on the config PVC. The
+               publish route used to delete a staged copy as soon as Artifact Manager held it;
+               with delivery moved into the pod the 24h reaper is the only deleter, and
+               the staged copy is the ONLY source a re-fetch can recover from. On keeps it for
+               the life of the instance; off applies the 24h sweep. Parser scratch in
+               `.staging` is swept either way. Rendered only when set, so the web-server's own
+               default stays the single source of truth for "off". */}}
+        {{- with .Values.config.BCCE_KEEP_STAGED_UPLOADS }}
+        - name: BCCE_KEEP_STAGED_UPLOADS
+          value: {{ . | quote }}
+        {{- end }}
+        {{- /* Which source the BCCE instance pages (Services & Health, Overview) read runtime
+               state from: "monitoring" is the existing monitoring-agent + o11y promQL path,
+               "cms" switches them to the BCCE-6226 CMS endpoint, which needs neither. An
+               unrecognised value falls back to "monitoring". Rendered only when set, so the
+               web-server's own default stays the single source of truth for "monitoring" and
+               every existing deployment keeps its behaviour. */}}
+        {{- with .Values.config.BCCE_INSTANCE_RUNTIME_SOURCE }}
+        - name: BCCE_INSTANCE_RUNTIME_SOURCE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- /* Whether this Control Plane offers EDI (global.bcce.edi.enabled); always rendered, so the web server never falls back to its own default. */}}
+        - name: BCCE_EDI_ENABLED
+          value: {{ include "bc-webserver.ediEnabled" . | quote }}
+        - name: TSC_CONFIG_LOCATION
+          value: {{ .Values.volumes.bcwebserver.mountPath }}
+        - name: ENVIRONMENT_TYPE
+          value: {{ (.Values.global.external.environment | lower) }}
+        - name: DEPLOYMENT_REGION
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: REGION
+        {{- /* BCCE-6195/6200: WEB_SERVER_LOG_LEVEL REPLACES LOG_LEVEL, which was rendered here
+               as a literal "INFO" and wired to nothing, so the level could not be changed
+               without editing this chart. The app no longer reads LOG_LEVEL at all. Pairs with
+               WEB_SERVER_LOG_ENABLED above — the two are one operator-facing surface, and the
+               app reads them together. An unrecognised value warns once and falls back to
+               INFO; it does NOT enable DEBUG. */}}
+        - name: WEB_SERVER_LOG_LEVEL
+          value: {{ .Values.config.WEB_SERVER_LOG_LEVEL | quote }}
+        volumeMounts:
+          - name: store-vol
+            mountPath: {{ .Values.volumes.bcwebserver.mountPath }}
+            subPath: {{ .Values.volumes.bcwebserver.subPath }}
+          - name: logs-share
+            mountPath: /tmp/webserver-logs
+{{- if $.Values.global.tibco.logging.fluentbit.enabled }}
+      - name: fluentbit
+        image: {{ include "bc-webserver.image.registry" . }}{{"/"}}{{ include "bc-webserver.integration.image.repository" . }}{{"/"}}{{ .Values.global.tibco.logging.fluentbit.image.name }}:{{ .Values.global.tibco.logging.fluentbit.image.tag }}
+        imagePullPolicy: {{ .Values.global.tibco.logging.fluentbit.image.pullPolicy }}
+        {{- if .Values.securityContext }}
+        securityContext:
+        {{- toYaml .Values.securityContext | nindent 10 }}
+        {{- end }}
+        {{- with .Values.global.tibco.logging.fluentbit.probes.livenessProbe }}
+        livenessProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- if $.Values.global.tibco.enableResourceConstraints }}
+        resources:
+        {{- toYaml .Values.global.tibco.logging.fluentbit.resources | nindent 10 }}
+        {{- end }}
+        env:
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: POD_ID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
+          - name: CONTAINER_NAME
+            value: tp-iapp-bc-webserver
+          - name: HOST_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+        volumeMounts:
+          - name: logs-share
+            mountPath: /var/log/pods
+          - name: config-volume
+            mountPath: /fluent-bit/etc/
+{{- end }}
+      volumes:
+{{- if $.Values.global.tibco.logging.fluentbit.enabled }}
+        - name: config-volume
+          configMap:
+            name: {{ include "bc-webserver.consts.appName" . }}-fluentbit-config
+{{- end }}
+        - name: store-vol
+          persistentVolumeClaim:
+            claimName: {{ include "bc-webserver.pvc-name" . }}
+        - name: logs-share
+          emptyDir: {}
+{{- if (include "bc-webserver.container-registry.secret" .) }}
+      imagePullSecrets:
+        - name: {{ include "bc-webserver.container-registry.secret" . }}
+{{- end }}
