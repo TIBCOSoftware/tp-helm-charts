@@ -1,0 +1,427 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "BCCE Poller Server (PS) Helm Chart",
+  "description": "Schema for BCCE-PS Helm chart values",
+  "required": [
+    "pollers",
+    "resources"
+  ],
+  "properties": {
+    "labels": {
+      "type": "object",
+      "description": "Chart-level labels, merged with global.labels by bcceCommon.objectLabels onto the metadata of every object this chart renders (never onto pod templates). Add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247)."
+    },
+    "annotations": {
+      "type": "object",
+      "description": "Chart-level annotations (merged with global.annotations, chart-level takes precedence)"
+    },
+    "global": {
+      "type": "object",
+      "title": "Global Configuration",
+      "properties": {
+        "namespace": { "type": "string" },
+        "instanceName": { "type": "string" },
+        "imageRegistry": { "type": "string" },
+        "imageTag": { "type": "string" },
+        "imagePullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] },
+        "imagePullSecrets": { "type": "array" },
+        "labels": { "type": "object" },
+        "annotations": { "type": "object" },
+        "helperImages": {
+          "type": "object",
+          "description": "Helper images (use global.helperImages.helperUtility). The older busybox entry is deprecated."
+        }
+      }
+    },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1,
+      "title": "Pod Replica Count",
+      "description": "{0, 1} only - bcce-ps does not support horizontal scaling. The maximum stays 1: two poller pods sweep the same inbound directory and every polled document is processed twice, silently, with every probe passing. BCCE-5717 relaxed the minimum from 1 to 0 so the poller can be PAUSED: the catalog marks bcce-ps monitoringPriority 'optional' and CP renders status 'stopped' for an optional service at zero replicas. 0 still passes bcceCommon.assertSingleReplica, whose test is `gt ... 1`."
+    },
+    "restartedAt": {
+      "type": "string",
+      "title": "Restart nonce",
+      "description": "Server-stamped RFC-3339 timestamp. Changing it changes the pod template and rolls the Deployment; it configures nothing. Written only by the BCCE webserver's applyRestart (BCCE-5717)."
+    },
+    "image": {
+      "type": "object",
+      "title": "Image Configuration",
+      "required": ["repository"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "description": "Optional: leave unset to inherit global.imageTag. BCCE-6027 moved the non-empty check to bcceCommon.imageTag, which accepts either value and fails the render if neither is set — a schema cannot see the global tier." }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "title": "Consolidated Secrets Configuration",
+      "description": "Centralized secret management following bcce-cms pattern",
+      "properties": {
+        "log4j2": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "create": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "configFile": { "type": "string", "title": "Path to config file" },
+            "mountPath": { "type": "string" },
+            "key": {
+              "type": "string",
+              "description": "BCCE-4941 (R6): was secrets.log4j2.keys.config, converged across all seven log4j services onto this one leaf name."
+            }
+          }
+        },
+        "customized": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "create": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "configFile": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "keys": {
+              "type": "object",
+              "properties": {
+                "config": { "type": "string" }
+              }
+            }
+          }
+        },
+        "encryptionKey": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "create": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "configFile": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "keys": {
+              "type": "object",
+              "properties": {
+                "config": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "configMap": {
+      "type": "object",
+      "title": "ConfigMap Configuration",
+      "description": "Application configuration that doesn't require encryption",
+      "properties": {
+        "name": { "type": "string", "title": "ConfigMap name" },
+        "create": { "type": "boolean", "title": "Create configmap from values" },
+        "existingConfigMap": { "type": "string", "title": "Use existing configmap" },
+        "keys": {
+          "type": "object",
+          "properties": {
+            "properties": { "type": "string" }
+          }
+        }
+      }
+    },
+    "env": {
+      "type": "array",
+      "title": "Environment Variables Configuration",
+      "description": "Application runtime environment variables (array format matching bcce-cms)",
+      "items": {
+        "type": "object",
+        "required": ["name", "value"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Environment variable name"
+          },
+          "value": {
+            "type": "string",
+            "title": "Environment variable value"
+          }
+        }
+      }
+    },
+    "customized": {
+      "type": "object",
+      "properties": {
+        "properties": { "type": "object" }
+      }
+    },
+    "encryptionKey": {
+      "type": "object",
+      "properties": {
+        "key": { "type": "string" }
+      }
+    },
+    "pollers": {
+      "type": "object",
+      "title": "Poller Engine Configuration",
+      "required": ["engines", "inbound"],
+      "properties": {
+        "engines": {
+          "type": "string",
+          "title": "Enabled Pollers List",
+          "description": "Comma-separated list of enabled poller engines"
+        },
+        "inbound": {
+          "type": "object",
+          "required": ["email", "file", "ftp"],
+          "properties": {
+            "email": {
+              "type": "object",
+              "properties": {
+                "instances": { "type": "integer", "minimum": 0 },
+                "refreshRate": { "type": "integer", "minimum": 0 },
+                "weight": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "file": {
+              "type": "object",
+              "properties": {
+                "instances": { "type": "integer", "minimum": 0 },
+                "refreshRate": { "type": "integer", "minimum": 0 },
+                "weight": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "ftp": {
+              "type": "object",
+              "required": ["shared"],
+              "properties": {
+                "instances": { "type": "integer", "minimum": 0 },
+                "refreshRate": { "type": "integer", "minimum": 0 },
+                "weight": { "type": "integer", "minimum": 0 },
+                "shared": {
+                  "type": "string",
+                  "minLength": 1,
+                  "title": "FTP Shared Directory Path",
+                  "description": "Shared storage mount path for FTP poller"
+                }
+              }
+            }
+          }
+        },
+        "outbound": {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "object",
+              "properties": {
+                "instances": { "type": "integer", "minimum": 0 },
+                "refreshRate": { "type": "integer", "minimum": 0 },
+                "weight": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "internal": {
+          "type": "object",
+          "properties": {
+            "mdn": { "type": "object" },
+            "scheduler": { "type": "object" },
+            "resend": { "type": "object" },
+            "hibernate": { "type": "object" },
+            "credentials": { "type": "object" },
+            "queue": { "type": "object" }
+          }
+        }
+      }
+    },
+    
+    "healthCheck": {
+      "type": "object",
+      "properties": {
+        "interval": { "type": "integer", "minimum": 1 },
+        "readinessProbe": { "type": "object" },
+        "livenessProbe": { "type": "object" }
+      }
+    },
+    "volumeMounts": {
+      "type": "object",
+      "title": "Volume Mounts Configuration",
+      "description": "Centralized volume mount definitions following bcce-cms pattern",
+      "properties": {
+        "config": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "readOnly": { "type": "boolean" }
+          }
+        },
+        "log4j2": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "readOnly": { "type": "boolean" },
+            "secretName": { "type": "string" }
+          }
+        },
+        "customized": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "readOnly": { "type": "boolean" },
+            "secretName": { "type": "string" }
+          }
+        },
+        "encryptionKey": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "readOnly": { "type": "boolean" },
+            "secretName": { "type": "string" }
+          }
+        },
+        "extra": {
+          "type": "array",
+          "title": "Extra Volume Mounts",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "mountPath": { "type": "string" },
+              "readOnly": { "type": "boolean" },
+              "secretName": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "javaOpts": {
+      "type": "string",
+      "title": "Java JVM Options"
+    },
+    "extraEnv": {
+      "type": "array",
+      "title": "Extra Environment Variables"
+    },
+    "logging": {
+      "type": "object",
+      "description": "BCCE-4941: per-service log-level overrides. Empty string = inherit global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over the global switch.",
+      "properties": {
+        "rootLevel": {
+          "type": "string",
+          "description": "The Root logger / BCCE's own code. Effective default: INFO."
+        },
+        "frameworkLevel": {
+          "type": "string",
+          "description": "The FOUR controllable third-party loggers: org.springframework.transaction, org.springframework.orm.jpa, org.hibernate, org.hibernate.orm.connections.pooling. Effective default: ERROR. This chart ALSO pins org.apache.coyote.http11.Http11Processor and sun.net.www.protocol.http.HttpURLConnection, but neither is controllable by this key or by any Log4j2 setting: both log through java.util.logging and the image has no active JUL->Log4j2 bridge (no log4j-jul jar, no -Djava.util.logging.manager). Inert, and equally inert on 1.7.x at INFO, so not a regression. MEASURED BCCE-4941: at root level ERROR bcce-gs still emitted an INFO-severity Http11Processor line in java.util.logging's own format. Tracked as a separate defect."
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "properties": {
+        "create": { "type": "boolean" },
+        "annotations": { "type": "object" },
+        "name": { "type": "string" }
+      }
+    },
+    "rbac": {
+      "type": "object",
+      "properties": {
+        "create": { "type": "boolean" }
+      , "rules": {
+          "type": "object",
+          "properties": {
+            "configmaps": { "type": "boolean" },
+            "secrets": { "type": "boolean" },
+            "pods": { "type": "boolean" },
+            "services": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "Kubernetes resource requests and limits (REQUIRED, BCCE-6131 — tightened from a bare object).",
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory request (e.g., 2Gi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU request (e.g., 500m)",
+              "minLength": 1
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory limit (e.g., 4Gi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU limit (e.g., 2000m)",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "properties": {
+        "runAsUser": { "type": "integer" },
+        "runAsGroup": { "type": "integer" },
+        "fsGroup": { "type": "integer" },
+        "runAsNonRoot": { "type": "boolean" },
+        "fsGroupChangePolicy": { 
+          "type": "string",
+          "enum": ["OnRootMismatch", "Always"]
+        }
+      }
+    },
+    "securityContext": {
+      "type": "object",
+      "properties": {
+        "allowPrivilegeEscalation": { "type": "boolean" },
+        "readOnlyRootFilesystem": { "type": "boolean" },
+        "runAsNonRoot": { "type": "boolean" },
+        "runAsUser": { "type": "integer" },
+        "capabilities": {
+          "type": "object",
+          "properties": {
+            "drop": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "add": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+
+    
+    "server": {
+      "type": "object",
+      "title": "Server Configuration",
+      "properties": {
+        "prefix": { "type": "string", "title": "Gateway server prefix" },
+        "installationName": { "type": "string", "title": "Installation name" },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

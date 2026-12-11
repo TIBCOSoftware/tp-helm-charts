@@ -1,0 +1,261 @@
+# NOTE: chart-level `namespace` was REMOVED. All services in a BCCE instance must
+# share one namespace (cross-service URLs resolve siblings in the caller's own
+# namespace). Use umbrella global.namespace; setting it here now fails the render.
+externalHost: ""
+
+# NOTE: chart-level `imagePullSecrets` was REMOVED (BCCE-6009).
+# It was read by NOTHING anywhere in the chart tree - declared in 8 subcharts, zero
+# consumers - so setting it had no effect. Use global.imagePullSecrets.
+
+labels: {}
+annotations: {}
+
+# NOTE: chart-level `registryCredentials` was REMOVED (BCCE-6009, category G).
+# A BCCE instance pulls from ONE registry, so it needs ONE credential. The chart tier
+# created a near-duplicate dockerconfigjson Secret per service holding the same
+# password (measured: 6 charts with create=true -> 5 Secrets, vs 1 via global).
+# Use global.registryCredentials, or global.registryCredentials.existingSecret.
+
+# NOTE: chart-level `helperImages` was REMOVED (BCCE-6009, category G).
+# The helper utility is one shared image for the whole instance — no deployment needs
+# bcce-pmp to use a different one from its siblings — so it has a single tier:
+# global.helperImages.helperUtility.{registry,repository,tag}.
+# Removing the chart tier also removes the partial-override trap it carried: setting
+# only `registry` or only `repository` aborted the render, and setting only `tag`
+# emitted `image: <registry>/:<tag>` — an empty repository that passes YAML, schema
+# and lint, then fails at pull time.
+
+replicaCount: 1
+
+image:
+  # NOTE: chart-level `registry` was REMOVED (BCCE-6009, category G). Services,
+  # protocols, supplements and the helper utility all come from ONE registry ->
+  # global.imageRegistry. BCCE-6322 removed the per-artifact registry override along
+  # with the `image` key it rode on: an artifact is named by `repo` + `tag` and the
+  # chart prefixes the registry itself, in bcceCommon.artifactImage.
+  repository: "bcce-pmp"
+  tag: ""  # MANDATORY: set a non-empty image tag (e.g. 1.2.0.001)
+
+  # NOTE: `pullPolicy` and `pullSecrets` were REMOVED here (BCCE-6009, category G).
+  #
+  # pullPolicy  -> use global.imagePullPolicy. Pull policy is a property of the
+  #   environment, not of this service; no deployment needs bcce-pmp to pull
+  #   differently from its siblings. The chart tier was also non-empty ("Always"),
+  #   which made global.imagePullPolicy unreachable — and the umbrella's own
+  #   `bcce-pmp.image.pullPolicy: IfNotPresent` then shadowed that in turn, so the
+  #   declared chart default never rendered either. Both tiers are now gone.
+  #
+  # pullSecrets -> use global.imagePullSecrets. The chart tier did not merge with the
+  #   global list, it REPLACED it — and silently discarded the Secret that
+  #   registryCredentials.create had just generated.
+
+pmp:
+  host: "bcce-pmp"
+  port: 8290
+  cmsUrl: ""
+  recaptcha:
+    enabled: false
+    siteKey: ""
+  redirectUrl: ""
+
+ssl:
+  enabled: false
+  certificate:
+    existingSecret: ""
+    secretName: "bcce-pmp-certificate"
+    key: "certificate.pem"
+    mountPath: "/usr/bcce-pmp/certificate"
+    filePath: ""
+  privateKey:
+    existingSecret: ""
+    secretName: "bcce-pmp-private-key"
+    key: "private_key.pem"
+    mountPath: "/usr/bcce-pmp/private-key"
+    filePath: ""
+    # Passphrase for an ENCRYPTED private key. Leave empty (default) for an
+    # unencrypted key -- an empty/absent passphrase is a no-op against an
+    # unencrypted key (measured: Node/OpenSSL ignore it silently either way).
+    # Stored as a second data key in the SAME Secret as the private key
+    # (see secret-private-key.yaml), never as a plaintext PodSpec value.
+    # NOTE: takes effect in standalone mode only -- CP mode hard-fails any
+    # web-UI subchart with ssl.enabled=true (BCCE-5946/5955, TLS terminates
+    # at the ingress). Setting this together with existingSecret, or while
+    # ssl.enabled is false, fails the render rather than discarding it.
+    passphrase: ""
+    # Data key name for the passphrase inside that Secret.
+    passphraseKey: "passphrase"
+
+service:
+  # blank => bcceCommon.serviceType picks per global.installMode (standalone=NodePort / cp=ClusterIP); an explicit value wins (BCCE-5671)
+  type: ""
+  port: 8290
+  targetPort: 8290
+  annotations: {}
+  externalAccess:
+    enabled: true
+    host: ""
+    nodePort: 30030
+
+# ============================================================================
+# WEB UI INGRESS  (CP mode only) — BCCE-5757 / BCCE-5872
+# ============================================================================
+# bcce-pmp is a browser-facing SPA served at a host root. In CP mode it is
+# exposed on the DP's own nginx ingress under the shared-host + instance-subpath
+# model:
+#   host = <global.cp.resources.ingress.fqdn> (verbatim, shared across instances)
+#   path = <prefix>/<instance>/pmp   (prefix = global.cp.capability.pathPrefix,
+#          fully configurable; wizard default /tibco/bcce/<dp_id>, falling back to
+#          global.cp.resources.ingress.basePath then /tibco/bcce)
+# The SPA's <base href> is rewritten to that subpath (see deployment.yaml) so
+# assets/routes resolve. Delegates to the shared bcceCommon.capabilityIngress helper.
+# Rendered ONLY when global.installMode == cp AND ingress.enabled != false;
+# standalone installs render no ingress (existing NodePort behaviour is unchanged).
+ingress:
+  # CP-mode default: AUTO-ENABLED (rendered only when installMode=cp; set false to opt out).
+  enabled: true
+  # Path segment under <prefix>/<instance>/  → <prefix>/<instance>/pmp
+  pathSegment: pmp
+  # Angular SPA served at host-root internally → rewrite /$1 + base-href injection (see deployment.yaml).
+  rewriteMode: spa
+  # nginx proxy buffer (large SSO/cookie headers under the subpath).
+  proxyBufferSize: "16k"
+  # Max upload/request body size (nginx client_max_body_size). Raises nginx's
+  # 1m default so large config/cert imports through the ingress don't hit HTTP 413.
+  proxyBodySize: "200m"
+  # Extra annotations merged onto the generated Ingress (optional).
+  annotations: {}
+
+healthcheck:
+  readinessProbe:
+    enabled: true
+    tcpSocket:
+      port: 8290
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  livenessProbe:
+    enabled: true
+    tcpSocket:
+      port: 8290
+    initialDelaySeconds: 60
+    periodSeconds: 60
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 2Gi
+  requests:
+    cpu: 100m
+    memory: 512Mi
+
+# BCCE-6027 (S-25): seccompProfile RuntimeDefault, at POD level -- seccomp is one of
+# the few securityContext fields a container genuinely inherits, so one entry covers
+# the app container and every init container. PSA `restricted` requires it on every
+# workload and it was set on none.
+#
+# Identity here is uid 1000, NOT the 1100 the Java services use: bcce-pmp is a Node
+# image and `node` is uid 1000 in it. That part is correct and stays.
+#
+# BCCE-6027 (P1-T18): fsGroup is 2000, not the legacy 3000. gid 3000 is defined by
+# NO image in the fleet -- `getent group 3000` in a built bcce-pmp returns nothing --
+# whereas TCM/Dockerfile does `groupadd bcceGroup --gid 2000` + `usermod -g bcceGroup
+# node`, making 2000 the `node` account's PRIMARY gid and matching runAsGroup above.
+# S-4 swept the three store consumers and 2000 reached bcce-cms/bcce-cas later; this
+# chart and bcce-as were the two the sweep missed.
+#
+# This is no longer cosmetic. P1-T20 put `defaultMode: 0640` on every secret volume,
+# so the world bit is gone and the GROUP bit is what grants the process access to its
+# own secrets (the kubelet owns those files root:<fsGroup>). Under 3000 the process
+# reached them only via the SUPPLEMENTAL group the kubelet grafts on; under 2000 it
+# reaches them via its primary gid. Both work -- 2000 is the one that matches the
+# image. No migration: this pod mounts secrets and an emptyDir, no PVC.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 2000
+  fsGroup: 2000
+  seccompProfile:
+    type: RuntimeDefault
+
+# BCCE-6375: in cp mode the Deployment FORCES readOnlyRootFilesystem to true, whatever
+# is set below, and mounts emptyDirs at the only paths PMP writes (measured):
+# /usr/bcce-pmp/logs (server.log), /home/node/.npm (npm's own logs) and /tmp (Node's
+# compile cache). The `false` below is therefore the STANDALONE value. The SPA base href
+# is set by the PMP server in memory, so nothing is written into views/ any more.
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+rbac:
+  create: true
+
+timezone: ""
+
+# BCCE-4941 (R1/R2): per-service log-level overrides. Empty string = inherit
+# global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over
+# the global switch. frameworkLevel is declared for shape consistency with the other
+# seven services but is a documented no-op here -- bcce-pmp has no framework loggers (AC4).
+logging:
+  rootLevel: ""        # effective default: INFO
+  frameworkLevel: ""   # no-op on bcce-pmp
+
+secrets:
+  log4j2:
+    existingSecret: ""
+    name: "bcce-pmp-common-log4j2-json"
+    key: "log4j2.json"
+    mountPath: "/usr/bcce-pmp/log4j"
+    # BCCE-4941 (R6): chart-relative path, OR (via --set-file) literal file content;
+    # "" = ship the bundled default asset.
+    configFile: ""
+
+# BCCE-4941 (R7.1/R7.2): the bcce-log4j entry that used to be this list's sole default is
+# REMOVED -- deployment.yaml now renders it unconditionally, ahead of this (now genuinely
+# empty) operator-extensible list, deriving its path from secrets.log4j2.mountPath/.key
+# instead of a hardcoded literal that only agreed with it by coincidence. DECLARED
+# BREAKING CHANGE (R7.2/K4a): if your values file overrides this list, remove any
+# `bcce-log4j` entry you retyped into it -- a duplicate mountPath is hard-rejected by the
+# API server at `helm upgrade` (`must be unique`).
+volumeMounts: []
+
+initContainers:
+  # BCCE-5156: waitForAus disabled — auth is now hosted by bcce-cms.
+  waitForAus:
+    enabled: false
+  waitForCms:
+    enabled: true
+    port: 6070
+    healthPath: "/cms/v1/serverInfo/status"
+    retryInterval: 5
+    timeout: 300
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+# BCCE-4941 (R7.1/R7.2): the log4j2_configurationFile literal that used to be this list's
+# first entry is REMOVED -- deployment.yaml now renders it unconditionally, ahead of this
+# (now genuinely NODE_OPTIONS-only) list, deriving its path from
+# secrets.log4j2.mountPath/.key. DECLARED BREAKING CHANGE (R7.2/K4a): if your values file
+# overrides this list, remove any `log4j2_configurationFile` entry you retyped into it --
+# a duplicate env name is accepted but the API server warns it "may be dropped".
+env:
+  # BCCE-6131: bcce-pmp is a Node application; no NODE_OPTIONS entry existed
+  # before this ticket. --max-old-space-size reads as roughly 1.5GiB of v8
+  # old-space budget under this chart's 2Gi container memory limit.
+  - name: NODE_OPTIONS
+    value: "--max-old-space-size=1536"

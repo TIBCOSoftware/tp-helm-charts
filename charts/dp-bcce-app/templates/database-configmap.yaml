@@ -1,0 +1,40 @@
+{{- /*
+  BCCE-5905 (S2) — the single umbrella-owned DB ConfigMap.
+
+  Non-secret half of the connection details, shared by bcce-cms / bcce-is /
+  bcce-ps. Umbrella-owned rather than cms-owned because the three services share
+  one database, and because this has to survive bcce-cms being disabled. Same
+  pattern as secret-registry.yaml.
+
+  Key names are DATABASE_URL / DATABASE_DRIVER because the services' init
+  containers already read exactly those (bcce-cms/templates/deployment.yaml:61-65,
+  bcce-is :63-67 and :108-112, bcce-ps :57-61 and :81-85), so they can consume
+  this with a plain envFrom.
+
+  CREATED IN BOTH MODES (BCCE-6029). The mode selects only the SOURCE the
+  bcceCommon.db.* helpers read: cp takes the injected DBCONFIG, standalone takes
+  the operator's explicit global.database.{url,driver}. There is no per-chart
+  database.* tier in either mode any more — one instance, one database.
+
+  NOT a helm hook, deliberately. The per-chart secret-database.yaml this pair
+  replaced (deleted in BCCE-6029) carried `helm.sh/hook: pre-install,pre-upgrade`
+  with `hook-delete-policy: before-hook-creation`, and an object with that policy
+  would be deleted out from under a running pod on the next upgrade. Ordering is
+  the init containers' job here, not Helm's.
+*/ -}}
+{{- if eq (include "bcceCommon.shouldCreateDbConfigMap" .) "true" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bcceCommon.db.configMapName" . }}
+  namespace: {{ include "bcce.namespace" . }}
+  labels:
+    {{- include "bcce.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "database")) | nindent 4 }}
+  {{- with include "bcce.annotations" . }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+data:
+  DATABASE_URL: {{ include "bcceCommon.db.url" . | quote }}
+  DATABASE_DRIVER: {{ include "bcceCommon.db.driver" . | quote }}
+{{- end }}

@@ -1,0 +1,502 @@
+{{- include "bcceCommon.assertRemovedValues" . -}}
+{{- /* BCCE-6027: image.tag guard moved to bcceCommon.imageTag (accepts global.imageTag too). */ -}}
+{{- /*
+  [BCCE-5697 / N5 — REMOVED IN v3, V4] TWO `fail` GUARDS USED TO STAND HERE, banning
+  `nameOverride` and `fullnameOverride` on bcce-gs. They are gone, and this note records
+  why, because removing a guard is the one kind of change that must not be silent.
+
+  WHAT THEY PROTECTED. The startup-token Secret used to be named TWO different ways: this
+  subchart named its own object with `bcce-gs.fullname`, which HONOURS these two keys, while
+  bcce-cms had to name the SAME object through bcceCommon.gsTokenSecretName, which is built
+  on siblingFullname and CANNOT see them -- a subchart's .Values holds only its own subtree
+  plus .Values.global. Measured on the real umbrella:
+
+    input                              GS's Secret + volume     what bcce-cms derived
+    (default)                          test15-bcce-gs-config    test15-bcce-gs-config   OK
+    --set bcce-gs.nameOverride=gsalt   test15-gsalt-config      test15-bcce-gs-config   SPLIT
+    --set bcce-gs.fullnameOverride=..  mygw-config              test15-bcce-gs-config   SPLIT
+
+  A split was not a render error. It was CMS writing the token to a name GS never reads --
+  presenting as a gateway that waits forever.
+
+  WHY THEY ARE NO LONGER NEEDED: THE SPLIT IS GONE STRUCTURALLY, NOT MERELY UNLIKELY. There
+  is exactly ONE derivation now. The Secret is rendered by bcce/templates/secret-gs-token.yaml
+  under bcceCommon.gsTokenSecretName, and all four sites -- the object, the bcce-certs volume
+  below, bcce-cms's Role resourceNames and bcce-cms's BCCE_GS_TOKEN_SECRET env -- call that
+  same helper. `bcce-gs.fullname` does not name the Secret anywhere any more, so these two
+  keys have nothing left to split. (They still rename this subchart's Deployment, Service and
+  its other Secrets, which is what they are for and always was.)
+
+  ⚠ THE GUARDS COULD NOT HAVE STAYED IN ANY CASE, AND THAT IS THE SHARPER REASON. A `fail`
+  inside a subchart does not run when that subchart is disabled -- MEASURED on this tree --
+  and the CP recipe ships `bcce-gs: enabled: false`. So from the moment the Secret became
+  unconditional these two guards were silent in exactly the configuration that now renders
+  the object. A guard that cannot fire where it matters is worse than no guard: it
+  manufactures confidence someone later has to destroy.
+
+  WHAT REPLACES THEM, AND IT LANDED FIRST. G17's NAMEINV family renders with BOTH overrides
+  set -- with bcce-gs ENABLED, since an override on a disabled subchart proves nothing --
+  and asserts all four derivations are still byte-identical. That is a stronger check than
+  the ban was: it tests the invariant itself rather than forbidding one input to it.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bcce-gs.fullname" . }}
+  namespace: {{ include "bcce-gs.namespace" . }}
+  labels:
+    {{- include "bcce-gs.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "bcce-gs.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bcce-gs.selectorLabels" . | nindent 8 }}
+        {{- include "bcceCommon.podLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "bcce-gs.checksumConfig" . }}
+        checksum/secret-log4j2: {{ include "bcce-gs.checksumSecretLog4j2" . }}
+        {{- /*
+          [BCCE-5697 / W4b] THIS ONE IS LIVE ON STANDALONE AND INERT ON CP. Keep it, and do
+          not read the CP behaviour as a bug to fix here.
+
+          It sha256s the token CONTENT the chart supplies. On standalone that is the real
+          token, so rotating it changes the checksum and rolls the pod -- measured, two
+          token versions produced different hashes. On CP the chart supplies NOTHING (the
+          Secret is an empty shell bcce-cms fills at runtime, straight through the
+          Kubernetes API and entirely outside Helm), so the value is a constant. That is
+          not a defect in the checksum; it is the true statement about what Helm can see.
+
+          CONSEQUENCE, WHICH IS AN OPERATIONAL FACT AND NOT A GAP THIS TEMPLATE CAN CLOSE: on
+          CP, re-exporting the token does NOT roll GS. A running gateway keeps its old token
+          because it read it once at startup and has no watcher, and the gate above will pass
+          a stale-but-non-empty token on the next restart. After a re-export -- and
+          especially after a CMS re-initialize, which invalidates every previously issued
+          token -- the operator must `kubectl rollout restart deploy/<release>-bcce-gs`.
+          Documented in W11. Deleting this annotation would not improve the CP arm and would
+          silently remove the standalone rotation trigger that still works.
+
+          [BCCE-5697 / v3, V0+V3] IT IS A DIFFERENT HELPER NOW, AND IT HAD TO BE. The old
+          bcce-gs.checksumSecretBcceGsConfig hashed the RENDERED TEXT of the Secret template
+          via `$.Template.BasePath`, which resolves to the OWNING SUBCHART's template
+          directory -- so the moment the Secret moved to bcce/templates/ that include could
+          not find the file at all and the render hard-failed. A `.Files`-based replacement
+          was measured and does NOT work either: `.Files` is sandboxed per chart, so from
+          here it sees bcce-gs's own (empty) file tree and silently returns the sha256 of
+          the empty string while the Secret holds real content -- the standalone rotation
+          trigger dying quietly, which is worse than it breaking loudly.
+          bcceCommon.gsTokenContentChecksum reads .Values.global.gsToken.content.*, and
+          `global` IS merged into every subchart's values, so it computes the identical hash
+          here and at the umbrella. The annotation KEY is renamed with it: it names the
+          intent ("roll when the token content changes") rather than a template file that no
+          longer exists in this subchart.
+
+          [BCCE-6216] content.* IS NO LONGER THE ONLY SOURCE THIS SECRET CAN HOLD -- see
+          bcceCommon.gsTokenContentChecksum's own docstring (_helpers.tpl) for the folder-
+          sourced gap this creates, and this chart's documentation/README.md rotation section
+          for the operator-facing consequence and required remedy.
+        */}}
+        checksum/gs-token-content: {{ include "bcceCommon.gsTokenContentChecksum" . }}
+        checksum/secret-customized: {{ include "bcce-gs.checksumSecretCustomized" . }}
+        checksum/secret-encryption-key: {{ include "bcce-gs.checksumSecretEncryptionKey" . }}
+        {{- /* BCCE-5972: rolls the pod when only the fluent-bit config body changes — fluent-bit
+               does not watch its config file, so without this a ConfigMap-only upgrade would
+               leave the sidecar serving the old config. Gated with the sidecar, so the gate-off
+               render is untouched. */}}
+        {{- if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}
+        checksum/configmap-fluentbit: {{ include "bcce-gs.checksumConfigMapFluentbit" . }}
+        {{- end }}
+        {{- with (include "bcceCommon.restartAnnotation" .) }}{{- . | nindent 8 }}{{- end }}
+    spec:
+      {{- if .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- end }}
+      
+      {{- with include "bcceCommon.imagePullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      
+      serviceAccountName: {{ include "bcce-gs.serviceAccountName" . }}
+      automountServiceAccountToken: false
+
+      {{- /*
+        [BCCE-5697 / W4] THE GS TOKEN GATE. GS reads its startup token ONCE at boot, has no
+        watcher, and calls System.exit(1) if the Interior Server rejects it. This holds the
+        pod until the token is really there.
+
+        WHY A MOUNT CHECK AND NOT `optional: false`. The volume below is already
+        optional: false, which asserts the Secret OBJECT exists -- it says nothing about its
+        CONTENT. Measured: a pod reached 1/1 Running in under 15s against a Secret whose
+        three keys existed with ZERO-LENGTH values, and in another run files went 23/24/30
+        bytes -> 0 bytes under a RUNNING pod, same uid, 0 restarts, still 1/1 Ready. GS would
+        start on blank files and die inside ObjectInputStream. `[ -s ]` is what closes that.
+
+        IT MUST NEVER TIME OUT. On CP the Secret is rendered EMPTY on purpose and filled by
+        bcce-cms when someone drives an export -- which may not happen for hours or days. A
+        bounded wait gives Init:CrashLoopBackOff, which READS AS A FAILURE rather than as
+        waiting, and adds CrashLoop's own backoff (capping at 5 minutes) on top of the
+        kubelet's re-projection delay. An Init:0/1 that never terminates is unambiguous.
+        This is the one thing NOT to copy from bcce-is's check-db-schema, which is otherwise
+        this container's model: that one ships TIMEOUT/RETRY_INTERVAL and gives up.
+
+        NO `subPath` ON THE MOUNT BELOW, EVER. The kubelet writes a fresh timestamped
+        directory and atomically flips a `..data` symlink; a subPath mount resolves the file
+        at MOUNT time and never sees the flip, so this would poll forever with no
+        explanation. subPath IS an idiom elsewhere in this chart, so it is guarded by test
+        T2 rather than left to a comment.
+
+        RE-RESOLVE THE PATH EVERY POLL; NEVER HOLD AN OPEN FD. The flip swaps the directory
+        `..data` points at, so an open()ed descriptor keeps the old inode and the old bytes
+        forever. `test -s <path>` in a loop is correct precisely because it re-opens.
+
+        TEST THE THREE FILENAMES EXPLICITLY. `..data` appears in directory listings
+        (measured: dirlist=[..data,hostKey,intercompProps,peerCert,]), so counting entries or
+        globbing `*` reads an EMPTY Secret as "something is there". Never count; name them.
+
+        ON THE IMAGE: this runs the shared helper-utility image like every other init
+        container in the umbrella and overrides `command`, exactly as bcce-is's
+        check-db-schema does -- overriding the command does not change the image, so the
+        "all init containers run that one image" invariant holds. bcce-helper-utility routes
+        five CHECK_TYPEs (database|search|checkurl|checkport|storage) and has no file
+        checker; adding a sixth would make a helper-image release a dependency of this ticket
+        for a three-line test, so it is done in shell instead.
+      */}}
+      initContainers:
+      - name: gs-token-gate
+        image: {{ include "bcceCommon.helperUtilityImage" . }}
+        imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            DIR="$GS_TOKEN_DIR"
+            INTERVAL="$GS_TOKEN_POLL_INTERVAL"
+            LOG_EVERY="$GS_TOKEN_LOG_EVERY"
+            ELAPSED=0
+            echo "[gs-token-gate] waiting for the GS startup token in $DIR (secret $GS_TOKEN_SECRET, namespace $GS_TOKEN_NAMESPACE). This gate never times out."
+            while true; do
+              UNMET=""
+              for f in hostKey peerCert intercompProps; do
+                if [ ! -e "$DIR/$f" ]; then
+                  UNMET="$UNMET $f(ABSENT)"
+                elif [ ! -s "$DIR/$f" ]; then
+                  UNMET="$UNMET $f(EMPTY)"
+                fi
+              done
+              if [ -z "$UNMET" ]; then
+                echo "[gs-token-gate] token present after ${ELAPSED}s: hostKey, peerCert and intercompProps all exist and are non-empty. Starting bcce-gs."
+                exit 0
+              fi
+              if [ "$ELAPSED" -eq 0 ] || [ "$((ELAPSED % LOG_EVERY))" -lt "$INTERVAL" ]; then
+                echo "[gs-token-gate] waiting ${ELAPSED}s: secret $GS_TOKEN_SECRET in ns $GS_TOKEN_NAMESPACE has no usable value for:$UNMET -- populate it from the AS UI: System Settings > General > Installation Properties > Create Gateway Service token. Init:0/1 is the expected state until then, not a failure."
+              fi
+              sleep "$INTERVAL"
+              ELAPSED=$((ELAPSED + INTERVAL))
+            done
+        env:
+          - name: GS_TOKEN_DIR
+            value: {{ .Values.paths.gsConfigDir | quote }}
+          {{- /* Name whichever Secret is actually mounted, so the message points at the
+                 object the operator must fix -- SAME PRECEDENCE as the volume below, and
+                 it must stay that way: a message naming the wrong Secret sends the
+                 operator to fill an object nothing mounts. [BCCE-5697 / v3, V3] the value
+                 source moved to global.gsToken.existingSecret and the fallback to
+                 bcceCommon.gsTokenSecretName, together with the object itself. */}}
+          - name: GS_TOKEN_SECRET
+            value: {{ ((.Values.global | default dict).gsToken | default dict).existingSecret | default (include "bcceCommon.gsTokenSecretName" .) | quote }}
+          - name: GS_TOKEN_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: GS_TOKEN_POLL_INTERVAL
+            value: {{ .Values.initContainers.gsTokenGate.pollInterval | quote }}
+          - name: GS_TOKEN_LOG_EVERY
+            value: {{ .Values.initContainers.gsTokenGate.logEvery | quote }}
+        volumeMounts:
+        {{- /* SAME volume, SAME path as the main container, and NO subPath -- see above. */}}
+        - name: bcce-certs
+          mountPath: {{ .Values.paths.gsConfigDir }}
+        resources:
+          {{- toYaml .Values.initContainers.gsTokenGate.resources | nindent 10 }}
+        {{- /* BCCE-6027 (P1-T19): hardening only, no identity. The pod is already 1100:2000,
+               matching the helper-utility image, so inheritance yields the right effective
+               identity and restating it would only create a second place to drift.
+               BCCE-6375: read-only root, and no /tmp mount -- the gate only tests three files
+               on the mounted Secret and sleeps; it writes nothing. */}}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+
+      containers:
+      - name: bcce-gs
+        {{- if .Values.securityContext }}
+        securityContext:
+          {{- toYaml .Values.securityContext | nindent 12 }}
+        {{- end }}
+        
+        image: {{ include "bcceCommon.image" . | quote }}
+        imagePullPolicy: {{ include "bcceCommon.imagePullPolicy" (dict "ctx" .) }}
+        
+        ports:
+        - name: http
+          containerPort: 6700
+          protocol: TCP
+        - name: https
+          containerPort: 6701
+          protocol: TCP
+        - name: https-ca
+          containerPort: 6702
+          protocol: TCP
+        
+        env:
+        # ConfigMap references
+        - name: gs.binding.mgmtport
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-gs.fullname" . }}-configmap
+              key: gs.binding.mgmtport
+        - name: gs.binding.ddtpport
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-gs.fullname" . }}-configmap
+              key: gs.binding.ddtpport
+        - name: gs.services
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-gs.fullname" . }}-configmap
+              key: gs.services
+        - name: gs.bc.installation.prefix
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-gs.fullname" . }}-configmap
+              key: gs.bc.installation.prefix
+        - name: gatewayProperties.server.prefix
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-gs.fullname" . }}-configmap
+              key: gatewayProperties.server.prefix
+        - name: gatewayProperties.server.installationName
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-gs.fullname" . }}-configmap
+              key: gatewayProperties.server.installationName
+
+        # File paths
+        - name: secret_path
+          value: {{ .Values.secrets.log4j2.mountPath | quote }}
+        - name: log4j2.configurationFile
+          value: {{ printf "%s/%s" .Values.secrets.log4j2.mountPath .Values.secrets.log4j2.key | quote }}
+        {{- /* BCCE-4941 (R1/R2): the two global/per-service log-level switches. */}}
+        - name: BCCE_LOG_LEVEL
+          value: {{ include "bcceCommon.logging.rootLevel" . | quote }}
+        - name: BCCE_FRAMEWORK_LOG_LEVEL
+          value: {{ include "bcceCommon.logging.frameworkLevel" . | quote }}
+        - name: customized.property.file
+          value: {{ .Values.paths.customized }}
+        - name: bc.encryption.key.file
+          value: {{ .Values.paths.encryptionKey }}
+        - name: gs.intercomp.settings.export.dir
+          value: {{ .Values.paths.gsConfigDir }}
+        - name: gs.intercomp.settings.export.hostKey
+          value: {{ .Values.paths.gsConfigDir }}/hostKey
+        - name: gs.intercomp.settings.export.peerCert
+          value: {{ .Values.paths.gsConfigDir }}/peerCert
+        - name: gs.intercomp.settings.export.intercompJMSCert
+          value: {{ .Values.paths.gsConfigDir }}/intercompJMSCert
+        - name: gs.intercomp.settings.export.intercompProps
+          value: {{ .Values.paths.gsConfigDir }}/intercompProps
+        - name: gs.intercomp.settings.export.jmsOAuth2Cert
+          value: {{ .Values.paths.gsConfigDir }}/jmsOAuth2Cert
+        - name: gs.webengine.web.root.path
+          value: {{ .Values.paths.webengineRoot }}
+        - name: gs.webengine.home.dir
+          value: {{ .Values.paths.homeDir }}
+        - name: java.io.tmpdir
+          value: {{ .Values.paths.javaTmpDir }}
+        
+        # Pod information
+        - name: pod.ip
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        {{ include "bcceCommon.renderEnvWithJavaTZ" . | nindent 8 }}
+        {{- $tz := include "bcceCommon.effectiveTimezone" . | trim }}
+        {{- if ne $tz "" }}
+        - name: TZ
+          value: {{ $tz | quote }}
+        {{- end }}
+        
+        {{- with .Values.readinessProbe }}
+        readinessProbe:
+          {{- toYaml . | nindent 12 }}
+        {{- end }}
+        
+        {{- with .Values.livenessProbe }}
+        livenessProbe:
+          {{- toYaml . | nindent 12 }}
+        {{- end }}
+        
+        resources:
+          {{- toYaml .Values.resources | nindent 12 }}
+        
+        volumeMounts:
+        - name: bcce-log4j
+          mountPath: {{ .Values.secrets.log4j2.mountPath }}
+        - name: bcce-certs
+          mountPath: {{ .Values.paths.gsConfigDir }}
+        - name: bcce-customized
+          mountPath: {{ .Values.paths.customizedDir }}
+        - name: encryption-key
+          mountPath: {{ .Values.paths.encryptionKeyDir }}
+        {{- /* BCCE-6375: the root filesystem is read-only; these are the only paths GS writes,
+               measured on a running gateway that served inbound traffic -- /tmp (JVM perf data,
+               the gateway profile, tibcobc_large), logs/ (start.sh's otel.log) and the web
+               engine's ddtp/, dmz/ and work/ trees. Large payloads are tunnelled to IS over
+               DDTP, never written here. Every mode: no image ships content at these paths. */}}
+        - name: gs-tmp
+          mountPath: /tmp
+        - name: gs-logs
+          mountPath: /usr/bcce-gs/logs
+        - name: gs-webengine
+          mountPath: {{ .Values.paths.webengineRoot }}
+        {{- /* BCCE-5687: shared log dir the fluent-bit sidecar tails (gated on global.logging.fluentbit.enabled, BCCE-6564) */}}
+        {{- with (include "bcceCommon.fluentbitAppLogMount" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+
+      {{- /* BCCE-5687: in-pod fluent-bit log shipper sidecar (gated) */}}
+      {{- with (include "bcceCommon.fluentbitSidecar" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      
+      volumes:
+      - name: bcce-log4j
+        {{- if .Values.secrets.log4j2.existingSecret }}
+        secret:
+          secretName: {{ .Values.secrets.log4j2.existingSecret }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- else if .Values.secrets.log4j2.create }}
+        secret:
+          {{- /* BCCE-6564 D23: the pod picks its log4j2 Secret -- the -fluentbit twin (carries the /bcce-logs file appender) only with the switch on, the plain one otherwise. Both always render, so a toggle rewrites neither. existingSecret still wins. */}}
+          secretName: {{ include "bcce-gs.fullname" . }}-log4j2{{ if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}-fluentbit{{ end }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      
+      - name: bcce-certs
+        {{- /* BCCE-6027: unlike its siblings (log4j2/customized/encryption-key above and
+               below), this volume has no emptyDir fallback. It carries the gateway server's
+               host key, peer certificate and inter-component properties -- GS cannot start
+               without them -- which is also why it alone was hardcoded optional: false. An
+               emptyDir here would let the pod reach Running and then fail obscurely inside
+               the gateway.
+
+               [BCCE-5697 / W1] TWO ARMS, NOT THREE. The old third arm was a `fail` for
+               "secrets.combined.create is false and existingSecret is empty". That state no
+               longer exists: the Secret is rendered UNCONDITIONALLY, so there is always an
+               object at the name below. Keeping a fail that cannot fire would imply a guard
+               the chart does not have.
+
+               NOTE WHAT THAT FAIL DID AND DID NOT COVER, so it is not mourned as a loss.
+               It fired only on a values-SHAPE mistake, and was blind to the one that
+               actually happens: measured, every broken secrets.combined.dir (missing,
+               relative, absolute, trailing slash) rendered rc=0 with three present-but-
+               EMPTY keys and installed a GS that dies inside ObjectInputStream. The
+               protection now sits on the axis that matters -- W3 fails the render when
+               the token content is supplied empty or only partly, and W4's init container
+               holds the pod at Init:0/1 until the files are real and non-empty.
+
+               [BCCE-6216] THIS IS ONLY FULLY TRUE FOR content.*. A folder-sourced key
+               (global.gsToken.dir) that is empty or unreadable classifies as WHOLLY
+               ABSENT, not blank -- W3 cannot fail on it, by design (secret-gs-token.yaml
+               §3.1). For that case W4's gate below is the WHOLE protection, not one of
+               two axes.
+
+               [BCCE-5697 / v3, V3] BOTH ARMS NOW READ THE SAME NAMES AS EVERYONE ELSE.
+               The Secret is no longer this subchart's object -- it is rendered by
+               bcce/templates/secret-gs-token.yaml, so that it survives `bcce-gs.enabled:
+               false` (measured: while it lived here, disabling this subchart PRUNED the
+               Secret and destroyed a live gateway credential, exit 0, STATUS: deployed).
+               The operator value moved with it, bcce-gs.secrets.combined.existingSecret ->
+               global.gsToken.existingSecret, and the fallback moved from
+               `bcce-gs.fullname`-config to bcceCommon.gsTokenSecretName -- the SAME
+               derivation the umbrella object, bcce-cms's Role and bcce-cms's
+               BCCE_GS_TOKEN_SECRET env all use.
+
+               ⚠ THE PRECEDENCE IS LOAD-BEARING AND MUST NOT COLLAPSE TO ONE ARM.
+               existingSecret WINS. Dropping it would mount the chart's own empty orphan
+               shell instead of the operator's real Secret, and the gateway would then gate
+               forever at Init:0/1 -- which is the exact failure this ticket exists to
+               remove. Guarded by G17's VOL family across all three arms. */}}
+        {{- $gsToken := (.Values.global | default dict).gsToken | default dict }}
+        {{- if $gsToken.existingSecret }}
+        secret:
+          secretName: {{ $gsToken.existingSecret }}
+          optional: false
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- else }}
+        secret:
+          secretName: {{ include "bcceCommon.gsTokenSecretName" . }}
+          optional: false
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- end }}
+      
+      - name: bcce-customized
+        {{- if .Values.secrets.customized.existingSecret }}
+        secret:
+          secretName: {{ .Values.secrets.customized.existingSecret }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- else if .Values.secrets.customized.create }}
+        secret:
+          secretName: {{ include "bcce-gs.fullname" . }}-customized
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      
+      - name: encryption-key
+        {{- if .Values.secrets.encryptionKey.existingSecret }}
+        secret:
+          secretName: {{ .Values.secrets.encryptionKey.existingSecret }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- else if .Values.secrets.encryptionKey.create }}
+        secret:
+          secretName: {{ include "bcce-gs.fullname" . }}-encryption-key
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      {{- /* BCCE-6375: the main container's writable paths -- see its volumeMounts. */}}
+      - name: gs-tmp
+        emptyDir: {}
+      - name: gs-logs
+        emptyDir: {}
+      - name: gs-webengine
+        emptyDir: {}
+      {{- /* BCCE-5687: shared emptyDir + fluent-bit config CM (gated) */}}
+      {{- with (include "bcceCommon.fluentbitVolumes" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

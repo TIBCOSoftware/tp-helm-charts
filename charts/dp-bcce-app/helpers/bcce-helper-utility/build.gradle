@@ -1,0 +1,123 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'com.tibco.bcce'
+version = '1.8.0'
+description = 'Unified helper utility for BCCE service connectivity checks'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+application {
+    mainClass = 'com.tibco.bcce.helper.HelperUtility'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // NO third-party JDBC driver is declared here, and none may be added.
+    //
+    // Every BCCE SERVICE image ships without one -- build/bcce-build.sh strips the
+    // vendor-bundled mysql/oracle/mssql jars out of the staged distribution and the
+    // operator supplies their own ("strip-then-customer-download", BCCE-5738). This
+    // helper is the init container those services wait on, and it used to disagree:
+    // four drivers inside the fat JAR, 63% of its entries and 75% of its bytes, with
+    // Oracle's OTN-licensed ojdbc republished on every build to both lines.
+    //
+    // Nothing needs them at compile time -- DatabaseChecker imports only java.sql.*
+    // and resolves via Class.forName. At RUNTIME the driver arrives on the classpath
+    // assembled by bcce-helper-utility.sh: /app/drivers/ in standalone (staged from
+    // configuration.properties' download_dir at image-build time), and the mounted
+    // global.supplements[] bundle on CP. Re-adding an `implementation` line here
+    // would put the probe back on a driver the application does not have -- the
+    // version-skew false positive BCCE-6142 argued against.
+
+    // Elasticsearch REST Client (compatible with both Elasticsearch and OpenSearch)
+    implementation 'org.elasticsearch.client:elasticsearch-rest-client:7.17.18'
+    
+    // Apache HTTP Client (for EMS checks and Search REST client)
+    implementation 'org.apache.httpcomponents:httpclient:4.5.14'
+    implementation 'org.apache.httpcomponents:httpcore:4.4.16'
+    implementation 'org.apache.httpcomponents:httpasyncclient:4.1.5'
+    implementation 'org.apache.httpcomponents:httpcore-nio:4.4.16'
+    
+    // Commons Logging (required by HTTP components)
+    implementation 'commons-logging:commons-logging:1.2'
+    
+    // Commons Codec (for Base64 decoding)
+    implementation 'commons-codec:commons-codec:1.23.0'
+    
+    // Logging
+    implementation 'org.slf4j:slf4j-api:1.7.36'
+    implementation 'org.slf4j:slf4j-simple:1.7.36'
+
+    // BCCE-6027 (P1-T12): the first tests in this project. testImplementation only, so
+    // runtimeClasspath -- and therefore the fatJar and the shipped image -- is unchanged.
+    testImplementation 'junit:junit:4.13.2'
+}
+
+// StorageCheckerTest forks a real JVM per case because the checkers call System.exit, which
+// is the contract under test (0 pass / 1 fail / 2 usage). It needs the same classpath.
+test {
+    systemProperty 'bcce.test.classpath', sourceSets.test.runtimeClasspath.asPath
+    testLogging {
+        events 'passed', 'failed', 'skipped'
+    }
+}
+
+// Create fat JAR with all dependencies
+//
+// An earlier change removed the `mergeJdbcServices` task that used to run first. It existed solely
+// because four JDBC drivers each shipped their own META-INF/services/java.sql.Driver and
+// DuplicatesStrategy.EXCLUDE kept only one of them. With no driver on the runtime classpath
+// there is nothing left to merge. DatabaseChecker.registerDriver's explicit Class.forName
+// stays and is now the only registration path, which is what makes a driver supplied from
+// /app/drivers/ or from a supplement bundle load at all.
+tasks.register('fatJar', Jar) {
+    archiveClassifier = 'all'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+
+    // KEPT deliberately. Nine chart call sites still launch this jar with `java -jar`
+    // -- every check type that needs no JDBC driver (checkurl, storage) -- and build.sh and
+    // helpers/README.md document the same invocation. Only the database probes go through
+    // bcce-helper-utility.sh, which re-states this class name in its final `exec`.
+    manifest {
+        attributes(
+            'Main-Class': application.mainClass.get(),
+            'Implementation-Title': 'BCCE Helper Utility',
+            'Implementation-Version': version
+        )
+    }
+
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+
+    with jar
+
+    exclude 'META-INF/*.SF'
+    exclude 'META-INF/*.DSA'
+    exclude 'META-INF/*.RSA'
+}
+
+// Make build task depend on fatJar
+build {
+    dependsOn fatJar
+}
+
+// Configure the default JAR task
+jar {
+    enabled = true
+    archiveClassifier = ''
+}
+
+tasks.withType(JavaCompile) {
+    options.encoding = 'UTF-8'
+}

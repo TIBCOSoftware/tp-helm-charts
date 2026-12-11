@@ -1,0 +1,215 @@
+{{- include "bcceCommon.assertRemovedValues" . -}}
+{{- /* BCCE-6027: image.tag guard moved to bcceCommon.imageTag (accepts global.imageTag too). */ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bcce-cas.fullname" . }}
+  namespace: {{ include "bcce-cas.namespace" . }}
+  labels:
+    {{- include "bcce-cas.labels" . | nindent 4 }}
+  {{- with (include "bcce-cas.annotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "bcce-cas.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bcce-cas.selectorLabels" . | nindent 8 }}
+        {{- include "bcceCommon.podLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "bcce-cas.checksumConfig" . }}
+        checksum/secret-log4j2: {{ include "bcce-cas.checksumSecretLog4j2" . }}
+        {{- /* BCCE-5972: rolls the pod when only the fluent-bit config body changes — fluent-bit
+               does not watch its config file, so without this a ConfigMap-only upgrade would
+               leave the sidecar serving the old config. Gated with the sidecar, so the gate-off
+               render is untouched. */}}
+        {{- if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}
+        checksum/configmap-fluentbit: {{ include "bcce-cas.checksumConfigMapFluentbit" . }}
+        {{- end }}
+        {{- with (include "bcceCommon.restartAnnotation" .) }}{{- . | nindent 8 }}{{- end }}
+    spec:
+      {{- with include "bcceCommon.imagePullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "bcce-cas.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.initContainers.waitForCms.enabled }}
+      initContainers:
+        - name: wait-for-cms
+          image: {{ include "bcceCommon.helperUtilityImage" . }}
+          imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+          {{- /* BCCE-6323: `java -jar` is CORRECT HERE, and only because CHECK_TYPE=checkurl needs
+                 no JDBC driver. `java -jar` ignores -cp, so this form gets the helper jar and
+                 NOTHING ELSE. A check that touches a database must go through the image
+                 ENTRYPOINT or call /app/bcce-helper-utility.sh explicitly -- that wrapper is
+                 what assembles the driver classpath from /app/drivers and the mounted
+                 supplement bundle. See bcceCommon.storagePreflightContainers for the same
+                 note. */}}
+          command: ['java', '-jar', '/app/bcce-helper-utility.jar']
+          env:
+            - name: CHECK_TYPE
+              value: "checkurl"
+            - name: URL
+              value: "http://{{ printf "%s.%s.svc.cluster.local" (include "bcceCommon.siblingFullname" (dict "context" . "chart" "bcce-cms")) (include "bcce-cas.namespace" .) }}:{{ .Values.initContainers.waitForCms.port }}{{ .Values.initContainers.waitForCms.healthPath }}"
+            - name: EXPECTED_STATUS
+              value: "200,302"
+            - name: RETRY_INTERVAL
+              value: "{{ .Values.initContainers.waitForCms.retryInterval }}"
+            - name: TIMEOUT
+              value: "{{ .Values.initContainers.waitForCms.timeout | default 300 }}"
+            - name: RESULT_FILE
+              value: "/tmp/cms-check-result"
+          {{- /* BCCE-6375: the root filesystem is read-only, so RESULT_FILE and the JVM's temp
+                 files land on the pod's init-tmp emptyDir. */}}
+          volumeMounts:
+            - name: init-tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.initContainers.waitForCms.resources | nindent 12 }}
+          {{- /*
+            BCCE-6027 (S-18): 1100/2000 is the bcce-helper-utility image's OWN identity --
+            `groupadd bcceGroup --gid 2000` + `useradd bcceUser --uid 1100 --gid 2000`,
+            `chown -R bcceUser.bcceGroup /app`, `USER bcceUser`. uid 1000 does NOT
+            exist in that image. It only ever worked
+            because /app/*.jar is 0644 (COPY default) and world-read let uid 1000 read a
+            file owned by 1100:2000 -- so any hardening pass tightening /app to 0640
+            CrashLoops every one of these at once. runAsGroup was also unset, so gid fell
+            through from the pod: the process ran uid 1000 / gid 2000 with no passwd
+            entry, satisfying runAsNonRoot numerically while getpwuid() failed and
+            user.name / user.home stayed unresolvable. This pod says 1100; so does the
+            image; the init container now agrees with both.
+
+            BCCE-6027 (P1-T19) finishes that: the identity triple is now GONE from here
+            rather than restated correctly. a5899d80c only CORRECTED the duplicate from
+            1000 to 1100, which leaves two places that must agree and no mechanism that
+            makes them; this pod is 1100/2000 and the helper image is 1100:2000, so
+            plain inheritance yields the identical effective identity and the drift is
+            no longer REPRESENTABLE instead of merely currently-absent.
+
+            What remains below is hardening, and it stays explicit because it must:
+            allowPrivilegeEscalation, capabilities and readOnlyRootFilesystem are
+            container-only fields that no pod can express and no container inherits.
+            Do NOT "tidy" them upward into podSecurityContext -- they would vanish.
+
+            NOTE the asymmetry with bcce-as and bcce-pmp, which keep their identity
+            here: those pods run uid 1000 (Node images, correctly so) while this same
+            helper image needs 1100, so inheriting there would re-create S-18 exactly.
+            This pod does not have that problem. Identity is overridden per container
+            ONLY when the container's image needs an identity the pod's does not.
+          */}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+      {{- end }}
+      containers:
+        - name: bcce-cas
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: {{ include "bcceCommon.image" . }}
+          imagePullPolicy: {{ include "bcceCommon.imagePullPolicy" (dict "ctx" .) }}
+          ports:
+            - containerPort: {{ .Values.cas.port }}
+              protocol: TCP
+          env:
+            {{- /* BCCE-6131: this chart's own named entries stay first; the shared
+                   bcceCommon.renderEnvWithJavaTZ helper call (which iterates
+                   .Values.env itself and appends/creates JAVA_OPTS + TZ) is now the
+                   sole renderer of .Values.env and of TZ, replacing a standalone TZ
+                   block and a `range .Values.env` loop that both duplicated what the
+                   helper already does -- rendering TZ twice and .Values.env twice
+                   (last-wins) the moment an operator ever set `env`. */}}
+            - name: cas.cms.url
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcce-cas.fullname" . }}-configmap
+                  key: cas.cms.url
+            - name: secret_path
+              value: {{ .Values.secrets.log4j2.mountPath | quote }}
+            - name: log4j2.configurationFile
+              value: "{{ .Values.secrets.log4j2.mountPath }}/{{ .Values.secrets.log4j2.key }}"
+            {{- /* BCCE-4941 (R1/R2): the two global/per-service log-level switches. */}}
+            - name: BCCE_LOG_LEVEL
+              value: {{ include "bcceCommon.logging.rootLevel" . | quote }}
+            - name: BCCE_FRAMEWORK_LOG_LEVEL
+              value: {{ include "bcceCommon.logging.frameworkLevel" . | quote }}
+            {{ include "bcceCommon.renderEnvWithJavaTZ" . | nindent 12 }}
+            {{- $tz := include "bcceCommon.effectiveTimezone" . | trim }}
+            {{- if ne $tz "" }}
+            - name: TZ
+              value: {{ $tz | quote }}
+            {{- end }}
+          {{- if .Values.healthcheck.readinessProbe.enabled }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.healthcheck.readinessProbe.httpGet.path }}
+              port: {{ .Values.healthcheck.readinessProbe.httpGet.port }}
+            initialDelaySeconds: {{ .Values.healthcheck.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.readinessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.healthcheck.livenessProbe.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.healthcheck.livenessProbe.httpGet.path }}
+              port: {{ .Values.healthcheck.livenessProbe.httpGet.port }}
+            initialDelaySeconds: {{ .Values.healthcheck.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.livenessProbe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            {{- /* BCCE-4941 (R7.1/R7.2): rendered explicitly and unconditionally, ahead of the
+                   (now genuinely empty-by-default) operator-extensible list below -- was a
+                   hardcoded entry in that list, agreeing with secrets.log4j2.mountPath only by
+                   coincidence (R7.1's "two live values" hazard, same class as is/gs). */}}
+            - name: bcce-log4j
+              mountPath: {{ .Values.secrets.log4j2.mountPath }}
+              readOnly: true
+            {{- /* BCCE-5972: `with`, not a bare toYaml — an empty/nil list makes toYaml emit the
+                   scalar `[]`/`null`, and the gated fluent-bit mount appended below would then be
+                   a list item under a scalar (invalid YAML). Guarded, the key just gets its
+                   entries from the blocks that follow. */}}
+            {{- with .Values.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- /* BCCE-5687: shared log dir the fluent-bit sidecar tails (gated on global.logging.fluentbit.enabled, BCCE-6564) */}}
+            {{- with (include "bcceCommon.fluentbitAppLogMount" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+
+        {{- /* BCCE-5687: in-pod fluent-bit log shipper sidecar (gated) */}}
+        {{- with (include "bcceCommon.fluentbitSidecar" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      volumes:
+        {{- /* BCCE-6375: /tmp for the init containers, whose root filesystems are read-only.
+               Kept apart from any /tmp the service container uses, so init leftovers never
+               reach the service. emptyDir: {} with no sizeLimit, as everywhere in the chart. */}}
+        - name: init-tmp
+          emptyDir: {}
+        - name: bcce-log4j
+          secret:
+            {{- /* BCCE-6564 D23: the pod picks its log4j2 Secret -- the -fluentbit twin (carries the /bcce-logs file appender) only with the switch on, the plain one otherwise. Both always render, so a toggle rewrites neither. existingSecret still wins. */}}
+            secretName: {{ if .Values.secrets.log4j2.existingSecret }}{{ .Values.secrets.log4j2.existingSecret }}{{ else }}{{ include "bcce-cas.fullname" . }}-log4j2{{ if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}-fluentbit{{ end }}{{ end }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- /* BCCE-5687: shared emptyDir + fluent-bit config CM (gated) */}}
+        {{- with (include "bcceCommon.fluentbitVolumes" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler

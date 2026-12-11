@@ -1,0 +1,1257 @@
+# ============================================================================
+# TIBCO BusinessConnect Container Edition (BCCE) - Umbrella Chart Values
+# ============================================================================
+#
+# This values file provides centralized configuration for all BCCE services.
+#
+# HIERARCHICAL VALUE INHERITANCE:
+# 1. Level 1 (Defaults): Each subchart defines defaults in its own values.yaml
+# 2. Level 2 (Parent Override): This file can override any subchart value
+# 3. Level 3 (User Override): Users can override via --set or -f custom-values.yaml
+#
+# GLOBAL VALUES PATTERN:
+# Values under 'global:' are automatically shared with all subcharts
+# and can be accessed via .Values.global in templates
+#
+# CONDITIONAL DEPLOYMENT PATTERN:
+# Each subchart can be enabled/disabled using the <subchart-name>.enabled flag
+#
+# SERVICE GROUPS PATTERN:
+# Services are organized into Configuration Services(taggged as "configuration") and
+# Runtime Services(tagged as "runtime").
+# Users need to start with deploying Configuration Services and then deploying the runtime
+# services.
+#
+# Configuration Services: Deployed in the order as below. Each of the following service
+# depends on the prior service and it requires them to be running mode before starting
+# to avoid broken deployments. The orchestration is done using init containers. Please
+# check individual charts for more information.
+# 1. bcce-cms - ConfigStore Management Server
+# 2. bcce-as - Admin Server
+#
+# Runtime Services: Should be deployed after the above Configuration Services are up and
+# running.
+# 1. bcce-is - Interior Server
+# 2. bcce-gs - Gateway Server
+# 3. bcce-ps - Poller Server
+# ============================================================================
+
+# ============================================================================
+# GLOBAL CONFIGURATION
+# Shared across all BCCE subcharts
+# ============================================================================
+global:
+  # ----------------------------------------------------------------------------
+  # Namespace Configuration
+  # -- Leave empty (recommended): every object is placed in the release namespace, the one
+  # given to helm with --namespace/-n. If set, it must equal that namespace; any other value
+  # fails the render, so it cannot place the instance anywhere else. There is no per-service
+  # namespace: setting one on an enabled service (e.g. bcce-cms.namespace) fails the render.
+  # See documentation/namespace.md.
+  namespace: ""
+
+  # ----------------------------------------------------------------------------
+  # Instance Name
+  # -- Name of this BCCE instance: the prefix of the object names the chart derives (e.g.
+  # `<name>-bcce-cms`), the value of the app.kubernetes.io/instance label and, when set, of the
+  # bcce.tibco.com/instance label. Leave empty to use the Helm release name. Lowercase letters, digits
+  # and '-', at most 54 characters. Give each instance in a namespace its own name, and keep it for
+  # the life of the instance: renaming an installed instance is not supported. See
+  # documentation/instance-name.md.
+  instanceName: ""
+
+  # ----------------------------------------------------------------------------
+  # Logging — see documentation/logging.md
+  # -- Log levels of the eight services and the fluent-bit log shipper (see documentation/logging.md). A
+  # service's own logging block wins over these levels for that service.
+  logging:
+    # -- Level of every service's root logger, a log level name such as INFO or DEBUG. Empty: INFO (fsrest:
+    # 1; fsrest maps level names to its own numbers). In a values file, quote OFF ("OFF").
+    rootLevel: ""
+    # -- Level of the framework loggers in the configurations bcce-cas, bcce-cms, bcce-gs, bcce-is and bcce-ps
+    # ship with: Spring's transaction and ORM loggers and Hibernate's, and on bcce-gs and bcce-ps also Tomcat's
+    # HTTP/1.1 processor and the JDK's HttpURLConnection. Empty: ERROR.
+    frameworkLevel: ""
+    # -- The fluent-bit log shipper of all eight services; there is no per-service setting.
+    fluentbit:
+      # -- true: every service's pod gets a fluent-bit container that sends its logs to the Data Plane's log
+      # collector. false, null or no value: none. global.cp.logging.fluentbit.enabled is not read.
+      enabled: false
+      # -- The fluent-bit image, under the instance registry (see documentation/images.md).
+      image:
+        # -- Image name, not empty.
+        repository: common-fluentbit
+        # -- Image tag, not empty.
+        tag: "5.1.5"
+        # -- Pull policy of the fluent-bit containers: Always, IfNotPresent or Never. Empty takes
+        # global.imagePullPolicy (see documentation/images.md).
+        pullPolicy: ""
+      # -- Resources of every fluent-bit container. A partial override keeps the other values.
+      resources:
+        requests: {cpu: 10m, memory: 10Mi}
+        limits: {cpu: 100m, memory: 100Mi}
+
+  # ----------------------------------------------------------------------------
+  # Install Mode
+  # -- Where this instance runs: "standalone" (the default), a Kubernetes install you deploy
+  # with Helm yourself, or "cp", an instance the TIBCO Platform Control Plane provisions on a
+  # Data Plane. The mode selects the defaults that differ between the two: standalone exposes
+  # bcce-as, bcce-cas, bcce-gs and bcce-pmp on NodePort Services, gives each service its own
+  # ServiceAccount and every service but bcce-cms a Role and RoleBinding, keeps data in
+  # directories on the node and reads global.database; cp makes every Service ClusterIP, runs
+  # every pod as the Data Plane service account, serves the web UIs through Ingresses on the Data
+  # Plane's ingress controller, keeps data in emptyDir volumes, adds the platform.tibco.com labels
+  # and reads the Database Resource. An explicit service.type, global.storage.profile or
+  # global.storage.mode still wins over the mode's default; hostPath, as a profile or a mode, is
+  # for standalone installs. A cp install also needs the global.cp values the Control Plane
+  # injects. See documentation/install-mode.md.
+  installMode: "standalone"
+
+  # ----------------------------------------------------------------------------
+  # Protocol delivery — see documentation/protocols.md
+  # -- How protocols reach bcce-cms, bcce-is and bcce-ps (see documentation/protocols.md): imageVolume (the default)
+  # mounts each entry's image as a volume and needs a cluster that serves image volumes; initContainer copies it into an
+  # emptyDir with an init container.
+  protocolDeliveryMode: imageVolume
+
+  # Supplement delivery — see documentation/supplements.md
+  # -- How supplements reach bcce-cms, bcce-is and bcce-ps (see documentation/supplements.md): imageVolume (the
+  # default) mounts each entry's image as a volume; initContainer copies it into an emptyDir with an init container;
+  # artifactManager fetches the entry's uploaded files from the Artifact Manager into an emptyDir.
+  supplementDeliveryMode: imageVolume
+
+  # ----------------------------------------------------------------------------
+  # Database — the ONE connection every BCCE service uses
+  # -- The ONE place the database is configured, for cms/is/ps alike, in both standalone and
+  # cp mode — see documentation/database.md in the chart directory for the full
+  # standalone/cp, existingSecret, TLS and tuning-knob guide.
+  database:
+    # -- JDBC connection string, e.g. jdbc:mysql://db.example.com:3306/bcce. Standalone only
+    # and required there; in cp mode leave blank and it is derived from the injected Database
+    # Resource.
+    url: ""
+    # -- JDBC driver class, e.g. com.mysql.cj.jdbc.Driver. Standalone only and required there;
+    # in cp mode leave blank and it is derived from the injected Database Resource.
+    driver: ""
+    # -- Database user. Standalone only, required unless existingSecret is set; in cp mode
+    # leave blank and it is supplied by the injected Database Resource.
+    username: ""
+    # -- Database password. Standalone only, required unless existingSecret is set; in cp
+    # mode leave blank and it is supplied by the injected Database Resource.
+    password: ""
+    # -- Oracle URL form, "serviceName" or "sid". Oracle + cp only — in standalone mode
+    # global.database.url already supplies the whole connection string, so this has no
+    # effect there.
+    oracleUrlFormat: "serviceName"
+    # -- Override the name of the chart-created DB ConfigMap. Blank =>
+    # `<instanceName or releaseName>-database-configmap`.
+    configMapName: ""
+    # -- Override the name of the chart-created DB Secret. Blank =>
+    # `<instanceName or releaseName>-database-secret`. Ignored when existingSecret is set.
+    secretName: ""
+    # -- Name of an existing Secret already publishing DATABASE_USERNAME/DATABASE_PASSWORD;
+    # when set, the chart creates no Secret of its own.
+    existingSecret: ""
+    # -- Spring profile selecting the database dialect: mysql, oracle, sqlserver or postgres.
+    # Required in standalone; blank derives it from the Database Resource in cp mode. Read by
+    # bcce-cms only.
+    profile: ""
+    # -- Echo generated SQL to the bcce-cms log. Debugging aid only.
+    showSql: false
+    # -- Maximum size of the HikariCP connection pool, per pod. Read by bcce-cms only.
+    hikariPoolSize: 10
+
+  # ----------------------------------------------------------------------------
+  # Search — see documentation/search.md
+  # -- The transaction store of bcce-cms and its search connection (see documentation/search.md). In cp, an
+  # attached Search Resource supplies the connection, and with none attached the store is rdbms.
+  search:
+    # -- The transaction store: elasticsearch, opensearch or rdbms. With rdbms, transactions are kept in the
+    # database and the other global.search keys have no effect on the render, except that the retired
+    # keys still fail it and the values schema still checks them. In cp the Search Resource selects the
+    # store.
+    searchType: "elasticsearch"
+    # -- Host of the search engine; in standalone, the umbrella search ConfigMap renders when it is set (not in
+    # rdbms). In cp, the Search Resource's endpoint.
+    host: ""
+    # -- Port of the search engine, a string. In cp, the Search Resource's port.
+    port: "9200"
+    # -- http or https. In cp, the Search Resource's scheme.
+    scheme: "http"
+    # -- With authMode basic, the user name, as given; it goes into bcce-cms's credentials Secret, when the
+    # chart renders that Secret, and nowhere else.
+    username: ""
+    # -- With authMode basic, the password, as given; it goes into bcce-cms's credentials Secret, when the
+    # chart renders that Secret, and nowhere else.
+    password: ""
+    # -- "true": bcce-cms checks the search server's host name against its certificate. A string, "true" or
+    # "false".
+    hostnameVerification: "false"
+    # -- Empty: the rolling index, bcce-cms's per-tenant monthly indexes. Otherwise the complete name of one
+    # fixed index, matching ^[a-z0-9][a-z0-9_.-]*$; surrounding spaces are removed. In cp, the Search
+    # Resource's index.
+    index: ""
+    # -- basic or apiKey; apiKey is not supported with opensearch. In cp, the Search Resource's authType.
+    authMode: "basic"
+    # -- With authMode apiKey, the API key's id, beside apiKey; it goes into bcce-cms's credentials Secret,
+    # when the chart renders that Secret, and nowhere else.
+    apiKeyId: ""
+    # -- With authMode apiKey, the API key's secret, beside apiKeyId; it goes into bcce-cms's credentials
+    # Secret, when the chart renders that Secret, and nowhere else.
+    apiKey: ""
+    # -- With authMode apiKey, Elasticsearch's encoded API key, base64(id:api_key), in place of apiKeyId and
+    # apiKey; it goes into bcce-cms's credentials Secret, when the chart renders that Secret, and nowhere
+    # else. Not read in cp.
+    apiKeyEncoded: ""
+    # -- true: mutual TLS, with both client keys and certSecretName, or in create mode with both client halves
+    # (bcce-cms.secrets.searchCert). false: client keys configured are not used. Not read in cp, where both of
+    # the Search Resource's client keys turn mutual TLS on.
+    mtlsEnabled: false
+    # -- Name of the Secret holding the CA certificate and the client keys, one you create. In cp, the
+    # Search Resource's sslCertSecretName.
+    certSecretName: ""
+    # -- Key in certSecretName holding the CA certificate (PEM), mounted as ca.crt. In cp, the Search
+    # Resource's sslCACertSecretKey.
+    caCertSecretKey: ""
+    # -- Key in certSecretName holding the client private key (PEM), for mutual TLS. In cp, the Search
+    # Resource's sslClientPrivateKeySecretKey.
+    mtlsClientPrivateKeySecretKey: ""
+    # -- Key in certSecretName holding the client certificate (PEM), for mutual TLS. In cp, the Search
+    # Resource's sslClientCertSecretKey.
+    mtlsClientCertSecretKey: ""
+    # -- true: bcce-cms validates the search server's certificate chain.
+    validateCertificate: false
+    # -- true: the JDK's CAs are trusted beside the configured CA. false: the configured CA only.
+    includeSystemTrust: true
+    # -- Refresh policy of bcce-cms's writes: WAIT_UNTIL, IMMEDIATE or NONE. Empty: WAIT_UNTIL.
+    refreshPolicy: WAIT_UNTIL
+
+  # ----------------------------------------------------------------------------
+  # Container Images — see documentation/images.md
+  # -- Registry of every image the chart composes (see documentation/images.md), used as given: a
+  # host, host:port or host/path. Empty: in standalone, images have no registry; in cp, the registry is
+  # global.cp.containerRegistry url/repository. In cp the OIDC client-registration Jobs pull from
+  # global.cp.containerRegistry whatever this is. The helper-utility image can name its own
+  # (global.helperImages.helperUtility.registry).
+  imageRegistry: ""
+
+  # -- Tag of every service image whose `<service>.image.tag` is blank; a service's own tag wins for
+  # that service. A service with no tag from either key fails the render, naming both keys. The
+  # helper-utility, fluent-bit, protocol, supplement and OIDC Job images keep their own tags.
+  imageTag: ""
+
+  # -- Pull policy of every container listed in documentation/images.md: Always, IfNotPresent or
+  # Never. A narrower setting wins for its own containers: global.helperImages.helperUtility.pullPolicy,
+  # global.logging.fluentbit.image.pullPolicy, oauth2ClientRegistration.image.pullPolicy, and a
+  # protocol or supplement entry's pullPolicy for its init container. Protocol and supplement image
+  # volumes take their entry's pullPolicy, else IfNotPresent.
+  imagePullPolicy: "IfNotPresent"
+
+  # -- Pull secrets every Deployment's pods list after the registry Secret (and, in cp, after
+  # global.cp.containerRegistry.secret), in order and each name once. Each entry is
+  # `{name: <Secret name>}`.
+  imagePullSecrets: []
+
+  # ----------------------------------------------------------------------------
+  # Registry Credentials
+  # -- The instance's registry Secret, listed first on every Deployment's pods: created by the
+  # chart from the credentials below (create), or one you made (existingSecret, which wins).
+  registryCredentials:
+    # -- Create a kubernetes.io/dockerconfigjson Secret from server, username, password and
+    # email. No effect when existingSecret is set.
+    create: false
+    # -- Name of the Secret the chart creates. Blank: `<instance>-registry-secret` (see
+    # documentation/instance-name.md). Without create, nothing is created.
+    secretName: ""
+    # -- Name of a registry Secret you made in the release namespace. When set, the chart creates
+    # no Secret and the pods list this one; it wins over create and secretName.
+    existingSecret: ""
+    # -- Registry host the credential is for: the key of its auths entry.
+    server: ""
+    # -- Registry user name.
+    username: ""
+    # -- Registry password.
+    password: ""
+    # -- Registry e-mail address.
+    email: ""
+
+  # ----------------------------------------------------------------------------
+  # External host — see documentation/external-host.md
+  # -- Host the install notes print: on the External host line; in the bcce-cms and bcce-as URLs while that service's
+  # service.type is NodePort; in the bcce-gs URL, unless bcce-gs.service.externalAccess.host is set or bcce-gs's
+  # service.type is set to another type; and as the fallback host in bcce-cms's and bcce-as's own notes while their
+  # service.externalAccess.enabled is on. It sets no Kubernetes object. See documentation/external-host.md.
+  externalHost: ""
+
+  # ----------------------------------------------------------------------------
+  # Helper Utility Image
+  # -- The helper-utility image, which every service runs as init containers before its main
+  # container. See documentation/images.md.
+  helperImages:
+    helperUtility:
+      # -- Registry of the helper-utility image. Blank takes the instance registry
+      # (global.imageRegistry, or global.cp.containerRegistry in cp).
+      registry: ""
+      # -- Repository of the helper-utility image.
+      repository: "bcce-helper-utility"
+      # -- Tag of the helper-utility image; global.imageTag does not change it.
+      tag: "1.8.0"
+      # -- Pull policy of the helper-utility init containers alone: Always, IfNotPresent or Never.
+      # Blank takes global.imagePullPolicy.
+      pullPolicy: ""
+
+  # ----------------------------------------------------------------------------
+  # Common Labels
+  # -- Labels added to the metadata of every object the chart renders, beside the labels the chart
+  # sets itself; never to pod templates or selectors. A service's own labels (for example
+  # bcce-cms.labels) win over these on a shared key. Keys may only be added: helm.sh/chart,
+  # app.kubernetes.io/name, instance, version, managed-by, part-of, component and instance-name,
+  # bcce.tibco.com/instance and every key starting platform.tibco.com/ belong to the chart, and
+  # setting one fails the render, naming it. See documentation/labels.md.
+  labels: {}
+
+  # ----------------------------------------------------------------------------
+  # Common Annotations
+  # -- Annotations added to the umbrella's database ConfigMap and Secret, search ConfigMap and
+  # registry Secret, to the Deployments of bcce-as, bcce-cas, bcce-cms, bcce-pmp and fsrest, to the
+  # pod templates of bcce-is and bcce-ps, and to the claims bcce-is creates; to no other object. A
+  # service's own annotations win over these on a shared key. Each value is a string of at most 1024
+  # characters. See documentation/annotations.md.
+  annotations: {}
+
+  # ----------------------------------------------------------------------------
+  # License — see documentation/license.md
+  # -- This instance's license, read by bcce-is and fsrest only (see documentation/license.md): a
+  # license server, a license file or the Data Plane license, at most one, in that order. None by
+  # default.
+  license:
+    # -- Turn on this instance's own license: a license server (type url) or a license file (type
+    # file). With false, type, filePath and serverUrl configure no license; useDataPlaneLicense
+    # still applies.
+    enabled: false
+
+    # -- file or url: which of this instance's own licenses enabled turns on (file: filePath,
+    # url: serverUrl).
+    type: "file"
+
+    # -- For a license file: the path of a file inside the chart (for example config/license.bin, the
+    # file copied into the chart's config/ directory), or the license content itself, as --set-file
+    # `global.license.filePath=<file>` passes it. Must be non-empty while enabled with type file.
+    filePath: ""
+
+    # -- Directory bcce-is and fsrest mount the license at, for a license file or the Data Plane
+    # license. Empty: /usr/bcce-is/license for bcce-is, /usr/local/tomcat/license for fsrest.
+    mountPath: ""
+
+    # -- For a license server: its absolute URL, which bcce-is and fsrest get as TIB_ACTIVATION.
+    serverUrl: ""
+
+    # -- File name of the license: the license Secret's key and the file fsrest reads (its
+    # TIB_ACTIVATION is `<mountPath>/<fileName>`). Blank: license.bin.
+    fileName: "license.bin"
+
+    # -- Name of the license Secret the chart renders for a license file, after the instance prefix:
+    # `<instance>-<secretName>` (see documentation/instance-name.md). Blank: bcce-license.
+    secretName: "bcce-license"
+
+    # -- Mount the Data Plane license Secret (dataPlaneSecretName) on bcce-is and fsrest when neither
+    # a license server nor a license file is on, in either install mode. The chart does not create
+    # that Secret.
+    useDataPlaneLicense: false
+
+    # -- Name of the Data Plane license Secret, used as given. Empty: cp-license-file-secret.
+    dataPlaneSecretName: ""
+
+    # -- Key of the license in the Data Plane license Secret, which fsrest reads as fileName; bcce-is
+    # mounts the whole Secret. Empty: license-file.bin.
+    dataPlaneSecretKey: ""
+
+  # ----------------------------------------------------------------------------
+  # GS startup token — see documentation/gs-token.md
+  # -- Where bcce-gs's startup token comes from (see documentation/gs-token.md). The chart renders one Secret
+  # for it, `<instance>-bcce-gs-config`, in both install modes. On the Control Plane the chart renders it with no
+  # data and bcce-cms writes the token into it; on a standalone install the chart builds it from content and the
+  # folder, unless existingSecret names a Secret for bcce-gs to mount instead.
+  gsToken:
+    # -- Name of a Secret you create holding the token, in either install mode: bcce-gs mounts it instead of
+    # the chart's Secret, which then renders with no data, and content and the folder are not read. Empty: not
+    # set.
+    existingSecret: ""
+
+    # -- The token as values. On a standalone install without existingSecret the chart builds the token from
+    # hostKey, peerCert and intercompProps together, one file each with --set-file
+    # `global.gsToken.content.<key>=<file>`, and optionally intercompJMSCert and jmsOAuth2Cert, and some but not all
+    # of the three (counting content and the folder together), or any of them empty in content, fails the render.
+    # Not read on the Control Plane.
+    content: {}
+
+    # -- Folder in the umbrella chart the token is read from on a standalone install without existingSecret: the
+    # file `<dir>/<key>` for each key content does not set. Empty: the folder is not read.
+    dir: "config/gstoken"
+
+  # ----------------------------------------------------------------------------
+  # Storage — see documentation/storage.md
+  # -- Where bcce-is, bcce-ps and fsrest keep their files (see documentation/storage.md): the `data` store
+  # (bcce-is and bcce-ps, /mnt/bcce/data) and the `edi` store (bcce-is and fsrest, /mnt/bcce/fsrest-data), each a
+  # node directory, a PersistentVolumeClaim or a per-pod emptyDir. The one place storage is set: the services have no
+  # storage keys of their own.
+  storage:
+    # -- ephemeral (emptyDir, no claims), singleNode (a claim per store, ReadWriteOnce, bcce-ps and fsrest on
+    # bcce-is's node), multiNode (a claim per store, ReadWriteMany) or hostPath (node directories; not in cp).
+    # Empty: hostPath in standalone, emptyDir in cp.
+    profile: ""
+    # -- hostPath, pvc or emptyDir, for both stores; overrides the profile. With pvc the claims are ReadWriteOnce under
+    # singleNode, else ReadWriteMany. Empty: from the profile.
+    mode: ""
+    # -- Whether the claims the chart creates carry helm.sh/resource-policy: keep. Empty, null and true keep it;
+    # false or "false" leave it off.
+    retain: ""
+    # -- The storage preflight: init containers that check each storage volume before bcce-is, bcce-ps and fsrest
+    # start.
+    preflight:
+      # -- false (a boolean) removes the five preflight containers and nothing else.
+      enabled: true
+      # -- FAIL_CLOSED of every preflight container; empty or null: true.
+      failClosed: true
+      # -- RETRY_INTERVAL in seconds, at least 1.
+      retryInterval: 5
+      # -- TIMEOUT in seconds; 0 or null: 60.
+      timeout: 60
+      # -- Resources of every preflight container; a value is merged into these.
+      resources:
+        requests:
+          memory: "64Mi"
+          cpu: "50m"
+        limits:
+          memory: "128Mi"
+          cpu: "200m"
+
+    # -- The data store: bcce-is and bcce-ps, mounted at /mnt/bcce/data as data-primary on both.
+    data:
+      # -- Read in hostPath mode.
+      hostPath:
+        # -- The node directory (DirectoryOrCreate). Empty: /mnt/bcce/data.
+        path: "/mnt/bcce/data"
+      # -- Read in pvc mode, where bcce-is creates the claim and bcce-ps mounts it; accessModes is also read in the
+      # other modes, for co-location.
+      pvc:
+        # -- An existing claim to mount; the chart then creates no claim for this store. Wins over claimName.
+        existingClaimName: ""
+        # -- The name of the claim the chart creates. Empty: `<instance>-data-pvc`.
+        claimName: ""
+        # -- Empty: create the claim unless existingClaimName is set. true: create it. false (or "false"): create
+        # none; both services still mount the claim by its name.
+        createPVC: ""
+        # -- storageClassName of the claim. Empty: global.cp.resources.storage.storageClassName, else none.
+        storageClass: ""
+        # -- The claim's storage request. Empty: 10Gi.
+        size: "10Gi"
+        # -- ReadWriteOnce or ReadWriteMany, for this store alone. Empty: the profile's (ReadWriteOnce under
+        # singleNode, else ReadWriteMany). Without ReadWriteMany, bcce-ps is scheduled onto bcce-is's node.
+        accessModes: []
+        # -- Filesystem or Block.
+        volumeMode: "Filesystem"
+        # -- Added to the claim's annotations; a key the claim already carries, or helm.sh/resource-policy, fails the
+        # render.
+        annotations: {}
+        # -- Added to the claim's labels; a key the claim already carries fails the render.
+        labels: {}
+        # -- spec.selector of the claim. Empty: none.
+        selector: {}
+
+    # -- The EDI store: bcce-is and fsrest, mounted at /mnt/bcce/fsrest-data (data-secondary on bcce-is,
+    # edi-mount-volume on fsrest).
+    edi:
+      # -- false (a boolean): no EDI store. No EDI claim or node directory, bcce-is gets a per-pod emptyDir at
+      # /mnt/bcce/fsrest-data, the EDI store's own settings (edi.hostPath, edi.pvc) are not read (the retired edi
+      # keys still fail), and fsrest must be disabled too.
+      enabled: true
+      # -- Read in hostPath mode.
+      hostPath:
+        # -- The node directory (DirectoryOrCreate). Empty: /mnt/bcce/fsrest-data.
+        path: "/mnt/bcce/fsrest-data"
+      # -- Read in pvc mode, where bcce-is creates the claim and fsrest mounts it; accessModes is also read in the
+      # other modes, for co-location.
+      pvc:
+        # -- An existing claim to mount; the chart then creates no claim for this store. Wins over claimName.
+        existingClaimName: ""
+        # -- The name of the claim the chart creates. Empty: `<instance>-edi-pvc`.
+        claimName: ""
+        # -- Empty: create the claim unless existingClaimName is set. true: create it. false (or "false"): create
+        # none; both services still mount the claim by its name.
+        createPVC: ""
+        # -- storageClassName of the claim. Empty: global.cp.resources.storage.storageClassName, else none.
+        storageClass: ""
+        # -- The claim's storage request. Empty: 10Gi.
+        size: "10Gi"
+        # -- ReadWriteOnce or ReadWriteMany, for this store alone. Empty: the profile's (ReadWriteOnce under
+        # singleNode, else ReadWriteMany). Without ReadWriteMany, fsrest is scheduled onto bcce-is's node.
+        accessModes: []
+        # -- Filesystem or Block.
+        volumeMode: "Filesystem"
+        # -- Added to the claim's annotations; a key the claim already carries, or helm.sh/resource-policy, fails the
+        # render.
+        annotations: {}
+        # -- Added to the claim's labels; a key the claim already carries fails the render.
+        labels: {}
+        # -- spec.selector of the claim. Empty: none.
+        selector: {}
+
+  # ----------------------------------------------------------------------------
+  # Timezone — see documentation/timezone.md
+  # -- Timezone of every enabled service, a time zone name its image can resolve (for example UTC): the value of the TZ
+  # environment variable of each service's main container and, on the Java services (bcce-cas, bcce-cms, bcce-gs,
+  # bcce-is, bcce-ps, fsrest), of the -Duser.timezone flag the chart writes at the end of JAVA_OPTS. A service's own
+  # timezone, when not empty, replaces it for that service. While both are "" (the default) the chart sets neither. See
+  # documentation/timezone.md.
+  timezone: ""
+
+  # --------------------------------------------------------------------------
+  # Protocols — see documentation/protocols.md
+  # --------------------------------------------------------------------------
+  # -- Protocols for bcce-cms, bcce-is and bcce-ps (see documentation/protocols.md). Each entry has an id; a
+  # version, which with the id names the directory the protocol is mounted at; and repo and tag, the repository name
+  # and tag of the protocol's image. A service's own non-empty protocols list replaces this one for that service.
+  protocols: []
+  #  - id: ezcomm
+  #    version: "1.8.0"
+  #    repo: bcce-protocol-ezcomm
+  #    tag: "1.8.0.008-CP-T01"
+
+  # --------------------------------------------------------------------------
+  # Supplements — see documentation/supplements.md
+  # --------------------------------------------------------------------------
+  # -- Supplement bundles for bcce-cms, bcce-is and bcce-ps (see documentation/supplements.md). Each entry has an id
+  # and either repo and tag, the repository name and tag of the bundle image (imageVolume and initContainer delivery),
+  # or files and stagingPath, the files uploaded through the Control Plane's provisioning wizard (artifactManager
+  # delivery). A service's own non-empty supplements list replaces this one for that service.
+  supplements: []
+  #  - id: supplements
+  #    repo: bcce-supplements
+  #    tag: "1.8.0.007"
+
+  # --------------------------------------------------------------------------
+  # CP IDENTITY — global.cp.instanceId, dataplaneId, appType, workloadType, tags
+  # (cp mode only)
+  # --------------------------------------------------------------------------
+  # Injected by the Control Plane when it provisions the instance, and documented
+  # here as a COMMENT only, like the rest of global.cp below:
+  #
+  #   instanceId    the capability instance's id: the path of the route through
+  #                 which the Control Plane reaches bcce-cms (required for that
+  #                 route) and the platform.tibco.com/capability-instance-id label
+  #   dataplaneId   the id of the Data Plane the instance runs on: that route's
+  #                 ingress class and host (required for it) and the
+  #                 platform.tibco.com/dataplane-id label
+  #   appType, workloadType, tags
+  #                 the platform.tibco.com/app-type, workload-type and tags labels
+  #                 (defaults bcce, capability-service and empty)
+  #
+  # Each must be a valid Kubernetes label value: letters, digits, '-', '_' and
+  # '.', starting and ending with a letter or digit, at most 63 characters. See
+  # documentation/install-mode.md.
+  #
+  # global:
+  #   cp:
+  #     instanceId: <capability instance id>
+  #     dataplaneId: <dp_id>
+  #
+  # --------------------------------------------------------------------------
+  # CP CAPABILITY — DP-EXTERNAL PATH PREFIX  (cp mode only)
+  # --------------------------------------------------------------------------
+  # In cp mode every browser-facing BCCE web UI is reachable, DP-external, at:
+  #
+  #     https://<fqdn>/<prefix>/<instance>/<segment>
+  #
+  #   prefix   = global.cp.capability.pathPrefix   (the key documented here)
+  #   instance = global.instanceName | default .Release.Name  (always appended,
+  #              so two instances that share one prefix on one DP get distinct paths)
+  #   segment  = the web UI's own path segment, e.g. as | pmp | gs
+  #
+  # global.cp.capability.pathPrefix is the one key the chart reads for the prefix:
+  # the web-UI Ingress paths, the bcce-as and bcce-pmp BASE_HREF, bcce-cms's
+  # PATH_PREFIX and OIDC redirect and logout URIs, and the path the OIDC client
+  # registration Job registers all derive from it (bcceCommon.capabilityPathPrefix /
+  # capabilityInstancePath). It is REQUIRED in cp mode, as an absolute path such as
+  # /tibco/bcce/<dp_id>, the provisioning wizard's default: absent, empty or "/"
+  # fails the render, and a trailing "/" is trimmed. See documentation/install-mode.md.
+  #
+  # NOTE: this key is documented as a COMMENT only and is intentionally NOT set live
+  # here. The orchestrator/wizard inject global.cp.* at provision time in cp mode.
+  # A standalone install renders no Ingress and does not read the prefix.
+  #
+  # global:
+  #   cp:
+  #     capability:
+  #       pathPrefix: /tibco/bcce/<dp_id>
+  #
+  # ----------------------------------------------------------------------------
+  # CP CONTAINER REGISTRY — global.cp.containerRegistry.*  (cp mode only)
+  # ----------------------------------------------------------------------------
+  # The Data Plane's image registry and its pull Secret. The Control Plane supplies this block
+  # when it provisions the instance, so it is documented here as a comment only and not set in
+  # this file. Only a cp install reads it:
+  #
+  #   url, repository   the instance registry, url and repository joined with "/" (the url alone
+  #                     when repository is empty), when global.imageRegistry is empty; and the
+  #                     registry of the two OIDC client-registration Jobs, whatever
+  #                     global.imageRegistry is
+  #   secret            listed on every Deployment's pods after the registry Secret; the only
+  #                     pull secret of the two OIDC Jobs
+  #
+  # See documentation/images.md.
+  #
+  # global:
+  #   cp:
+  #     containerRegistry:
+  #       url: ""          # registry host
+  #       repository: ""   # path within it; empty => url alone
+  #       secret: ""       # name of the Data Plane's pull Secret
+  #
+  # ----------------------------------------------------------------------------
+  # CP AGENT PATH — global.cp.routeResources.*  (BCCE-6226; cp mode only)
+  # ----------------------------------------------------------------------------
+  # The INBOUND route the Control Plane uses to reach a service inside this
+  # instance: dp-proxy -> tibtunnel -> the DP's agent ingress controller. Today
+  # bcce-cms is the only consumer (charts/bcce-cms/templates/ingress-agent.yaml,
+  # gated on bcce-cms.agentIngress.enabled, which defaults ON in cp mode).
+  #
+  #     https://dp-<dataplaneId>.platform.local
+  #         <pathPrefix>/integration/<instanceId>/bcce-cms/(.*)
+  #
+  # ⚠ DO NOT CONFUSE THIS WITH global.cp.resources.ingress ABOVE. They are two
+  # different trees with two different jobs, and on a live DP they DISAGREE:
+  # resources.ingress.ingressController is `nginx` (the browser-facing UIs) while
+  # routeResources.ingress is ABSENT entirely (the agent path, which then uses the
+  # DP's built-in haProxy agent controller). Reading the wrong one puts the agent
+  # route on the wrong class, where no controller watches it — a route that renders
+  # green, installs clean and is permanently dead.
+  #
+  # ⚠ ON A BUILT-IN-haProxy DP THE ORCHESTRATOR INJECTS ONLY TWO OF THESE. Measured on
+  # live provisions (`helm get values`, re-measured on bcce-cp2 for BCCE-6324):
+  # routeResources.pathPrefix and .controllerServiceDNS are present; routeResources.ingress
+  # and .gatewayapi are NOT. The orchestrator fills those two only from a DP's SYSTEM
+  # INGRESS / GATEWAYAPI resource (tp-cp-orchestrator, PCP-18809), and deletes whichever
+  # one it is not using, so the chart never receives both. The template therefore
+  # reads every node with a NODE-LEVEL `dig` and never a dotted leaf, so it is
+  # correct with the whole tree absent — see its own nil-safety comment, which
+  # records both obvious alternatives as measured-fatal on different input shapes.
+  #
+  # NOTE: documented as a COMMENT only and intentionally NOT set live here, as
+  # capability.pathPrefix above. The template's `dig` is the guarantee; a declared
+  # default would only ever be a convenience. (Before BCCE-6250 it was not free either:
+  # declaring just `global.cp.routeResources.pathPrefix` took the standalone render from
+  # 1 to 79 `platform.tibco.com/*` occurrences, 100 changed lines, because the label
+  # helpers gated on the PRESENCE of global.cp. They follow global.installMode now, and
+  # the same key changes no line of the standalone render -- re-measured.)
+  #
+  # global:
+  #   cp:
+  #     routeResources:
+  #       pathPrefix: /tibco/agent    # injected by the orchestrator
+  #       ingress:                    # from a SYSTEM INGRESS resource only;
+  #                                   #   absent => built-in haProxy
+  #         ingressController: ""     # "" | haProxy | nginx | traefik | openshiftRouter
+  #                                   #   "" = the DP's built-in haProxy agent
+  #                                   #   controller: class tibco-dp-<dataplaneId>,
+  #                                   #   host dp-<dataplaneId>.platform.local.
+  #                                   #   openshiftRouter emits a route.openshift.io/v1
+  #                                   #   Route INSTEAD OF an Ingress (BCCE-6324).
+  #                                   #   ANY other value is refused with a message
+  #                                   #   quoting it — kong notably so, because CP's
+  #                                   #   position is that capabilities do not support it.
+  #         ingressClassName: ""      # required for haProxy | nginx | traefik ONLY —
+  #                                   #   a Route has no such field, so openshiftRouter
+  #                                   #   is exempt. Matches dp-bwce-mon's contract.
+  #         fqdn: ""                  # required for haProxy | nginx | traefik. Optional
+  #                                   #   for openshiftRouter, as in bwprovisioner's
+  #                                   #   template: empty => the Route has no host.
+  #         annotations: {}           # the DP admin's. Applied to the named controllers
+  #                                   #   (haProxy | nginx | traefik Ingress, the
+  #                                   #   openshiftRouter Route), as in bwprovisioner;
+  #                                   #   NOT to the built-in Ingress or the HTTPRoute.
+  #                                   #   bcce-cms.agentIngress.annotations wins on a
+  #                                   #   shared key.
+  #       gatewayapi:                 # from a SYSTEM GATEWAYAPI resource only.
+  #                                   #   Mirrors bwprovisioner
+  #                                   #   (BCCE-6324): a controller name here ADDS an
+  #                                   #   HTTPRoute next to a NAMED ingressController's
+  #                                   #   Ingress/Route (a DP that sets both gets
+  #                                   #   both), and REPLACES the built-in ("")
+  #                                   #   Ingress (gatewayapi-only = HTTPRoute alone).
+  #         gatewayAPIControllerName: ""
+  #         gatewayName: ""           # ⚠ these four are rendered VERBATIM, with no
+  #         gatewayNamespace: ""      #   `required` guard, matching bwprovisioner
+  #         gatewayHostOrDomainName: ""  # field for field. Per the Gateway-API schema
+  #         gatewaySectionName: ""    #   (not applied on a cluster): an empty name or
+  #                                   #   hostname is REJECTED at apply; an empty
+  #                                   #   namespace alone is ADMITTED and parents to
+  #                                   #   the instance's own namespace — see the template.
+  #
+
+# ============================================================================
+# SUBCHART CONFIGURATIONS
+# Values specific to individual BCCE services
+# Only selected values from sub-chart are mentioned here. Check the values.yaml
+# of individual sub-chart for more options and configurations
+# Format: <subchart-name>.<value-path>
+# ============================================================================
+
+# ============================================================================
+# BCCE Configstore Management Service (BCCE-CMS)
+# ============================================================================
+# Configuration store and REST API endpoint for BCCE-AS
+# SERVICE GROUP: Configuration Services
+# ----------------------------------------------------------------------------
+bcce-cms:
+  # -- Install bcce-cms (true) or leave it out (false). For any other value Helm installs bcce-cms unless
+  # tags.configuration is the boolean false. See documentation/subcharts.md.
+  enabled: true
+
+  # Replica count
+  replicaCount: 1
+
+  # Container image configuration
+  # In cp, while repository is bcce-cms and a Search Resource is attached, bcce-cms runs the image
+  # built for that engine's search client (for example bcce-cms-es9); see global.search and
+  # documentation/images.md.
+  image:
+    repository: "bcce-cms"
+    tag: ""                   # inherits global.imageTag unless pinned here
+
+  # Database configuration
+  # The connection (url, driver, username, password), the dialect and the tuning
+  # (profile, showSql, hikariPoolSize) are set in global.database (in cp the Database
+  # Resource supplies the url and driver, and the credential unless
+  # global.database.existingSecret names a Secret); see documentation/database.md. A
+  # retired database key set here (database.url, .driver, .username, .password, .profile,
+  # .showSql or .hikariPoolSize, or secrets.database) fails the render while bcce-cms is
+  # enabled.
+  # A chart-level elasticsearch key set here (host, port, schema, searchType, username,
+  # password, keystore, keystorePassword, type or opensearchSslHostVerification) fails the
+  # render while bcce-cms is enabled: the search connection is set in global.search (see
+  # documentation/search.md).
+
+  # Service configuration
+  service:
+    type: ClusterIP
+    port: 6070
+    targetPort: 6070
+    # External access configuration (NodePort exposure)
+    externalAccess:
+      enabled: false
+      # NodePort for external access (only used if enabled: true)
+      nodePort: 30001
+
+  # ForesightREST configuration
+  # CMS calls fsrest for PMP's Self-Validation Tool
+  cms:
+    fsRest:
+      baseUrl: ""
+
+# ============================================================================
+# BCCE Admin Server (BCCE-AS) - Frontend
+# ============================================================================
+# Core application server and web frontend for BCCE
+# SERVICE GROUP: Configuration Services
+# ----------------------------------------------------------------------------
+bcce-as:
+  # -- Install bcce-as (true) or leave it out (false). For any other value Helm installs bcce-as unless
+  # tags.configuration is the boolean false. See documentation/subcharts.md.
+  enabled: true
+
+  # Replica count
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: "bcce-as"
+    tag: ""                   # inherits global.imageTag unless pinned here
+
+  # Service configuration
+  service:
+    # blank => bcceCommon.serviceType picks per global.installMode (standalone=NodePort / cp=ClusterIP); an explicit value wins (BCCE-5671)
+    type: ""
+    # External access configuration (NodePort/LoadBalancer exposure)
+    externalAccess:
+      enabled: true
+      # NodePort for external access (only used if enabled: true)
+      nodePort: 30000
+  # SSL Configuration
+  ssl:
+    enabled: true
+
+# ============================================================================
+# RUNTIME SERVICES (Group 2) - Execution Layer
+# Services handling business transactions and runtime operations
+# These services require Configuration Services to be healthy before starting
+# ============================================================================
+
+# ============================================================================
+# BCCE Interior Server (BCCE-IS)
+# ============================================================================
+# Business transactions processing, routing, and transformation service
+# SERVICE GROUP: Runtime Services
+# ----------------------------------------------------------------------------
+bcce-is:
+  # -- Install bcce-is (true) or leave it out (false). For any other value Helm installs bcce-is unless tags.runtime is
+  # the boolean false. See documentation/subcharts.md.
+  enabled: false
+
+  # Replica count
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: "bcce-is"
+    tag: ""                   # inherits global.imageTag unless pinned here
+
+  # The database connection is set in global.database, the same one bcce-cms uses (in cp
+  # the Database Resource supplies the url and driver, and the credential unless
+  # global.database.existingSecret names a Secret); see documentation/database.md. A
+  # retired database key set here (database.url, .driver, .username, .password, .profile,
+  # .showSql or .hikariPoolSize, or secrets.database) fails the render while bcce-is is
+  # enabled.
+
+  # ForesightREST configuration
+  fsRest:
+    retry:
+      intervalDuration: "5000"
+      count: "3"
+    # baseUrl: Default format is http://{{ global.instanceName | default .Release.Name }}-fsrest.{{ namespace }}.svc.cluster.local:8080/ForesightREST
+    # Override only if you need a custom URL.
+    # CORRECTED (TCMCE-438): this said bcce-cms:6070/ForesightREST, which the template has
+    # not done since BCCE-6027. CMS does not serve /ForesightREST (403, unmapped) — fsrest
+    # does, on 8080. Same key and same default now on bcce-cms.cms.fsRest.baseUrl.
+    baseUrl: ""
+
+  # TAS (AuditSafe) configuration
+  tas:
+    # baseURL: Default format is http://{{ global.instanceName | default .Release.Name }}-bcce-cms.{{ namespace }}.svc.cluster.local:6070/cms/v1
+    # Override only if you need a custom URL
+    baseURL: ""
+  # NOTE: `javaOptions` (was here) was DELETED (BCCE-6131) -- it was never consumed by
+  # any template (the live key is `javaOpts`, singular, set on bcce-is's own values.yaml
+  # now). Carrying it forward is rejected at render time by
+  # bcceCommon.assertRemovedValues; see that guard's `javaOptions` entry for the full
+  # explanation. Set bcce-is.javaOpts (not this umbrella tier) to override.
+
+# ============================================================================
+# BCCE Gateway Server (BCCE-GS)
+# ============================================================================
+# Gateway endpoint for HTTP Service
+# SERVICE GROUP: Runtime Services
+# ----------------------------------------------------------------------------
+
+bcce-gs:
+  # -- Install bcce-gs (true) or leave it out (false). For any other value Helm installs bcce-gs unless tags.runtime is
+  # the boolean false. See documentation/subcharts.md.
+  enabled: false
+
+  # Replica count
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: "bcce-gs"
+    tag: ""                   # inherits global.imageTag unless pinned here
+
+  # Gateway configuration
+  gateway:
+    installation:
+      prefix: "AX.BCCE"
+      name: "BCCE-CONTAINER"
+    binding:
+      mgmtPort: 6700
+      ddtpPort: 12000
+    services: "HTTP:http"
+
+  # Service configuration
+  service:
+    # blank => bcceCommon.serviceType picks per global.installMode (standalone=NodePort / cp=ClusterIP); an explicit value wins (BCCE-5671)
+    type: ""
+    ports:
+      http: 6700
+      https: 6705
+      httpsCA: 6707
+    nodePorts:
+      http: 30003
+      https: 30004
+      httpsCA: 30005
+
+# ============================================================================
+# BCCE Poller Server (BCCE-PS)
+# ============================================================================
+# Poller for File/Email/FTP/SFTP
+# SERVICE GROUP: Runtime Services
+# ----------------------------------------------------------------------------
+bcce-ps:
+  # -- Install bcce-ps (true) or leave it out (false). For any other value Helm installs bcce-ps unless tags.runtime is
+  # the boolean false. See documentation/subcharts.md.
+  enabled: false
+
+  # Number of replica pods
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: "bcce-ps"
+    tag: ""                   # inherits global.imageTag unless pinned here
+
+  # The database connection is set in global.database, the same one bcce-cms uses (in cp
+  # the Database Resource supplies the url and driver, and the credential unless
+  # global.database.existingSecret names a Secret); see documentation/database.md. A
+  # retired database key set here (database.url, .driver, .username, .password, .profile,
+  # .showSql or .hikariPoolSize, or secrets.database) fails the render while bcce-ps is
+  # enabled.
+
+  # Poller Engines Configuration
+  # Controls EDI polling behavior across 10 poller engines
+  pollers:
+    # Master list of enabled poller engines
+    # Leave empty ("") to match the original k8s deployment behavior - application
+    # manages poller configuration internally. Explicitly set to override.
+    # Example: "inbound.email,inbound.file,outbound.file,inbound.ftp,internal.mdn,internal.scheduler,internal.resend,internal.hibernate,internal.credentials,internal.queue"
+    engines: ""
+
+    # Inbound Email Poller Configuration
+    inbound:
+      email:
+        instances: 1          # Number of parallel polling threads
+        refreshRate: 300      # Poll interval in milliseconds
+        weight: 10            # Thread allocation weight
+
+      # Inbound File Poller Configuration
+      file:
+        instances: 1
+        refreshRate: 300
+        weight: 10
+
+      # Inbound FTP Poller Configuration (REQUIRED for FTP support)
+      ftp:
+        instances: 1
+        refreshRate: 300
+        weight: 10
+        # Shared FTP storage mount path (REQUIRED)
+        shared: /mnt/ftp-shared
+
+    # Outbound File Poller Configuration
+    outbound:
+      file:
+        instances: 1
+        refreshRate: 300
+        weight: 10
+
+    # Internal Pollers Configuration
+    internal:
+      # Message Disposition Notification poller
+      mdn:
+        instances: ""
+        refreshRate: 300
+        weight: 10
+
+      # Scheduled task poller
+      scheduler:
+        instances: ""
+        refreshRate: 300
+        weight: 10
+
+      # Failed message resend poller
+      resend:
+        instances: ""
+        refreshRate: 300
+        weight: 10
+
+      # Database connection pool poller
+      hibernate:
+        instances: ""
+        refreshRate: 300
+        weight: 10
+
+      # Credential validation poller
+      credentials:
+        instances: ""
+        refreshRate: 300
+        weight: 10
+
+      # Internal message queue poller
+      queue:
+        instances: ""
+        refreshRate: 300
+        weight: 10
+
+  # bcce-ps has no storage block of its own: its store is `global.storage.*`
+  # (mode / data.hostPath.path / data.pvc.*), which the deployment mounts as data-primary
+  # at /mnt/bcce/data. The store is shared with bcce-is, so there is no per-service
+  # setting: bcce-ps.storage.* fails the render, and bcce-ps.volumes.storage fails it
+  # while bcce-ps is enabled.
+
+  # TAS (AuditSafe) configuration — served by bcce-cms since the 1.8.0 consolidation
+  tas:
+    # baseURL: Blank derives http://<cms-service>.{{ namespace }}.svc.cluster.local:6070/cms/v1,
+    # where <cms-service> is bcce-cms's own name: global.instanceName (or the release name)
+    # suffixed with -bcce-cms, except that the suffix is dropped when the base already
+    # contains it — the same rule bcce-cms names its Service by.
+    # Override only if you need a custom URL
+    baseURL: ""
+  # NOTE: `javaOptions` (was here) was DELETED (BCCE-6131) -- it was never consumed by
+  # any template (bcce-ps's own chart-level `env:` list independently hardcoded
+  # -Xmx2048m, which is why this dead key never mattered here the way its bcce-is twin
+  # did). The live key is `javaOpts`, singular, now set on bcce-ps's own values.yaml.
+  # Carrying this forward is rejected at render time by bcceCommon.assertRemovedValues.
+
+# ============================================================================
+# BCCE Config API Server (BCCE-CAS)
+# ============================================================================
+# REST API gateway for CAS configuration access
+# SERVICE GROUP: Optional Runtime Services (disabled by default)
+# ----------------------------------------------------------------------------
+bcce-cas:
+  # -- Install bcce-cas (true) or leave it out (false). For any other value Helm installs bcce-cas unless tags.runtime is
+  # the boolean false. See documentation/subcharts.md.
+  enabled: false
+
+  # Replica count
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: "bcce-cas"
+    tag: ""                   # inherits global.imageTag unless pinned here
+
+  # CAS application configuration
+  cas:
+    host: "bcce-cas"
+    port: 7070
+    cmsUrl: ""  # defaults to dynamic CMS FQDN if empty
+
+  # Service configuration
+  service:
+    # blank => bcceCommon.serviceType picks per global.installMode (standalone=NodePort / cp=ClusterIP); an explicit value wins (BCCE-5671)
+    type: ""
+    port: 7070
+    targetPort: 7070
+    externalAccess:
+      enabled: true
+      nodePort: 30020
+
+# ============================================================================
+# BCCE Partner Management Portal (BCCE-PMP)
+# ============================================================================
+# Web portal for partner self-service management
+# SERVICE GROUP: Optional Runtime Services (disabled by default)
+# Note: bcce-pmp uses independent versioning (1.2.0)
+# ----------------------------------------------------------------------------
+bcce-pmp:
+  # -- Install bcce-pmp (true) or leave it out (false). For any other value Helm installs bcce-pmp unless tags.runtime is
+  # the boolean false. See documentation/subcharts.md.
+  enabled: false
+
+  # Replica count
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: "bcce-pmp"
+    # -- bcce-pmp is versioned independently (1.2.x): set its own tag. If left empty it takes global.imageTag, which is the BCCE
+    # version and normally not a bcce-pmp tag.
+    tag: ""
+
+  # PMP application configuration
+  pmp:
+    host: "bcce-pmp"
+    port: 8290
+    cmsUrl: ""  # defaults to dynamic CMS FQDN if empty
+    recaptcha:
+      enabled: false
+      siteKey: ""
+
+  # SSL configuration (optional)
+  ssl:
+    enabled: false
+
+  # Service configuration
+  service:
+    # blank => bcceCommon.serviceType picks per global.installMode (standalone=NodePort / cp=ClusterIP); an explicit value wins (BCCE-5671)
+    type: ""
+    port: 8290
+    targetPort: 8290
+    externalAccess:
+      enabled: true
+      nodePort: 30030
+
+# ============================================================================
+# ForesightREST API Service (FSREST)
+# ============================================================================
+# EDI validation/translation REST API service
+# SERVICE GROUP: Optional Runtime Services (disabled by default, EDI-only)
+# Note: fsrest uses independent versioning (1.2.0)
+# ----------------------------------------------------------------------------
+fsrest:
+  # -- Install fsrest (true) or leave it out (false); fsrest serves EDI workloads only. Any other value fails fsrest's
+  # values schema, unless tags.runtime is the boolean false, which leaves fsrest out. See documentation/subcharts.md.
+  enabled: false
+
+  # Replica count
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: "fsrest"
+    tag: "1.2.0"  # fsrest image version (independent of core BCCE 1.8.0 versioning)
+
+  # CMS service coordinates — callback URLs are derived from these
+  cms:
+    serviceName: "bcce-cms"
+    port: 6070
+
+  # Service configuration
+  service:
+    type: ClusterIP
+    port: 8080
+    targetPort: 8080
+    externalAccess:
+      enabled: false
+      nodePort: 30100
+
+  # EDI data store — the store bcce-is mounts as data-secondary, shared with bcce-is in
+  # the hostPath and pvc modes (hostPath resolves from global.storage.edi.hostPath.path,
+  # pvc from global.storage.edi.pvc.*); in emptyDir mode each pod has its own. fsrest
+  # mounts it at the fixed /mnt/bcce/fsrest-data, the same path as bcce-is, and creates
+  # no PersistentVolumeClaim: bcce-is owns the shared EDI claim. fsrest has no storage
+  # block: fsrest.storage.* fails the render, set here or in the subchart. Use
+  # global.storage.* above.
+
+# ============================================================================
+# UMBRELLA OBJECT LABELS -- top-level `labels` (no default; documented here as a comment)
+# ============================================================================
+# Labels for the umbrella's own objects only: the shared database ConfigMap and Secret,
+# the search ConfigMap, the licence, registry and gs-token Secrets, and in cp the two OIDC
+# client-registration Jobs. On a shared key they win over global.labels, and the same
+# chart-owned keys are refused. Set them at the top level, outside `global`:
+#
+#   labels:
+#     example.com/team: payments
+#
+# See documentation/labels.md.
+
+# ============================================================================
+# UMBRELLA CHART METADATA
+# Information about the umbrella chart deployment
+# ============================================================================
+metadata:
+  # -- Deployment notes text, rendered into the Helm install notes.
+  notes: |
+    TIBCO BusinessConnect Container Edition has been deployed.
+
+    This is an umbrella deployment managing multiple BCCE services.
+
+    Enabled services:
+    {{- if .Values.bcce-ps.enabled }}
+    - bcce-ps (Protocol Service): EDI polling and routing
+    {{- end }}
+
+    To check the status of the deployment:
+      kubectl get all -n {{ .Values.global.namespace }}
+
+    For detailed logs:
+      kubectl logs -f deployment/<service-name> -n {{ .Values.global.namespace }}
+
+    For bcce-ps specific operations:
+      # Check poller status
+      kubectl get configmap bcce-ps-config -n bcce
+
+      # View poller logs
+      kubectl logs -f deployment/bcce-ps -n bcce
+
+      # Scale individual pollers
+      kubectl set env deployment/bcce-ps BCCE_POLLER_IB_FTP_INSTANCES=5 -n bcce
+
+# ============================================================================
+# OIDC CLIENT REGISTRATION (CP mode only) — templates/oauth2-client-jobs.yaml
+# ============================================================================
+# Registers an OIDC client with the CP IdM at provision time using the
+# short-lived IAT the orchestrator injects at global.cp.secrets.iat, and stores
+# the returned client_id/client_secret in a Secret the BCCE CMS consumes later.
+#
+# Renders ONLY when global.installMode == "cp" AND global.cp.secrets.iat is set;
+# standalone installs ignore this block. The DP service account
+# (global.cp.resources.serviceaccount.serviceAccountName) already has
+# secrets create/delete via dp-configure-namespace's bcce-role, so no extra
+# RBAC is created here.
+oauth2ClientRegistration:
+  # -- Register the OIDC client at provision time. Renders only on a Control Plane install with global.cp.secrets.iat set.
+  enabled: true
+
+  # -- fail-and-ignore: when true the job runs under /bin/sh, logs any error, and
+  # ALWAYS exits 0 so a registration failure never fails the BCCE release.
+  # REQUIRES the infra-oauth-client image to contain /bin/sh — leave false until
+  # confirmed. false = native entrypoint (blocking, identical to devhub/bw5).
+  ignoreFailure: false
+
+  # -- Only used when ignoreFailure=true: the binary/entrypoint name (on PATH) or an
+  # absolute path to it inside the image. Confirm against the image's ENTRYPOINT.
+  binaryPath: "infra-oauth-client"
+
+  # -- Secret holding client_id/client_secret. Blank => "<release>-oauth2-client-credentials".
+  # The CMS consumer must reference the SAME name.
+  outputSecretName: ""
+
+  image:
+    # -- Image of the OIDC client registration job.
+    name: infra-oauth-client
+    # -- Image tag of the registration job.
+    tag: "1007"
+    # -- Blank => global.imagePullPolicy, else IfNotPresent.
+    pullPolicy: ""
+
+  # -- Pod-level identity. The infra-oauth-client image runs as root by default, so
+  # a non-root UID MUST be set here — otherwise runAsNonRoot fails the container
+  # with CreateContainerConfigError ("image will run as root"). Mirrors the
+  # bw5/devhub provisioner pattern (UID/GID 1000).
+  # BCCE-6352: seccompProfile RuntimeDefault, as on the eight service workloads (S-25). PSA
+  # `restricted` requires it, and without it a namespace enforcing `restricted` refuses these
+  # hook Jobs' pods, so provisioning stops at the pre-install hook (measured on a CP data plane).
+  # Both Jobs in templates/oauth2-client-jobs.yaml read this block.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: "Always"
+    seccompProfile:
+      type: RuntimeDefault
+
+  # -- Container security context of the registration jobs.
+  securityContext:
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+
+  # -- BCCE-6352: always rendered on both Jobs (no longer gated on
+  # global.cp.enableResourceConstraints, which the CP never sets). Set to null to omit.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 50Mi
+    limits:
+      cpu: 100m
+      memory: 100Mi
+
+  # -- BCCE-6352: enable a startup probe on both Jobs only if a security policy is blocking
+  # you from deploying (e.g. a Kyverno require-pod-probes rule, which has no Job exemption);
+  # otherwise it is not recommended -- a run-to-completion Job has nothing for it to check.
+  # The kubelet probes only while the container runs, and a failed startup probe kills it.
+  # The infra-oauth-client image has NO shell and no coreutils (tag 1007: its only
+  # executable is /usr/operator/bin/oauth-client), so `touch`/`sh -c` probes cannot work;
+  # call the binary itself -- `--version` exits 0 with no network or cluster access.
+  startupProbe: {}
+  #  exec:
+  #    command:
+  #    - /usr/operator/bin/oauth-client
+  #    - --version
+  #  initialDelaySeconds: 5
+  #  periodSeconds: 5
+  #  failureThreshold: 5

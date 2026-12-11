@@ -1,0 +1,496 @@
+# ============================================================================
+# BCCE Admin Server (AS) Helm Chart Values
+# ============================================================================
+
+# ============================================================================
+# CHART-LEVEL OVERRIDES
+# ============================================================================
+# Override global values at the chart level for this specific deployment
+# Precedence: chart value > global value > default value
+
+# NOTE: chart-level `namespace` was REMOVED. All services in a BCCE instance must
+# share one namespace (cross-service URLs resolve siblings in the caller's own
+# namespace). Use umbrella global.namespace; setting it here now fails the render.
+
+# Chart-level external host override
+# If set, overrides global.externalHost for this chart only
+externalHost: ""
+
+# NOTE: chart-level `imagePullSecrets` was REMOVED (BCCE-6009).
+# It was read by NOTHING anywhere in the chart tree - declared in 8 subcharts, zero
+# consumers - so the comment above was never true. Use global.imagePullSecrets.
+
+# Chart-level labels
+# Merged with global.labels (chart labels win on collision)
+labels: {}
+
+# Chart-level annotations
+# Merged with global.annotations (chart annotations win on collision)
+annotations: {}
+
+# NOTE: chart-level `registryCredentials` was REMOVED (BCCE-6009, category G).
+# A BCCE instance pulls from ONE registry, so it needs ONE credential. The chart tier
+# created a near-duplicate dockerconfigjson Secret per service holding the same
+# password (measured: 6 charts with create=true -> 5 Secrets, vs 1 via global).
+# Use global.registryCredentials, or global.registryCredentials.existingSecret.
+
+# NOTE: chart-level `helperImages` was REMOVED (BCCE-6009, category G).
+# The helper utility is one shared image for the whole instance — no deployment needs
+# bcce-as to use a different one from its siblings — so it has a single tier:
+# global.helperImages.helperUtility.{registry,repository,tag}.
+# Removing the chart tier also removes the partial-override trap it carried: setting
+# only `registry` or only `repository` aborted the render, and setting only `tag`
+# emitted `image: <registry>/:<tag>` — an empty repository that passes YAML, schema
+# and lint, then fails at pull time.
+
+# ============================================================================
+# REPLICA COUNT
+# ============================================================================
+replicaCount: 1
+
+# ============================================================================
+# CONTAINER IMAGE CONFIGURATION
+# ============================================================================
+# Do not modify these settings unless you want a chart level overrides
+# It will default to the global values by default
+image:
+  # NOTE: chart-level `registry` was REMOVED (BCCE-6009, category G). Services,
+  # protocols, supplements and the helper utility all come from ONE registry ->
+  # global.imageRegistry. BCCE-6322 removed the per-artifact registry override along
+  # with the `image` key it rode on: an artifact is named by `repo` + `tag` and the
+  # chart prefixes the registry itself, in bcceCommon.artifactImage.
+
+  # Image repository (name without registry and tag)
+  # If registry is set, use just image name: bcce-as
+  # If registry is empty, use full path: <REGISTRY_HOST>:<REGISTRY_PORT>/bcce-as
+  repository: "bcce-as"
+  
+  # Image tag
+  # The version of BCCE that you would be installing
+  tag: ""  # MANDATORY: set a non-empty image tag (e.g. 1.6.1.004)
+
+  # NOTE: `pullPolicy` and `pullSecrets` were REMOVED here (BCCE-6009, category G).
+  #
+  # pullPolicy  -> use global.imagePullPolicy. Pull policy is a property of the
+  #   environment, not of this service; no deployment needs bcce-as to pull
+  #   differently from its siblings. The chart tier was also non-empty, which made
+  #   global.imagePullPolicy unreachable for every chart that shipped one.
+  #
+  # pullSecrets -> use global.imagePullSecrets. The chart tier did not merge with the
+  #   global list, it REPLACED it — and silently discarded the Secret that
+  #   registryCredentials.create had just generated.
+
+# ============================================================================
+# INIT CONTAINERS CONFIGURATION
+# ============================================================================
+# Init containers run before the main application container
+# They are executed in the order listed below
+initContainers:
+  # BCCE-5156: waitForAus disabled — AS now waits for bcce-cms (which hosts auth).
+  # Key kept with enabled: false so existing values overrides that reference it don't error.
+  waitForAus:
+    enabled: false
+  
+  # Wait for bcce-cms to be ready
+  # Ensures CMS service is available before starting Admin Server
+  waitForCms:
+    enabled: true
+    port: 6070
+    healthPath: "/cms/v1/serverInfo/status"
+    retryInterval: 5
+    timeout: 300
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+  
+
+
+# ============================================================================
+# AS SERVICE CONFIGURATION
+# ============================================================================
+as:
+
+  # - `as.host`: application hostname
+  # - Hostname used by other services to contact the Admin Server inside the cluster.
+  # - Commonly used to build internal URLs (e.g., CMS/TAS callbacks) and exported
+  #   into the pod as the `AS_HOST` environment variable via the chart ConfigMap.
+  # - Typically set to a DNS-style name (for example: bcce-as or my-as.local).
+  host: "bcce-as"
+  
+  # - `as.port`: application listen port (container)
+  # - Port the Admin Server listens on inside the container.
+  # - Exported into the pod as the `AS_PORT` environment variable (via the chart ConfigMap).
+  # - This value is used as the container's `containerPort` in the Deployment.
+  # - For correct Kubernetes Service routing, keep `service.targetPort` aligned
+  #   with this value (or set `service.targetPort` to the same value as `as.port`).
+  port: 8280
+  
+  # cmsUrl: Default format is http://{{ global.instanceName | default .Release.Name }}-bcce-cms.{{ namespace }}.svc.cluster.local:6070/cms/v1
+  # Override only if you need a custom URL
+  cmsUrl: ""
+  
+
+# ============================================================================
+# SSL CONFIGURATION
+# ============================================================================
+ssl:
+  enabled: true
+  certificate:
+    # Use existing secret or create new one
+    existingSecret: ""
+    # Secret name for SSL certificate
+    secretName: "bcce-as-certificate"
+    # Secret key for certificate file
+    key: "certificate.pem"
+    # Mount path for certificate
+    mountPath: "/usr/bcce-as/certificate"
+    # File path for certificate (used with --set-file)
+    # When using --set-file, this value contains the file CONTENTS (not the path)
+    # Example: --set-file ssl.certificate.filePath=/path/to/cert.pem
+    # If empty, falls back to config/certificate.pem from chart package
+    filePath: ""
+  privateKey:
+    # Use existing secret or create new one
+    existingSecret: ""
+    # Secret name for SSL private key
+    secretName: "bcce-as-private-key"
+    # Secret key for private key file
+    key: "private_key.pem"
+    # Mount path for private key
+    mountPath: "/usr/bcce-as/private-key"
+    # File path for private key (used with --set-file)
+    # When using --set-file, this value contains the file CONTENTS (not the path)
+    # Example: --set-file ssl.privateKey.filePath=/path/to/key.pem
+    # If empty, falls back to config/private_key.pem from chart package
+    filePath: ""
+    # Passphrase for an ENCRYPTED private key. Leave empty (default) for an
+    # unencrypted key -- an empty/absent passphrase is a no-op against an
+    # unencrypted key (measured: Node/OpenSSL ignore it silently either way).
+    # Stored as a second data key in the SAME Secret as the private key
+    # (see secret-private-key.yaml), never as a plaintext PodSpec value.
+    # NOTE: takes effect in standalone mode only -- CP mode hard-fails any
+    # web-UI subchart with ssl.enabled=true (BCCE-5946/5955, TLS terminates
+    # at the ingress). Setting this together with existingSecret, or while
+    # ssl.enabled is false, fails the render rather than discarding it.
+    passphrase: ""
+    # Data key name for the passphrase inside that Secret.
+    passphraseKey: "passphrase"
+
+# ============================================================================
+# SERVICE CONFIGURATION
+# ============================================================================
+service:
+  # blank => bcceCommon.serviceType picks per global.installMode (standalone=NodePort / cp=ClusterIP); an explicit value wins (BCCE-5671)
+  type: ""
+  port: 8280
+  targetPort: 8280
+  annotations: {}
+  # External access configuration (NodePort/LoadBalancer exposure)
+  externalAccess:
+    enabled: true
+    # External host/IP for accessing the service (NodePort/LoadBalancer)
+    # If not set, falls back to global.externalHost
+    host: ""
+    # NodePort for external access (only used if enabled: true)
+    nodePort: 30000
+
+# ============================================================================
+# WEB UI INGRESS  (CP mode only) — BCCE-5757 / BCCE-5872
+# ============================================================================
+# bcce-as is a browser-facing Angular SPA served at a host root. In CP mode it is
+# exposed on the DP's own nginx ingress under the shared-host + instance-subpath
+# model:
+#   host = <global.cp.resources.ingress.fqdn> (verbatim, shared across instances)
+#   path = <prefix>/<instance>/as   (prefix = global.cp.capability.pathPrefix,
+#          fully configurable; wizard default /tibco/bcce/<dp_id>, falling back to
+#          global.cp.resources.ingress.basePath then /tibco/bcce)
+# The SPA's <base href> is rewritten to that subpath (see deployment.yaml) so
+# assets/routes resolve. Delegates to the shared bcceCommon.capabilityIngress helper.
+# Rendered ONLY when global.installMode == cp AND ingress.enabled != false;
+# standalone installs render no ingress (existing NodePort behaviour is unchanged).
+ingress:
+  # CP-mode default: AUTO-ENABLED (rendered only when installMode=cp; set false to opt out).
+  enabled: true
+  # Path segment under <prefix>/<instance>/  → <prefix>/<instance>/as
+  pathSegment: as
+  # Angular SPA served at host-root internally → rewrite /$1 + base-href injection (see deployment.yaml).
+  rewriteMode: spa
+  # nginx proxy buffer (large SSO/cookie headers under the subpath).
+  proxyBufferSize: "16k"
+  # Max upload/request body size (nginx client_max_body_size). Raises nginx's
+  # 1m default so large config/cert imports through the ingress don't hit HTTP 413.
+  proxyBodySize: "200m"
+  # Extra annotations merged onto the generated Ingress (optional).
+  annotations: {}
+
+# ============================================================================
+# HEALTH CHECK CONFIGURATION
+# ============================================================================
+healthcheck:
+  startupProbe:
+    enabled: true
+    tcpSocket:
+      port: 8280
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 30
+    successThreshold: 1
+  readinessProbe:
+    enabled: true
+    tcpSocket:
+      port: 8280
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+  livenessProbe:
+    enabled: true
+    tcpSocket:
+      port: 8280
+    initialDelaySeconds: 60
+    periodSeconds: 60
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+
+# ============================================================================
+# RESOURCES
+# ============================================================================
+# Resource requests and limits for the main application container.
+# - 'requests' is what Kubernetes reserves for scheduling (baseline).
+# - 'limits' caps the container at runtime to prevent resource hogging.
+# Adjust according to your workload and node sizes.
+#
+# To override at install-time:
+# - Helm CLI (example): --set bcce-as.resources.requests.cpu=500m
+# - Or set a profile in your custom-values.yaml and pass with -f
+#
+# Note: Init containers should use their own resource blocks if they
+# need different resource profiles (see initContainers.checkDbConnectivity.resources).
+#
+# Recommended starting defaults are provided below; tune by monitoring CPU/memory.
+#
+# Quick tuning tips:
+# - If pods are Pending, increase requests or check node capacity.
+# - If pods are OOMKilled, increase memory limits.
+# - If CPU throttling occurs, increase CPU limits/requests.
+#
+# See also: `kubectl top pods` and your cluster monitoring for actual usage.
+resources:
+  limits:
+    cpu: 500m
+    memory: 2Gi
+  requests:
+    cpu: 500m
+    memory: 1Gi
+
+# ============================================================================
+# POD SECURITY CONTEXT
+# ============================================================================
+# Kubernetes `podSecurityContext` applies at the Pod level and controls
+# security attributes that are shared by all containers in the Pod. Use this
+# to set UID/GID defaults, file system group ownership and behavior that the
+# kernel enforces for all containers. These settings are applied by the
+# kubelet when the Pod is created.
+#
+# Common fields and guidance:
+# - `runAsUser`: the default UID for processes in all containers. Use this to
+#   avoid running as root (recommended for security). Example: 1000
+# - `runAsGroup`: the default GID for processes in all containers. Example: 2000
+# - `fsGroup`: controls the group ownership of mounted volumes. Files created
+#   by the container will be owned by this GID. Useful for shared volume access.
+# - `runAsNonRoot`: set to `true` to ensure containers do not run as UID 0.
+# - `fsGroupChangePolicy`: controls how the kubelet changes ownership on mounts
+#   (e.g., `Always`, `OnRootMismatch`). Use with care on large volumes.
+#
+# Notes:
+# - These values apply to all containers in the Pod. If a particular container
+#   needs a different UID/GID, configure `securityContext` on the specific
+#   container instead.
+# - Be careful changing `fsGroup` on large PVCs as it can cause long startup
+#   times while ownership is updated.
+#
+# BCCE-6027 (S-25): seccompProfile RuntimeDefault. It is set at POD level because
+# seccomp is one of the few securityContext fields a container genuinely inherits,
+# so one entry covers the app container and every init container. PSA `restricted`
+# requires it on every workload and it was set on none -- `seccompProfile` appeared
+# zero times in either render.
+#
+# Identity here is uid 1000, NOT the 1100 the Java services use: bcce-as is a Node
+# image and `node` is uid 1000 in it. That part is correct and stays.
+#
+# BCCE-6027 (P1-T18): fsGroup is 2000, not the legacy 3000. gid 3000 is defined by
+# NO image in the fleet -- `getent group 3000` in a built bcce-as returns nothing --
+# whereas AS/Dockerfile does `groupadd bcceGroup --gid 2000` + `usermod -g bcceGroup
+# node`, making 2000 the `node` account's PRIMARY gid and matching runAsGroup above.
+# S-4 swept the three store consumers and 2000 reached bcce-cms/bcce-cas later; this
+# chart and bcce-pmp were the two the sweep missed.
+#
+# This is no longer cosmetic. P1-T20 put `defaultMode: 0640` on every secret volume,
+# so the world bit is gone and the GROUP bit is what grants the process access to its
+# own secrets (the kubelet owns those files root:<fsGroup>). Under 3000 the process
+# reached them only via the SUPPLEMENTAL group the kubelet grafts on; under 2000 it
+# reaches them via its primary gid. Both work -- 2000 is the one that matches the
+# image. No migration: this pod mounts secrets and an emptyDir, no PVC.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 2000
+  fsGroup: 2000
+  seccompProfile:
+    type: RuntimeDefault
+
+# ============================================================================
+# CONTAINER SECURITY CONTEXT
+# ============================================================================
+# Kubernetes `securityContext` for containers controls process-level security
+# settings specific to each container. This block sets defaults for the main
+# application container (the `containers[*].securityContext` in the Deployment).
+#
+# Common fields and guidance:
+# - `allowPrivilegeEscalation`: when `false` prevents processes from gaining
+#    more privileges (recommended `false`).
+# - `readOnlyRootFilesystem`: when `true` makes the root filesystem read-only
+#    which improves security; set to `false` only if the app needs to write to
+#    the container filesystem.
+# - `capabilities`: drop Linux capabilities you don't need (drop `ALL` then
+#    add back specific ones only if required). Avoid granting `CAP_NET_RAW` unless
+#    required.
+# - `runAsNonRoot` and `runAsUser`: ensure the container runs as a non-root UID.
+#
+# Notes:
+# - `podSecurityContext` is applied before `securityContext` and container-level
+#   `securityContext` can override pod defaults for that specific container.
+# - When using `readOnlyRootFilesystem: true` you may need to provide writable
+#   `emptyDir` or PVC mounts for application state or temp directories.
+# - Test security changes in a controlled environment to verify behavior.
+# - BCCE-6375: AS runs read-only. The Deployment mounts emptyDirs at the only
+#   paths it writes (measured): /usr/bcce-as/logs (server.log), /home/node/.npm
+#   (npm's own logs) and /tmp (Node's compile cache). The SPA base href is set by
+#   the AS server in memory, so nothing is written into views/ any more.
+#
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: true
+
+# ============================================================================
+# SERVICE ACCOUNT
+# ============================================================================
+serviceAccount:
+  # Specifies whether a service account should be created
+  create: true
+  # Annotations to add to the service account
+  annotations: {}
+  # The name of the service account to use.
+  # If not set and create is true, a name is generated using the fullname template
+  name: ""
+
+# ============================================================================
+# RBAC CONFIGURATION
+# ============================================================================
+rbac:
+  # Create RBAC resources (Role and RoleBinding)
+  create: true
+  # Role rules for least privilege access
+  rules:
+    # Allow reading ConfigMaps for application configuration
+    configmaps: true
+    # Allow reading Secrets for sensitive configuration (SSL, log4j2)
+    secrets: true
+    # Allow reading pod information
+    pods: true
+    # Allow reading services for service discovery
+    services: true
+
+# ============================================================================
+# TIMEZONE CONFIGURATION
+# ============================================================================
+# Set this to a valid TZ name (e.g. "UTC", "America/Los_Angeles").
+# Behavior:
+# - Per-chart `timezone` takes precedence. When empty, `global.timezone`
+#   (umbrella) is used as a fallback.
+# - When an effective timezone exists, this chart adds a `TZ` env var to the
+#   Pod (templates/deployment.yaml, via bcceCommon.effectiveTimezone).
+# - BCCE-6131 correction: this comment used to also describe a `JAVA_OPTS`
+#   append/create behavior copied from the JVM charts (is/gs/ps/cms/cas). That
+#   never applied here and applies even less now: bcce-as is a Node
+#   application (no `java` binary in the image), its `env:` list is rendered
+#   by a plain `range` loop (templates/deployment.yaml), NOT by the shared
+#   bcceCommon.renderEnvWithJavaTZ helper the JVM charts use, and this ticket
+#   deleted this chart's `JAVA_OPTS` entry outright (it was dead -- see `env`
+#   below) rather than converting it. There is no `-Duser.timezone` flag to
+#   append for a Node runtime, and none is added. For Node heap sizing, set
+#   `NODE_OPTIONS` in `env` below (e.g. `--max-old-space-size=<MiB>`); it has
+#   no interaction with `timezone` at all.
+# Examples:
+# - Use umbrella global: `--set global.timezone=UTC`
+# - Per-chart override: `--set bcce-as.timezone=America/Los_Angeles`
+timezone: ""
+
+# ============================================================================
+# LOGGING CONFIGURATION
+# ============================================================================
+# BCCE-4941 (R1/R2): per-service log-level overrides. Empty string = inherit
+# global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over
+# the global switch. frameworkLevel is declared for shape consistency with the other
+# seven services but is a documented no-op here -- bcce-as has no framework loggers (AC4).
+logging:
+  rootLevel: ""        # effective default: INFO
+  frameworkLevel: ""   # no-op on bcce-as
+
+# ============================================================================
+# SECRETS CONFIGURATION
+# ============================================================================
+secrets:
+  # Log4j2 configuration secret
+  log4j2:
+    # Use existing secret or create new one
+    existingSecret: ""
+    # Secret name
+    name: "bcce-as-common-log4j2-json"
+    # Secret key for log4j2.json
+    key: "log4j2.json"
+    # Mount path
+    mountPath: "/usr/bcce-as/log4j"
+    # BCCE-4941 (R6): chart-relative path, OR (via --set-file) literal file content;
+    # "" = ship the bundled default asset.
+    configFile: ""
+
+# ============================================================================
+# VOLUME MOUNTS
+# ============================================================================
+# BCCE-4941 (R7.1/R7.2): the bcce-log4j entry that used to be this list's sole default is
+# REMOVED -- deployment.yaml now renders it unconditionally, ahead of this (now genuinely
+# empty) operator-extensible list, deriving its path from secrets.log4j2.mountPath/.key
+# instead of a hardcoded literal that only agreed with it by coincidence. DECLARED
+# BREAKING CHANGE (R7.2/K4a): if your values file overrides this list, remove any
+# `bcce-log4j` entry you retyped into it -- a duplicate mountPath is hard-rejected by the
+# API server at `helm upgrade` (`must be unique`).
+volumeMounts: []
+
+# ============================================================================
+# ENVIRONMENT VARIABLES
+# ============================================================================
+# BCCE-4941 (R7.1/R7.2): the log4j2_configurationFile literal that used to be this list's
+# first entry is REMOVED -- deployment.yaml now renders it unconditionally, ahead of this
+# (now genuinely NODE_OPTIONS-only) list, deriving its path from
+# secrets.log4j2.mountPath/.key. DECLARED BREAKING CHANGE (R7.2/K4a): if your values file
+# overrides this list, remove any `log4j2_configurationFile` entry you retyped into it --
+# a duplicate env name is accepted but the API server warns it "may be dropped".
+env:
+  # BCCE-6131: JAVA_OPTS deleted outright, not migrated -- bcce-as is a Node
+  # application (no `java` binary in the image), so this entry never reached a
+  # JVM and never will. NODE_OPTIONS is the correct equivalent for a Node
+  # runtime: --max-old-space-size reads as roughly 1.5GiB of v8 old-space
+  # budget under this chart's 2Gi container memory limit.
+  - name: NODE_OPTIONS
+    value: "--max-old-space-size=1536"

@@ -1,0 +1,69 @@
+TIBCO BCCE - Community Manager Server has been deployed!
+
+Release Name: {{ .Release.Name }}
+Namespace: {{ include "bcce-cms.namespace" . }}
+
+Service Details:
+  Name: {{ include "bcce-cms.fullname" . }}
+  Type: {{ .Values.service.type }}
+  Port: {{ .Values.service.port }}
+  {{- if .Values.service.externalAccess.enabled }}
+  External Access:
+    Host: {{ include "bcceCommon.externalHost" . }}
+    NodePort: {{ .Values.service.externalAccess.nodePort }}
+  {{- end }}
+  
+{{- if .Values.service.externalAccess.enabled }}
+External Access Configuration:
+  To enable external access to bcce-cms:
+    helm upgrade {{ .Release.Name }} bcce/bcce-cms --set service.externalAccess.enabled=true --set service.externalAccess.host=<external-ip>
+  
+  Once deployed, access the service at:
+    http://{{ include "bcceCommon.externalHost" . }}:{{ .Values.service.externalAccess.nodePort }}
+{{- end }}
+
+Configuration:
+{{- /* BCCE-6029: there is no inline database.url in EITHER mode now — bcceCommon.db.url
+       resolves it from whichever source the mode selects. Only Database Type stays gated:
+       db.persistenceType is a cp-only DBCONFIG field. The standalone arm used to print a
+       hardcoded "mysql" regardless of the actual database; that line is gone, not ported. */}}
+{{- if eq (include "bcceCommon.installMode" .) "cp" }}
+  Database Type: {{ include "bcceCommon.db.persistenceType" . }}
+{{- end }}
+  Database URL: {{ include "bcceCommon.db.url" . }}
+{{- if eq (include "bcceCommon.search.isRdbms" .) "true" }}
+  Transaction Store: rdbms (BC_TRANSACTIONS/BC_MESSAGES via the database above; no search engine)
+{{- else }}
+  Search Engine: {{ include "bcceCommon.search.searchType" . }} @ {{ include "bcceCommon.search.host" . }}:{{ include "bcceCommon.search.port" . }}
+{{- end }}
+{{- if and (ne (include "bcceCommon.installMode" .) "cp") (eq (include "bcce-cms.searchMtlsEnabled" .) "false") (or (include "bcce-cms.searchMtlsClientPrivateKeySecretKey" .) (include "bcce-cms.searchMtlsClientCertSecretKey" .)) }}
+  WARNING: client-certificate material is configured (reference or create mode) but
+  global.search.mtlsEnabled is false (or unset) — that material is NOT being used. The search
+  connection is plain TLS, not mutual TLS. Set mtlsEnabled: true to use it, or remove the
+  material to avoid confusion. (This same condition is also recorded as the
+  bcce.tibco.com/search-mtls-material-unused annotation on this release's ConfigMap, which,
+  unlike this NOTES.txt block, is visible to `helm template`/GitOps renders — BCCE-6147.)
+{{- end }}
+
+Init Containers:
+{{- if .Values.initContainers.checkDbConnectivity.enabled }}
+  - Database connectivity check enabled
+{{- end }}
+
+Troubleshooting:
+  kubectl get pods -l app.kubernetes.io/name={{ include "bcce-cms.name" . }} -n {{ include "bcce-cms.namespace" . }}
+  kubectl describe pod -l app.kubernetes.io/name={{ include "bcce-cms.name" . }} -n {{ include "bcce-cms.namespace" . }}
+
+To access the service:
+{{- if eq .Values.service.type "NodePort" }}
+  export NODE_IP=$(kubectl get nodes --namespace {{ include "bcce-cms.namespace" . }} -o jsonpath="{.items[0].status.addresses[0].address}")
+  echo "Visit http://$NODE_IP:{{ .Values.service.nodePort }}"
+{{- else if eq .Values.service.type "LoadBalancer" }}
+  export SERVICE_IP=$(kubectl get svc --namespace {{ include "bcce-cms.namespace" . }} {{ include "bcce-cms.fullname" . }} -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+  echo "Visit http://$SERVICE_IP:{{ .Values.service.port }}"
+{{- else }}
+  kubectl port-forward svc/{{ include "bcce-cms.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }} --namespace {{ include "bcce-cms.namespace" . }}
+  echo "Visit http://127.0.0.1:{{ .Values.service.port }}"
+{{- end }}
+
+For more information about BCCE, visit: https://docs.tibco.com/

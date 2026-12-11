@@ -1,0 +1,945 @@
+{{- include "bcceCommon.assertRemovedValues" . -}}
+{{- /* BCCE-6027: image.tag guard moved to bcceCommon.imageTag (accepts global.imageTag too). */ -}}
+{{- /*
+  BCCE-6029: ONE database guard, no longer inverted by installMode. Both modes
+  route the connection through bcceCommon.db.*, so both are checked by the same
+  call — cp validates the injected DBCONFIG, standalone validates
+  global.database.{url,driver,username,password}. The four per-chart `required`
+  calls this replaces went with the chart-level database.* tier; a values file
+  still carrying one of those keys gets a named error from
+  bcceCommon.assertRemovedValues (line 1) rather than silence.
+
+  Still a template guard rather than a schema `required` (D13): JSON Schema
+  cannot branch on installMode, and in cp mode the operator supplies nothing at
+  all — the orchestrator does.
+*/ -}}
+{{- include "bcceCommon.db.assertComplete" . -}}
+{{- /* Resolve storage settings */ -}}
+{{- $storage := include "bcceCommon.resolvedStorage" . | fromYaml }}
+{{- /*
+  Effective protocol/supplements lists: a non-empty per-service .Values list
+  overrides; otherwise inherit the umbrella's global.protocols/global.supplements
+  (configure once at the global level). Empty on both => nothing mounted.
+*/ -}}
+{{- $global := .Values.global | default dict -}}
+{{- $protocols := .Values.protocols | default $global.protocols | default list -}}
+{{- $supplements := .Values.supplements | default $global.supplements | default list -}}
+{{- /* BCCE-5896: one args dict per artifact kind — the helpers split so protocols and
+     supplements can be delivered independently. Emit the protocol include BEFORE its supplement
+     twin at every call site below; that ordering is what keeps the rendered output byte-identical
+     to the pre-split chart for every configuration that does not use artifactManager. */ -}}
+{{- $protocolArgs := dict "ctx" . "protocols" $protocols -}}
+{{- $supplementArgs := dict "ctx" . "supplements" $supplements -}}
+{{- /* BCCE-6375: ONE gate for the main container's read-only root filesystem and the emptyDirs
+     that make it workable -- the securityContext, the volumeMounts and the volumes below all read
+     this, so the three can never disagree. cp mode only: a standalone image is built by the vendor
+     build-images.sh with its EDI guideline files baked into config/, which an emptyDir would hide.
+     The cp image ships only bin/, lib/ and scripts/. */ -}}
+{{- $readOnlyRoot := eq (include "bcceCommon.installMode" .) "cp" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bcce-is.fullname" . }}
+  namespace: {{ include "bcce-is.namespace" . }}
+  labels:
+    {{- include "bcce-is.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  {{- /*
+    BCCE-5717: RollingUpdate with maxSurge 0. This REPLACES the BCCE-6027 (P2-T1 / S-21,
+    D6-B1) `Recreate` that stood here, whose premise has since been retired.
+
+    BCCE-6027's argument was that a rolling update can run the old and new pod concurrently,
+    and two bcce-is pods on the shared `data` store is a race the cross-pod handoff cannot
+    tolerate. BCCE-6092 / S3 then RESCOPED bcceCommon.assertSingleReplica from three charts
+    to one: bcce-is and fsrest are no longer subject to it, because scaling those two is
+    exactly what the multi-node ReadWriteMany profile exists to enable. If two bcce-is pods
+    may coexist BY CONFIGURATION, preventing them from coexisting for ~20 s during an update
+    protects nothing a steady-state replicaCount: 2 does not already permit -- while costing
+    a FULL OUTAGE on every restart, every scale and every config update. This ticket adds a
+    restart button, so that outage stops being occasional.
+
+    maxSurge: 0 IS NOT OPTIONAL, and it is why this is not a bare `type: RollingUpdate`. The
+    default maxSurge 25% rounds UP to 1 at replicaCount: 1, so a default rolling update
+    surges to two pods. Under the single-node ReadWriteOnce profile the claim pins both to
+    one node where both can mount it -- re-opening precisely the concurrent-writer window
+    BCCE-6027 closed, on the profile where it was never argued to be safe. maxSurge: 0 makes
+    it impossible for a rollout to create MORE concurrent writers than the operator
+    configured, which is the concern BCCE-6027 actually named.
+
+    CONSEQUENCE AT THE SHIPPED DEFAULT, stated so it is not mistaken for a regression: at
+    replicaCount: 1 this behaves identically to Recreate -- terminate, then create -- so
+    there is still a brief outage for this service on restart. The change only diverges from
+    the old behaviour once the operator scales, which is when it is wanted.
+  */}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "bcce-is.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bcce-is.selectorLabels" . | nindent 8 }}
+        {{- include "bcceCommon.podLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "bcce-is.checksumConfig" . }}
+        checksum/secret-log4j2: {{ include "bcce-is.checksumSecretLog4j2" . }}
+        checksum/secret-customized: {{ include "bcce-is.checksumSecretCustomized" . }}
+        checksum/secret-encryption-key: {{ include "bcce-is.checksumSecretEncryptionKey" . }}
+        checksum/secret-license: {{ include "bcce-is.checksumSecretLicense" . }}
+        {{- /* BCCE-5972: rolls the pod when only the fluent-bit config body changes — fluent-bit
+               does not watch its config file, so without this a ConfigMap-only upgrade would
+               leave the sidecar serving the old config. Gated with the sidecar, so the gate-off
+               render is untouched. */}}
+        {{- if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}
+        checksum/configmap-fluentbit: {{ include "bcce-is.checksumConfigMapFluentbit" . }}
+        {{- end }}
+        {{- include "bcce-is.annotations" . | nindent 8 }}
+        {{- with (include "bcceCommon.restartAnnotation" .) }}{{- . | nindent 8 }}{{- end }}
+    spec:
+      serviceAccountName: {{ include "bcce-is.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- /*
+        BCCE-6027 (P1-T12 / S-3, S-4): storage preflight, THREE stores, THREE containers,
+        and the split is structural rather than tidy. REQUIRE_SUBDIRS is one flat list in
+        the checker's env, so a single container covering all three paths would apply the
+        EDI store's six sub-directories to the data store and to the licence cache -- which
+        is how license-cache ends up re-created underneath a shared store, the exact
+        colocation P1-T11 / S-24 just removed. One store per container makes that
+        unrepresentable and makes the separation visible in the render.
+
+        The three are genuinely different: data-primary and data-secondary follow
+        $storage.mode (hostPath or pvc), while license-cache is a chart-owned emptyDir in
+        BOTH modes -- and on an emptyDir fsGroup DOES apply, the opposite of hostPath. The
+        checker is told which, so its remediation advice is right for the volume in front
+        of it instead of generically wrong.
+        (data-secondary follows $storage.edi.mode, which is emptyDir when the EDI store is switched off.)
+
+        It runs before the DB checks: a permission defect is deterministic and will not
+        resolve itself, so diagnosing it before a check that can wait 300s on the network
+        costs nothing and saves the operator that wait. (It is no longer the FIRST container,
+        as a prior revision of this comment said — BCCE-6323 put artifact delivery ahead of
+        it, because the DB probes read their JDBC driver out of that mount. The two are
+        independent, so only the ordinal moved.)
+
+        The `initContainers:` key is emitted when EITHER the preflight or the existing
+        block is on. Keying it off .Values.initContainers.enabled alone would let that one
+        switch silently disable a fail-closed check.
+      */}}
+      {{- $preflight := include "bcceCommon.storagePreflightContainers" (dict "ctx" . "stores" (list
+            (dict "name" "data" "mode" $storage.mode "path" "/mnt/bcce/data"
+                  "volumeName" "data-primary" "accessModes" $storage.pvc.accessModes
+                  "claimName" $storage.pvc.claimName)
+            (dict "name" "edi" "mode" $storage.edi.mode "path" "/mnt/bcce/fsrest-data"
+                  "volumeName" "data-secondary" "accessModes" $storage.edi.accessModes
+                  "claimName" $storage.edi.claimName
+                  "subdirs" (include "bcceCommon.ediSubdirs" . | fromYamlArray)
+                  "createMissing" true)
+            (dict "name" "license-cache" "mode" "emptyDir" "path" "/mnt/bcce/license-cache"
+                  "volumeName" "license-cache"))) }}
+      {{- /*
+        BCCE-6142 — builds the augmented cacerts that everything downstream verifies the
+        database server certificate against. It joins the `initContainers:` gate for the
+        same reason $preflight does: .Values.initContainers.enabled must not be able to
+        take a fail-closed check with it. Placed AHEAD of the DB probes below, because
+        those connect with the URL this chart rendered and at tier 3 (or any Oracle TLS,
+        BCCE-4742) that URL asks them to verify. Gated on bcceCommon.db.tlsVerify; else nothing.
+      */}}
+      {{- $dbTrustStore := include "bcceCommon.db.trustStoreInitContainer" . }}
+      {{- /*
+        BCCE-6323 (AC 8). ARTIFACT DELIVERY IS NOT A PREFLIGHT CHECK -- the main container mounts
+        what it delivers -- so it must not sit inside .Values.initContainers.enabled, exactly as
+        $preflight and $dbTrustStore already do not. With the block gated, setting that one switch
+        false left the emptyDir declared and mounted, the pod Ready, and NOTHING INSTALLED: silent,
+        and bcce-cms (which has no such gate) behaved differently from is/ps for the same values.
+
+        Moving the block out is necessary but NOT sufficient, and this is the part that is easy to
+        get half right: the OUTER gate below suppresses the whole `initContainers:` key, so with
+        enabled=false, preflight off and no DB truststore the delivery block would vanish with
+        it even though it is now "outside" the inner gate. Hence two more terms.
+
+        BOTH FAMILIES NEED A TERM. A supplements-only term passes a supplements test while the
+        protocols arm stays broken in precisely the same silent way -- measured: protocols
+        configured in initContainer mode with no supplements left the key absent and the
+        protocol-<id> volume declared and mounted. protocolDeliveryMode: initContainer is what the
+        CP catalog sets, so that shape is reachable, not hypothetical.
+
+        Each helper is included ONCE here and the variable is consumed at its own emission site
+        below -- supplements at the top of the list (the DB probes read their JDBC driver out of
+        that mount), protocols where the combined pair used to be.
+      */}}
+      {{- $supplementInit := include "bcceCommon.supplementInitContainers" $supplementArgs }}
+      {{- $protocolInit := include "bcceCommon.protocolInitContainers" $protocolArgs }}
+      {{- if or .Values.initContainers.enabled (ne (trim $preflight) "") (ne (trim $dbTrustStore) "")
+                (ne (trim $supplementInit) "") (ne (trim $protocolInit) "") }}
+      initContainers:
+        {{- /*
+          BCCE-6323: supplements FIRST. check-db-connectivity and check-db-schema below read
+          their JDBC driver out of this mount and the helper image no longer bundles one; init
+          containers run in order, so delivery emitted last could never be seen by them. Ahead
+          of $preflight and db-ca-truststore as well -- all three are independent and the
+          truststore container needs no driver, so this is free and expresses one rule:
+          deliver, then check. Empty in imageVolume mode (the payload is a volumes[].image
+          entry); real in initContainer and artifactManager, which is where CP lives.
+        */}}
+        {{- with (trim $supplementInit) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with $preflight }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with $dbTrustStore }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.initContainers.enabled }}
+        {{- if .Values.initContainers.checkDbConnectivity.enabled }}
+        # 1. Check database connectivity
+        # Ensures database is accessible before schema checks
+        - name: check-db-connectivity
+          image: {{ include "bcceCommon.helperUtilityImage" . }}
+          imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+          {{- /*
+            BCCE-5907, extended to both modes by BCCE-6029: the connection details
+            come from the umbrella's DB ConfigMap + Secret whatever the mode.
+            DatabaseChecker reads plain DATABASE_URL / DATABASE_USERNAME /
+            DATABASE_PASSWORD env (DatabaseChecker.java:30-32), which is exactly
+            what those two objects publish — so envFrom is a drop-in and needs no
+            image change. It also takes the password out of the Deployment spec,
+            where anyone with `get deployment` could read it; standalone gets that
+            for free now instead of inlining the credential here.
+          */}}
+          envFrom:
+            - configMapRef:
+                name: {{ include "bcceCommon.db.configMapName" . }}
+            - secretRef:
+                name: {{ include "bcceCommon.db.secretName" . }}
+          env:
+            - name: CHECK_TYPE
+              value: "database"
+            - name: CONNECTION_TIMEOUT
+              value: {{ .Values.initContainers.checkDbConnectivity.timeout | quote }}
+            - name: RETRY_COUNT
+              value: {{ .Values.initContainers.checkDbConnectivity.retries | quote }}
+            {{- /* BCCE-6323 (AC 5): the mode decides which remedy the no-driver diagnostic
+                   prints. Read from the EXISTING bcceCommon.installMode -- no new define, so
+                   the G1 contract and its floor are untouched. */}}
+            - name: BCCE_INSTALL_MODE
+              value: {{ include "bcceCommon.installMode" . | quote }}
+            {{- /* BCCE-6142: the probe uses the SAME URL as the app, so when tlsVerify is on it must
+                   verify against the SAME truststore -- see bcceCommon.db.trustStoreProbeEnv. */}}
+            {{- with (include "bcceCommon.db.trustStoreProbeEnv" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.initContainers.checkDbConnectivity.resources | nindent 12 }}
+          {{- /* BCCE-6323: truststore mount + supplement mounts, joined -- the key is emitted
+                 when EITHER is non-empty. It used to be emitted only under the truststore
+                 `with`, so a tier-1/tier-2 probe had no volumeMounts at all and could not see
+                 the driver bundle. bcceCommon.supplementVolumeMounts already emits readOnly:
+                 true and the right subPath per mode, which is what a probe needs. */}}
+          {{- $probeMounts := include "bcceCommon.joinBlocks" (list
+                (trim (include "bcceCommon.db.trustStoreVolumeMount" .))
+                (trim (include "bcceCommon.supplementVolumeMounts" $supplementArgs))) }}
+          {{- /* BCCE-6375: init-tmp at /tmp comes first and unconditionally -- the root filesystem
+                 is read-only, and bcce-helper-utility.sh unpacks the JDBC drivers into
+                 /tmp/bcce-drivers (BCCE_DRIVER_SCRATCH's default). */}}
+          volumeMounts:
+            - name: init-tmp
+              mountPath: /tmp
+          {{- with $probeMounts }}
+            {{- . | nindent 12 }}
+          {{- end }}
+          {{- /*
+            BCCE-6027 (P1-T19): hardening only, no identity. allowPrivilegeEscalation,
+            capabilities and readOnlyRootFilesystem are container-ONLY fields -- a pod
+            cannot express them and they are not inherited, so every container must
+            carry them explicitly or it simply does not have them. Identity is
+            deliberately absent: this pod is 1100/2000 and bcce-helper-utility is
+            1100:2000, so inheritance already yields the right uid and restating it
+            would only create a second place for the two to drift apart.
+          */}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+        {{- end }}
+        {{- if .Values.initContainers.checkDbSchema.enabled }}
+        # 2. Check database schema
+        # Ensures schema table exists before starting application
+        - name: check-db-schema
+          image: {{ include "bcceCommon.helperUtilityImage" . }}
+          imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+          {{- /* BCCE-5907: same envFrom wiring as check-db-connectivity above. */}}
+          envFrom:
+            - configMapRef:
+                name: {{ include "bcceCommon.db.configMapName" . }}
+            - secretRef:
+                name: {{ include "bcceCommon.db.secretName" . }}
+          {{- /*
+            BCCE-6323 -- THE ONE LAUNCH-FORM EDIT IN THIS CHART. The retry loop below calls
+            /app/bcce-helper-utility.sh, NOT `java -jar`, because `java -jar` ignores -cp and the
+            helper image no longer bundles a JDBC driver: that form would put the helper jar and
+            nothing else on the classpath. The wrapper globs /app/drivers and the mounted
+            supplement bundle, then execs `java -cp`; the `database` argument is unchanged.
+
+            This is the only explicit `command:` in the chart that performs a database check.
+            Every other helper container either inherits the image ENTRYPOINT -- which is now the
+            wrapper, so it is covered for free, including bcce-ps's own check-db-schema -- or runs
+            a check that needs no driver and deliberately keeps `java -jar`.
+
+            The wrapper's bundle extraction is idempotent per container, which matters HERE
+            specifically: this loop re-invokes it once per retry, up to timeout/retryInterval
+            (600/5 = 120) times.
+          */}}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              echo "Waiting for schema table to exist..."
+              TIMEOUT={{ .Values.initContainers.checkDbSchema.timeout }}
+              RETRY_INTERVAL={{ .Values.initContainers.checkDbSchema.retryInterval }}
+              ELAPSED=0
+              
+              while [ $ELAPSED -lt $TIMEOUT ]; do
+                echo "Checking if table exists (attempt at ${ELAPSED}s)..."
+                
+                if /app/bcce-helper-utility.sh database; then
+                  echo "✓ Schema table {{ .Values.initContainers.checkDbSchema.checkTable }} exists! Proceeding..."
+                  exit 0
+                fi
+                
+                echo "Schema table does not exist yet. Waiting ${RETRY_INTERVAL}s before retry..."
+                sleep $RETRY_INTERVAL
+                ELAPSED=$((ELAPSED + RETRY_INTERVAL))
+              done
+              
+              echo "ERROR: Timeout waiting for schema table after ${TIMEOUT}s"
+              exit 1
+          env:
+            - name: CHECK_TYPE
+              value: "database"
+            - name: CHECK_TABLE
+              value: {{ .Values.initContainers.checkDbSchema.checkTable | quote }}
+            {{- /* BCCE-6323 (AC 5): see check-db-connectivity above. */}}
+            - name: BCCE_INSTALL_MODE
+              value: {{ include "bcceCommon.installMode" . | quote }}
+            {{- /* BCCE-6142: same jar, same URL, same truststore requirement as the
+                   connectivity probe above. */}}
+            {{- with (include "bcceCommon.db.trustStoreProbeEnv" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.initContainers.checkDbSchema.resources | nindent 12 }}
+          {{- /* BCCE-6323: truststore + supplement mounts -- see check-db-connectivity above.
+                 This probe needs the driver just as much; it is the one that retries. */}}
+          {{- $probeMounts := include "bcceCommon.joinBlocks" (list
+                (trim (include "bcceCommon.db.trustStoreVolumeMount" .))
+                (trim (include "bcceCommon.supplementVolumeMounts" $supplementArgs))) }}
+          {{- /* BCCE-6375: init-tmp at /tmp comes first and unconditionally -- the root filesystem
+                 is read-only, and bcce-helper-utility.sh unpacks the JDBC drivers into
+                 /tmp/bcce-drivers (BCCE_DRIVER_SCRATCH's default). */}}
+          volumeMounts:
+            - name: init-tmp
+              mountPath: /tmp
+          {{- with $probeMounts }}
+            {{- . | nindent 12 }}
+          {{- end }}
+          {{- /* BCCE-6027 (P1-T19): hardening only, no identity -- see check-db-connectivity above. */}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+        {{- end }}
+        {{- if .Values.initContainers.extra }}
+        {{- range $i, $item := .Values.initContainers.extra }}
+        {{- if $item.enabled }}
+        # Extra: {{ $item.name }}
+        - name: {{ $item.name }}
+          image: {{ $item.image }}
+          {{- if $item.command }}
+          command: {{ toJson $item.command }}
+          {{- end }}
+          {{- if $item.args }}
+          args: {{ toJson $item.args }}
+          {{- end }}
+          {{- if $item.env }}
+          env:
+            {{- toYaml $item.env | nindent 12 }}
+          {{- end }}
+          {{- if $item.resources }}
+          resources:
+            {{- toYaml $item.resources | nindent 12 }}
+          {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- /* BCCE-6323: PROTOCOLS ONLY, and OUTSIDE the .Values.initContainers.enabled gate
+               (AC 8) -- protocol delivery is artifact delivery, and gating it let that switch
+               leave the protocol-<id> volume declared, mounted and empty. The supplement twin
+               moved to the top of this list, ahead of the DB probes that consume it. Nothing
+               here depends on an init container, so protocols keep their position and their
+               rendered output is unchanged. */}}
+        {{- with (trim $protocolInit) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+      - name: {{ .Chart.Name }}
+        image: {{ include "bcceCommon.image" . | quote }}
+        imagePullPolicy: {{ include "bcceCommon.imagePullPolicy" (dict "ctx" .) }}
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        env:
+        {{- /*
+          BCCE-5907 (decision D4), unconditional since BCCE-6029. The umbrella owns
+          canonical key names (DATABASE_*); each service maps them onto the property
+          names its own code reads. IS pulls all eight from the environment —
+          isPropList (Server.java:142-152) carries
+          gatewayProperties.server.bc.repo.db.{driver,url,user,password} and
+          hibernate.connection.{driver_class,url,username,password}
+          (ISConstants.java:5-14) — so no image change is needed. All eight now read
+          the umbrella's DB objects in either mode; this chart's own ConfigMap no
+          longer carries a copy of the url/driver to fall back to.
+        */}}
+        - name: gatewayProperties.server.bc.repo.db.driver
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcceCommon.db.configMapName" . }}
+              key: DATABASE_DRIVER
+        - name: gatewayProperties.server.bc.repo.db.url
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcceCommon.db.configMapName" . }}
+              key: DATABASE_URL
+        - name: gatewayProperties.server.prefix
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-is.configMapName" . }}
+              key: gatewayProperties.server.prefix
+        - name: gatewayProperties.server.installationName
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-is.configMapName" . }}
+              key: gatewayProperties.server.installationName
+        - name: hibernate.connection.driver_class
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcceCommon.db.configMapName" . }}
+              key: DATABASE_DRIVER
+        - name: hibernate.connection.url
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcceCommon.db.configMapName" . }}
+              key: DATABASE_URL
+        {{- /*
+          BCCE-5907, unconditional since BCCE-6029: the four DB CREDENTIAL properties
+          arrive as env in both modes, read from the umbrella's Secret. They used to
+          reach the app outside cp solely through the mounted database.properties
+          file, which Server.java:301-312 loads and applies over whatever else was
+          set — that file is now retired in both modes, so env is the only source.
+
+          Env by property name is exactly what IS looks for: the mandatory-property
+          loop reads System.getenv().get(prop) for every entry in isPropList
+          (Server.java:216-218), and shuts the server down only when both the env and
+          the module config miss it (:227-234). Supplying all four here keeps that
+          branch unreachable.
+
+          Plaintext is correct: the base64 form is a properties-FILE encoding that
+          Server.java decodes on load (:127-133). Nothing decodes an env value.
+        */}}
+        - name: gatewayProperties.server.bc.repo.db.user
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "bcceCommon.db.secretName" . }}
+              key: DATABASE_USERNAME
+        - name: gatewayProperties.server.bc.repo.db.password
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "bcceCommon.db.secretName" . }}
+              key: DATABASE_PASSWORD
+        - name: hibernate.connection.username
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "bcceCommon.db.secretName" . }}
+              key: DATABASE_USERNAME
+        - name: hibernate.connection.password
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "bcceCommon.db.secretName" . }}
+              key: DATABASE_PASSWORD
+        - name: fsRestProperties.retry.interval.duration
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-is.configMapName" . }}
+              key: fsRestProperties.retry.interval.duration
+        - name: fsRestProperties.retry.count
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "bcce-is.configMapName" . }}
+              key: fsRestProperties.retry.count
+        {{- /*
+          BCCE-6029 retired the database.properties env/file/volume/Secret in BOTH
+          modes. Server.java:127 read this env to locate the file and then, at
+          :301-312, UNCONDITIONALLY overrode the db user and password from it — so a
+          pod holding both the file and the injected env silently used the file,
+          which is exactly how a per-chart credential could outrank the shared one.
+          Not emitting the path is what keeps the env above authoritative.
+        */}}
+        - name: bcce.edi.config.dir
+          value: {{ .Values.paths.ediConfigDir | quote }}
+        - name: log4j2.configurationFile
+          value: {{ printf "%s/%s" .Values.secrets.log4j2.mountPath .Values.secrets.log4j2.key | quote }}
+        {{- /* BCCE-4941 (R1/R2): the two global/per-service log-level switches. */}}
+        - name: BCCE_LOG_LEVEL
+          value: {{ include "bcceCommon.logging.rootLevel" . | quote }}
+        - name: BCCE_FRAMEWORK_LOG_LEVEL
+          value: {{ include "bcceCommon.logging.frameworkLevel" . | quote }}
+        - name: customized.property.file
+          value: {{ .Values.paths.customized | quote }}
+        - name: bc.encryption.key.file
+          value: {{ .Values.paths.encryptionKey | quote }}
+        - name: bcce.healthy.check.interval
+          value: {{ .Values.healthCheck.interval | quote }}
+        {{- /*
+          BCCE-6370 — blank (or null) = derive from the transaction store; an explicit value wins.
+          kindIs/toString rather than `default`, which would swallow an explicit boolean false.
+          ES/OS derive exactly the old defaults ("true"/"false"), so that output is unchanged.
+        */}}
+        {{- $tasAudit := .Values.features.tasAuditLogEnable }}
+        {{- if or (kindIs "invalid" $tasAudit) (eq (toString $tasAudit) "") }}
+        {{- $tasAudit = ternary "false" "true" (eq (include "bcceCommon.search.isRdbms" .) "true") }}
+        {{- end }}
+        {{- $tasNR := .Values.features.tasNRLogEnable }}
+        {{- if or (kindIs "invalid" $tasNR) (eq (toString $tasNR) "") }}
+        {{- $tasNR = "false" }}
+        {{- end }}
+        - name: bc.tas.auditLog.enable
+          value: {{ $tasAudit | toString | quote }}
+        - name: bc.tas.NRLog.enable
+          value: {{ $tasNR | toString | quote }}
+        - name: bc.useCachedJmsProducer
+          value: {{ .Values.features.useCachedJmsProducer | quote }}
+        - name: rfc9112.compliant
+          value: {{ .Values.features.rfc9112Compliant | quote }}
+        - name: bcce.tempfile.cleanup.enable
+          value: {{ .Values.features.tempFileCleanupEnable | quote }}
+        - name: bcce.tempfile.cleanup.interval.days
+          value: {{ .Values.features.tempFileCleanupIntervalDays | quote }}
+        - name: tasProperties.server.baseURL
+          value: {{ .Values.tas.baseURL | default (printf "http://%s.%s.svc.cluster.local:6070/cms/v1" (include "bcceCommon.siblingFullname" (dict "context" . "chart" "bcce-cms")) (include "bcce-is.namespace" .)) | quote }}
+        {{- /*
+          BCCE-6027: this pointed at bcce-cms:6070 from the first chart import (59d288da6) until
+          now, and nothing has ever served /ForesightREST there -- the string appears in no Java
+          source in this repo, the CMS image carries no such jar or plugin, so Spring Security
+          denies the unmapped path and bcce-is logs
+          "Error Response from FSRest server ... Status code:403" on every EDI job needing FSRest.
+          BCCE-5969 only re-routed the NAME through siblingFullname; it faithfully preserved the
+          wrong host and port.
+
+          /ForesightREST is served by the fsrest service on 8080, which is what all four legacy
+          templates (native/eks/gke/aks) have always used: `http://fsrest:8080/ForesightREST`.
+          Measured from inside the bcce-is pod: bcce-cms:6070 -> 403 (unmapped), fsrest:8080 -> 400
+          (endpoint present, rejecting an empty body).
+
+          The port is a literal for the same reason the tasProperties URL above hardcodes 6070 --
+          a subchart cannot read a sibling's .Values.service.port. It matches charts/fsrest's
+          service.port default of 8080.
+        */}}
+        - name: fsRestProperties.server.baseUrl
+          value: {{ .Values.fsRest.baseUrl | default (printf "http://%s.%s.svc.cluster.local:8080/ForesightREST" (include "bcceCommon.siblingFullname" (dict "context" . "chart" "fsrest")) (include "bcce-is.namespace" .)) | quote }}
+        - name: java.io.tmpdir
+          value: {{ .Values.paths.javaTmpDir | quote }}
+        # Fixed: fsrest.nfs.home always points to the data-secondary container
+        # mountPath (/mnt/bcce/fsrest-data). Must not be changed or overridden via values.
+        - name: fsrest.nfs.home
+          value: "/mnt/bcce/fsrest-data"
+        {{- /*
+          BCCE-6027 (P1-T11 / S-24). MOVED OFF THE data-primary STORE onto the
+          bcce-is-private `license-cache` emptyDir below. It used to read
+          /mnt/bcce/data/license-cache, a subdirectory of the store bcce-ps ALSO
+          mounts (identical hostPath /mnt/bcce/data in standalone; one shared claim
+          once P2-T1 lands). What lives there is a JKS truststore with the password
+          `changeit` -- IS builds TrustStoreConfig(<dir>/licensecerts, "changeit",
+          "JKS") at Server.java:368-372 and hands it to the LicenseEnforcer -- and
+          PS ingests untrusted partner files. Every service runs gid 2000 under
+          mode-2775 setgid directories, so there is no tenancy boundary between
+          them: whoever can write that JKS decides which certificate the licence
+          server may present.
+
+          An emptyDir rather than a private claim, because there is NOTHING TO
+          PERSIST. Nothing had ever created this directory -- not the chart (the
+          only mkdir in it was fsrest's init-edi-dirs, six EDI dirs on the EDI
+          store), not IS (Server.java:350-364 only stats it), not the operator
+          recipe. (P1-T12 has since added storage-preflight-license-cache above,
+          which VERIFIES this mount; it still creates nothing here, because the
+          emptyDir IS the cache path rather than a subdirectory of a mount root.) In hostPath mode DirectoryOrCreate leaves the parent as kubelet's
+          root:root 0755 while IS is 1100:2000, so IS could not create it even if
+          it tried. The directory is therefore absent in the field, licenseCachePath
+          stays null, and setLocalStoragePath/setTrustStoreConfig are never called
+          at all. An emptyDir is chart-owned, exists and is group-writable (fsGroup
+          2000) on every pod start, and is the FIRST configuration in which this
+          cache actually works.
+
+          It is also the stronger option for the TLS property, not merely a neutral
+          one. Trust is bootstrapped from the SHA-256 `fp=` parameter in the
+          TIB_ACTIVATION URL: LicenseEnforcer.talkToServerByUri asks
+          checkIfCertExistsInTrustStore first and, when the alias is ALREADY in the
+          on-disk store, sends the request without comparing fingerprints at all --
+          only a MISS falls through to initiateHandshake, which validates the live
+          certificate against `fp=` before adding it. A persisted store is thus a
+          trust anchor that is never revalidated; an ephemeral one forces the
+          fingerprint check on every pod start. A missing store is the supported
+          first-run path -- loadTrustStore creates an empty in-memory JKS.
+
+          Fixed container path, same in every storage mode, and deliberately the
+          mount root rather than a subdirectory of one: IS never mkdirs this
+          directory, so anything below the mount root would be absent again and the
+          cache would stay disabled until P1-T12's checker created it.
+        */}}
+        - name: license.local.cache.dir
+          value: "/mnt/bcce/license-cache"
+        - name: pod.ip
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        {{- /*
+          BCCE-6142 — the JVM flags pointing at the augmented cacerts the init container
+          built. The variable is BCCE_IS_OPTS, which the launcher appends AFTER JAVA_OPTS,
+          so an operator-supplied JAVA_OPTS is neither read nor overwritten here. See
+          bcceCommon.db.trustStoreJvmOpts.
+        */}}
+        {{- with (include "bcceCommon.db.trustStoreJvmOpts" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{ include "bcceCommon.renderEnvWithJavaTZ" . | nindent 8 }}
+        {{- $tz := include "bcceCommon.effectiveTimezone" . | trim }}
+        {{- if ne $tz "" }}
+        - name: TZ
+          value: {{ $tz | quote }}
+        {{- end }}
+        {{- $globalLicense := dict -}}
+        {{- if .Values.global -}}
+          {{- $globalLicense = index .Values.global "license" | default dict -}}
+        {{- end -}}
+        {{- $licenseMountPath := $globalLicense.mountPath | default "/usr/bcce-is/license" }}
+        {{- /*
+          TIB_ACTIVATION is emitted ONLY when licensing is actually on. It used to be set
+          whenever type == "file", ignoring enabled, so switching licensing off still pointed
+          the engine at a mount path that no longer had a Secret behind it. Unset is the
+          honest signal; a path to nothing is not.
+
+          BCCE-6103 adds a third arm: bcceCommon.dataPlaneLicenseEnabled, the CP Data-Plane-
+          shared license fallback. It points at the SAME mount path as the own-file case --
+          bcce-is scans $licenseMountPath as a directory for any valid license (see the
+          volume below: no `items`, so whichever key the resolved Secret carries lands there
+          under its own name), so the app cannot tell the two apart and does not need to.
+        */ -}}
+        {{- if eq (include "bcceCommon.licenseFileEnabled" .) "true" }}
+        # TIB_ACTIVATION points to local license file mount (this instance's own license)
+        - name: TIB_ACTIVATION
+          value: {{ $licenseMountPath | quote }}
+        {{- else if and $globalLicense.enabled (eq ($globalLicense.type | default "") "url") }}
+        # TIB_ACTIVATION points to remote license server URL
+        - name: TIB_ACTIVATION
+          value: {{ $globalLicense.serverUrl | quote }}
+        {{- else if eq (include "bcceCommon.dataPlaneLicenseEnabled" .) "true" }}
+        # TIB_ACTIVATION points to the CP Data-Plane-shared license mount (BCCE-6103)
+        - name: TIB_ACTIVATION
+          value: {{ $licenseMountPath | quote }}
+        {{- end }}
+        readinessProbe:
+          exec:
+            command:
+            - cat
+            - /tmp/healthy
+          initialDelaySeconds: {{ .Values.healthCheck.readiness.initialDelaySeconds }}
+          periodSeconds: {{ .Values.healthCheck.readiness.periodSeconds }}
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - >-
+              if [ ! -f /tmp/healthy ] || [ $(find /tmp/healthy -mmin +2) ]; then
+                echo "The /tmp/healthy file is old. Stopping the Java process..."
+                kill -15 1;  # Send SIGTERM to the process group leader (adjust the signal as needed)
+                exit 1;  # File doesn't exist or is older than 2 minutes, consider it unhealthy
+              else
+                exit 0;  # File exists and is younger than 2 minutes, consider it healthy
+              fi
+          initialDelaySeconds: {{ .Values.healthCheck.liveness.initialDelaySeconds }}
+          periodSeconds: {{ .Values.healthCheck.liveness.periodSeconds }}
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - "/bin/sh"
+              - "-c"
+              - "rm -f /tmp/healthy"
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+        {{- /* BCCE-6375: in cp mode readOnlyRootFilesystem is forced true, whatever the values say;
+               standalone renders securityContext exactly as given. See $readOnlyRoot at the top. */}}
+        {{- $securityContext := deepCopy .Values.securityContext }}
+        {{- if $readOnlyRoot }}
+        {{- $_ := set $securityContext "readOnlyRootFilesystem" true }}
+        {{- end }}
+        securityContext:
+          {{- toYaml $securityContext | nindent 10 }}
+        volumeMounts:
+        - name: bcce-log4j
+          mountPath: {{ .Values.secrets.log4j2.mountPath }}
+          readOnly: true
+        - name: bcce-customized
+          mountPath: /usr/bcce-is/customized
+          readOnly: true
+        - name: encryption-key
+          mountPath: /usr/bcce-is/key
+          readOnly: true
+        {{- $globalLicense := dict -}}
+        {{- if .Values.global -}}
+          {{- $globalLicense = index .Values.global "license" | default dict -}}
+        {{- end -}}
+        {{- $licenseMountPath := $globalLicense.mountPath | default "/usr/bcce-is/license" }}
+        {{- if or (eq (include "bcceCommon.licenseFileEnabled" .) "true") (eq (include "bcceCommon.dataPlaneLicenseEnabled" .) "true") }}
+        - name: bcce-license
+          mountPath: {{ $licenseMountPath }}
+          readOnly: true
+        {{- end }}
+        # Persistent storage mounts
+        - name: data-primary
+          mountPath: /mnt/bcce/data
+        - name: data-secondary
+          mountPath: /mnt/bcce/fsrest-data
+        {{- /* BCCE-6027 (P1-T11 / S-24): bcce-is-private licence cache. See the
+               license.local.cache.dir env above for why this is its own volume and
+               why that volume is an emptyDir. */}}
+        - name: license-cache
+          mountPath: /mnt/bcce/license-cache
+        {{- /* BCCE-6142: the augmented cacerts, read-only (gated on bcceCommon.db.tlsVerify: tier 3, or any Oracle TLS) */}}
+        {{- with (include "bcceCommon.db.trustStoreVolumeMount" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- printf "%s%s" (include "bcceCommon.protocolVolumeMounts" $protocolArgs) (include "bcceCommon.supplementVolumeMounts" $supplementArgs) | nindent 8 }}
+        {{- /* BCCE-6375: the root filesystem is read-only in cp mode; these are the only paths IS
+               writes there, measured on a running cp instance and traced through start.sh and
+               bcce-artifacts-lib.sh. /tmp: the healthy file both probes read, the engine's
+               working/tibcobc_shared and working/tibcobc_temp (java.io.tmpdir-relative, so per
+               pod -- the stores shared with bcce-ps and fsrest are the /mnt/bcce volumes above),
+               the licence files and JVM perf data. logs/: start.sh and the artifact ingest log.
+               resources/: the staged copy of every delivered protocol and supplement. prot/,
+               ext/, config/: where the artifact install puts them (EDI copies its config/).
+               The cp image ships none of these with content, so plain emptyDirs hide nothing. */}}
+        {{- if $readOnlyRoot }}
+        - name: is-tmp
+          mountPath: /tmp
+        - name: is-logs
+          mountPath: /usr/bcce-is/logs
+        - name: is-resources
+          mountPath: /usr/bcce-is/resources
+        - name: is-prot
+          mountPath: /usr/bcce-is/prot
+        - name: is-ext
+          mountPath: /usr/bcce-is/ext
+        - name: is-config
+          mountPath: /usr/bcce-is/config
+        {{- end }}
+        {{- /* BCCE-5687: shared log dir the fluent-bit sidecar tails (gated on global.logging.fluentbit.enabled, BCCE-6564) */}}
+        {{- with (include "bcceCommon.fluentbitAppLogMount" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- /* BCCE-5687: in-pod fluent-bit log shipper sidecar (gated) */}}
+      {{- with (include "bcceCommon.fluentbitSidecar" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with include "bcceCommon.imagePullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      volumes:
+      {{- /* the storage-preflight init containers mount this (see
+             bcceCommon.storagePreflightContainers), so it is declared exactly when they render. */}}
+      {{- if ne (trim $preflight) "" }}
+      {{- include "bcceCommon.saToken.volume" . | nindent 6 }}
+      {{- end }}
+      {{- /* BCCE-6375: /tmp for the init containers, whose root filesystems are read-only.
+             Kept apart from any /tmp the service container uses, so init leftovers never
+             reach the service. emptyDir: {} with no sizeLimit, as everywhere in the chart. */}}
+      - name: init-tmp
+        emptyDir: {}
+      {{- /* BCCE-6375: the main container's writable paths in cp mode -- see its volumeMounts.
+             No sizeLimit, as everywhere in the chart: is-tmp carries the EDI cache stores and
+             large-file temp data, which used to sit in the container's writable layer and
+             count against the node the same way. */}}
+      {{- if $readOnlyRoot }}
+      - name: is-tmp
+        emptyDir: {}
+      - name: is-logs
+        emptyDir: {}
+      - name: is-resources
+        emptyDir: {}
+      - name: is-prot
+        emptyDir: {}
+      - name: is-ext
+        emptyDir: {}
+      - name: is-config
+        emptyDir: {}
+      {{- end }}
+      - name: bcce-log4j
+        secret:
+          {{- /* BCCE-6564 D23 (+ R4-N1): the twin only when the switch is on AND the twin renders here -- create and no existingSecret, its exact render condition. The suffix goes here, not in log4j2SecretName, because the plain Secret names itself with that helper. */}}
+          secretName: {{ include "bcce-is.log4j2SecretName" . }}{{ if and .Values.secrets.log4j2.create (not .Values.secrets.log4j2.existingSecret) (eq (include "bcceCommon.fluentbitEnabled" .) "true") }}-fluentbit{{ end }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+      - name: bcce-customized
+        secret:
+          secretName: {{ include "bcce-is.customizedSecretName" . }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+      - name: encryption-key 
+        secret: 
+          secretName: {{ include "bcce-is.encryptionKeySecretName" . }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+      {{- /*
+        Gated on bcceCommon.licenseFileEnabled OR bcceCommon.dataPlaneLicenseEnabled -- the
+        SAME two predicates the umbrella's secret-license.yaml / the env block above use, so
+        this volume can never reference a Secret nobody created (the original reason for this
+        gate: global.license.enabled=false or an empty filePath used to leave this volume
+        referencing a Secret nobody created -- install succeeds, pod hangs in ContainerCreating
+        on FailedMount).
+
+        BCCE-6103: secretName now resolves to EITHER this instance's own license Secret or the
+        CP Data-Plane-shared cp-license-file-secret (bcceCommon.licenseSecretName). `optional:
+        true` covers the DP-shared case honestly -- a DP that genuinely has no license
+        configured is a valid state, not a defect, and must not FailedMount. No `items:` here:
+        bcce-is scans $licenseMountPath as a directory (see the env block), so whichever key
+        the resolved Secret carries is fine as-is. fsrest, below, is NOT like this -- it builds
+        an exact file path and needs `items` to land the key at a fixed name. Do not copy this
+        block there without accounting for that difference.
+      */ -}}
+      {{- if or (eq (include "bcceCommon.licenseFileEnabled" .) "true") (eq (include "bcceCommon.dataPlaneLicenseEnabled" .) "true") }}
+      - name: bcce-license
+        secret:
+          secretName: {{ include "bcceCommon.licenseSecretName" . }}
+          defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+          optional: true
+      {{- end }}
+      # Persistent storage volumes
+      {{- if eq $storage.mode "hostPath" }}
+      - name: data-primary
+        hostPath:
+          path: {{ $storage.hostPath.primary }}
+          type: DirectoryOrCreate
+      {{- /* With the EDI store switched off data-secondary is emptyDir scratch; the enabled branch is unchanged. */}}
+      {{- if $storage.edi.enabled }}
+      - name: data-secondary
+        hostPath:
+          path: {{ $storage.hostPath.secondary }}
+          type: DirectoryOrCreate
+      {{- else }}
+      # EDI store switched off (global.storage.edi.enabled=false): pod-private scratch.
+      - name: data-secondary
+        emptyDir: {}
+      {{- end }}
+      {{- else if eq $storage.mode "pvc" }}
+      - name: data-primary
+        persistentVolumeClaim:
+          claimName: {{ $storage.pvc.claimName }}
+      {{- if $storage.edi.enabled }}
+      {{/*
+        THE COMMENT BELOW IS A YAML `#`, NOT A TEMPLATE COMMENT, SO IT SHIPS IN THE
+        RENDERED MANIFEST -- it is one of the few in this tree that an operator reads
+        out of `helm get manifest`. Keep it short and keep it true; the archaeology
+        goes here, in a template comment, which costs the render nothing. (No literal
+        action delimiters in here either -- guard G1's block splitter counts brace
+        opens line by line and does not know it is inside a comment.) (Measured: the
+        five-line version of it was 607 bytes of the cp render, and correcting it is
+        the ONLY byte this commit moves in either mode.)
+
+        BCCE-6027 / C5 -- TWO STALE FACTS CORRECTED. It said "release-scoped": P2-T2
+        moved this claim off .Release.Name onto bcceCommon.instanceBase, it having
+        been the last object in the chart that ignored global.instanceName. And it
+        said "DISTINCT from the private primary claim above": P2-T1 had already
+        collapsed that private is/ps pair into the single shared `data` claim the
+        volume above mounts, so the contrast it drew -- private versus shared --
+        stopped existing two commits before this line was last read. BOTH volumes
+        here are shared claims; what separates them is WHO shares them, data
+        (bcce-is<->bcce-ps) versus edi (bcce-is<->fsrest).
+      */ -}}
+      # Secondary EDI volume => the SHARED instance-scoped RWX store (BCCE-5672).
+      # A DIFFERENT store from the `data` claim above, sharing a different pair of
+      # pods -- not a private claim versus a shared one. bcce-is owns/creates this
+      # claim (see pvc.yaml) and fsrest references the SAME claim so both pods
+      # read/write one EDI backing store (fsrest.nfs.home stays aligned with the
+      # data-secondary mountPath). Needs a DP RWX StorageClass.
+      - name: data-secondary
+        persistentVolumeClaim:
+          claimName: {{ $storage.edi.claimName }}
+      {{- else }}
+      # EDI store switched off (global.storage.edi.enabled=false): pod-private scratch, no EDI claim.
+      - name: data-secondary
+        emptyDir: {}
+      {{- end }}
+      {{- else if eq $storage.mode "emptyDir" }}
+      {{- /* No edi.enabled branch: data-secondary is already emptyDir here, switched off or not. */}}
+      # EPHEMERAL (BCCE-6092 / S1). BOTH stores, together -- they may never run in
+      # different modes. Each pod gets its OWN empty directories, so neither cross-pod
+      # handoff happens here: `data` (bcce-is<->bcce-ps) and `edi` (bcce-is<->fsrest)
+      # both become pod-private scratch. That is the documented consequence of the
+      # `ephemeral` profile -- file/FTP pollers and large-file EDI must stay off.
+      # Ordinary EDI is unaffected: bcce-is and fsrest talk over HTTP and small
+      # payloads travel in the request; only LARGE payloads use the shared store.
+      # The six bcceCommon.ediSubdirs are created per-pod by the storage preflight
+      # (CREATE_MISSING=true), so a per-pod directory tree is correct here, not a gap.
+      # Everything is erased on every pod restart.
+      - name: data-primary
+        emptyDir: {}
+      - name: data-secondary
+        emptyDir: {}
+      {{- else }}
+      {{- fail (printf "BCCE: global.storage.mode is %q, which no volume arm implements. Supported: \"hostPath\", \"pvc\", \"emptyDir\", or \"\" to take the install-mode default (cp => pvc, standalone => hostPath). This FAILS rather than skipping on purpose: this pod mounts `data-primary` AND `data-secondary` UNCONDITIONALLY, so an unimplemented mode would emit two volumeMounts naming volumes that do not exist -- kubelet rejects that at pod admission, long after helm reported success. NOTE: values.schema.json enumerates the same set and rejects an unknown mode BEFORE templates render, so reaching this message means schema validation was skipped (--skip-schema-validation). It is kept as the second line of defence and as this guard's negative control." $storage.mode) -}}
+      {{- end }}
+      {{- /*
+        BCCE-6027 (P1-T11 / S-24): the licence cache, on its own volume that NO OTHER
+        WORKLOAD MOUNTS. Ungated by $storage.mode on purpose -- the tenancy boundary
+        must hold in hostPath and pvc alike, and after P2-T1 merges the is/ps primary
+        claims it is the only thing keeping the licence truststore off a store the
+        poller writes. `emptyDir: {}` with no sizeLimit matches the chart's only other
+        emptyDir (bcceCommon.fluentbitVolumes' /bcce-logs); a JKS plus FlexNet trusted
+        storage is a few KB, and a limit here would trade a tenancy fix for an eviction
+        failure mode. fsGroup 2000 makes it group-writable for the 1100:2000 process.
+      */}}
+      - name: license-cache
+        emptyDir: {}
+      {{- /* BCCE-6142: the CP's database CA Secret + the emptyDir the augmented cacerts
+             lives in (gated on bcceCommon.db.tlsVerify: tier 3, or any Oracle TLS) */}}
+      {{- with (include "bcceCommon.db.trustStoreVolumes" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- printf "%s%s" (include "bcceCommon.protocolVolumes" $protocolArgs) (include "bcceCommon.supplementVolumes" $supplementArgs) | nindent 6 }}
+      {{- /* BCCE-5687: shared emptyDir + fluent-bit config CM (gated) */}}
+      {{- with (include "bcceCommon.fluentbitVolumes" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

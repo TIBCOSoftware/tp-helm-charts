@@ -1,0 +1,575 @@
+{{- include "bcceCommon.assertRemovedValues" . -}}
+{{- /* BCCE-6027: image.tag guard moved to bcceCommon.imageTag (accepts global.imageTag too). */ -}}
+{{- $storage := include "bcceCommon.resolvedStorage" . | fromYaml -}}
+{{- /*
+  Licence support -- see the TIB_ACTIVATION block in containers[0].env below for why fsrest
+  needs this at all. Computed once, here, and reused by env/volumeMounts/volumes -- exactly
+  like $storage above -- so the three cannot resolve the mount path or file name differently
+  from one another.
+*/ -}}
+{{- $globalLicense := dict -}}
+{{- if .Values.global -}}
+  {{- $globalLicense = index .Values.global "license" | default dict -}}
+{{- end -}}
+{{- $licenseMountPath := $globalLicense.mountPath | default "/usr/local/tomcat/license" -}}
+{{- $licenseFileName := $globalLicense.fileName | default "license.bin" -}}
+{{- $licenseFilePath := printf "%s/%s" $licenseMountPath $licenseFileName -}}
+{{- /* BCCE-6375: ONE gate for the main container's read-only root filesystem and the emptyDirs
+     that make it workable -- the securityContext, the volumeMounts and the volumes below all read
+     this, so the three can never disagree. cp mode only, as for bcce-cms, bcce-is and bcce-ps; the
+     standalone image was not inventoried. In cp mode this needs an fsrest image whose Instream
+     engine is unpacked (1.2.0.028-CP-T04 or later): in CP-T02..T03 fseng is a single archive FILE,
+     so the fseng/License and fseng/Logs mounts below cannot be created and the pod would not start. */ -}}
+{{- $readOnlyRoot := eq (include "bcceCommon.installMode" .) "cp" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fsrest.fullname" . }}
+  namespace: {{ include "fsrest.namespace" . }}
+  labels:
+    {{- include "fsrest.labels" . | nindent 4 }}
+  {{- with (include "fsrest.annotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  {{- /*
+    BCCE-5717: RollingUpdate with maxSurge 0. This REPLACES the BCCE-6027 (P2-T1 / S-21,
+    D6-B1) `Recreate` that stood here, for the same reason bcce-is's did -- see that
+    chart's deployment.yaml for the full argument.
+
+    In short: BCCE-6092 / S3 rescoped bcceCommon.assertSingleReplica to bcce-ps alone, so
+    two fsrest pods coexisting is a SUPPORTED configuration under the multi-node
+    ReadWriteMany profile. Blocking them from coexisting for ~20 s during an update
+    therefore protects nothing a steady-state replicaCount: 2 does not already permit, while
+    making every restart, scale and config update a full outage.
+
+    maxSurge: 0 is mandatory, not decoration: the default 25% rounds UP to 1 at
+    replicaCount: 1, so a default rolling update would surge to two pods -- two writers on
+    the edi store that nobody asked for. At replicaCount: 1 this is behaviourally identical
+    to Recreate, so the shipped default's operational behaviour is unchanged.
+  */}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "fsrest.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fsrest.selectorLabels" . | nindent 8 }}
+        {{- include "bcceCommon.podLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "fsrest.checksumConfig" . }}
+        {{- /* BCCE-6563: rolls the pod when only the fluent-bit config body changes, exactly as
+               bcce-cas and the other six do (BCCE-5972) -- fluent-bit does not watch its config
+               file. Gated with the sidecar, so the gate-off render is untouched. */}}
+        {{- if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}
+        checksum/configmap-fluentbit: {{ include "fsrest.checksumConfigMapFluentbit" . }}
+        {{- end }}
+        {{- with (include "bcceCommon.restartAnnotation" .) }}{{- . | nindent 8 }}{{- end }}
+    spec:
+      {{- with include "bcceCommon.imagePullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "fsrest.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- /*
+        BCCE-6092 / S4: CO-LOCATE fsrest WITH bcce-is WHENEVER THE `edi` STORE IS NOT RWX.
+
+        WHAT THIS FIXES. bcce-is and fsrest share the `edi` store, and bcce-is is its sole
+        creator. Under ReadWriteOnce the claim attaches to ONE node, but until now fsrest
+        emitted no scheduling constraint of any kind -- measured on the 1.8.0 tree, exactly one
+        podAffinity existed in the whole release and it was bcce-ps's. So fsrest could be
+        scheduled anywhere, and on any node but bcce-is's it hangs in ContainerCreating on a
+        volume it can never attach. Guard G-A (bcceCommon.assertStorageClassIntent) has been
+        advertising `global.storage.edi.pvc.accessModes=[ReadWriteOnce]` as an escape "if
+        bcce-is and fsrest will always be scheduled on the same node" -- with nothing in the
+        chart making that true. THIS BLOCK IS WHAT MAKES THAT ADVERTISED ESCAPE HONEST, and it
+        is what the single-node storage profile rests on.
+
+        MIRRORS bcce-ps/templates/deployment.yaml EXACTLY, including its two hard-won caveats:
+
+        ONE-DIRECTIONAL. Symmetric REQUIRED podAffinity deadlocks -- each pod demands a pod of
+        the other on its node, neither exists yet, so neither ever schedules. Measured on
+        bcce180v02: both Deployments sat Pending with `0/1 nodes are available: 1 node(s)
+        didn't match pod affinity rules`. bcce-is is the anchor because it owns and creates the
+        claim; fsrest follows it. Nothing is added to bcce-is.
+
+        SELECTOR BUILT BY HAND, NOT BORROWED. `bcce-is.selectorLabels` is not visible from
+        inside this subchart, so bcce-is's two real pod labels are spelled out: name is its
+        chart name, instance is bcceCommon.instanceBase -- the same value on both sides by
+        construction. If bcce-is ever changes its selector, this must change with it.
+
+        GATED ON THE `edi` STORE, NOT `data`. bcce-ps gates on $storage.pvc.accessModes (the
+        `data` store); fsrest's store is `edi`, so it gates on $storage.edi.accessModes. Under
+        RWX the pods may spread freely and no affinity is emitted -- that is the whole point of
+        the multi-node profile, and emitting a co-location term there would silently cancel it.
+
+        NO fsrest SELF-AFFINITY, even though fsrest may now scale (BCCE-6092 / S3 lifted its
+        replica cap). Required self-affinity can never schedule the FIRST pod: the scheduler
+        counts EXISTING matching pods, there are none, so no node qualifies. Node-local classes
+        pin replicas anyway via the VolumeBinding plugin's nodeAffinity; the zone-scoped-RWO
+        gap is documentation-only by decision (analysis §14.1).
+      */ -}}
+      {{- if not (has "ReadWriteMany" $storage.edi.accessModes) }}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: bcce-is
+                  app.kubernetes.io/instance: {{ include "bcceCommon.instanceBase" . }}
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- /*
+        BCCE-6027 (P1-T12 / S-3, S-4): storage preflight, and it runs FIRST. It is the
+        cheapest and most deterministic check in the pod -- a permission defect will
+        never resolve itself -- so failing on it before a network wait that can burn
+        300s is strictly better diagnosis for the same outcome.
+
+        Gated on global.storage.preflight.enabled, which defaults ON. The `initContainers:`
+        key is therefore emitted when EITHER the preflight or wait-for-cms is on: keying it
+        off waitForCms alone would have let `initContainers.waitForCms.enabled=false`
+        silently take the storage preflight with it, which for a fail-closed check is the
+        one direction that must not be possible.
+      */}}
+      {{- $preflight := include "bcceCommon.storagePreflightContainers" (dict "ctx" . "stores" (list (dict
+            "name" "edi"
+            "mode" $storage.edi.mode
+            "path" (include "fsrest.ediMountPath" .)
+            "volumeName" "edi-mount-volume"
+            "subdirs" (include "bcceCommon.ediSubdirs" . | fromYamlArray)
+            "createMissing" true
+            "accessModes" $storage.edi.accessModes
+            "claimName" $storage.edi.claimName))) }}
+      {{- if or .Values.initContainers.waitForCms.enabled (ne (trim $preflight) "") }}
+      initContainers:
+        {{- with $preflight }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.initContainers.waitForCms.enabled }}
+        - name: wait-for-cms
+          image: {{ include "bcceCommon.helperUtilityImage" . }}
+          imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+          {{- /* BCCE-6323: `java -jar` is CORRECT HERE, and only because CHECK_TYPE=checkurl needs
+                 no JDBC driver. `java -jar` ignores -cp, so this form gets the helper jar and
+                 NOTHING ELSE. A check that touches a database must go through the image
+                 ENTRYPOINT or call /app/bcce-helper-utility.sh explicitly -- that wrapper is
+                 what assembles the driver classpath from /app/drivers and the mounted
+                 supplement bundle. See bcceCommon.storagePreflightContainers for the same
+                 note. */}}
+          command: ['java', '-jar', '/app/bcce-helper-utility.jar']
+          env:
+            - name: CHECK_TYPE
+              value: "checkurl"
+            - name: URL
+              value: "http://{{ .Values.initContainers.waitForCms.host | default (printf "%s.%s.svc.cluster.local" (include "bcceCommon.siblingFullname" (dict "context" . "chart" "bcce-cms")) (include "fsrest.namespace" .)) }}:{{ .Values.initContainers.waitForCms.port }}{{ .Values.initContainers.waitForCms.healthPath }}"
+            - name: EXPECTED_STATUS
+              value: "200,302"
+            - name: RETRY_INTERVAL
+              value: "{{ .Values.initContainers.waitForCms.retryInterval }}"
+            - name: TIMEOUT
+              value: "{{ .Values.initContainers.waitForCms.timeout | default 300 }}"
+            - name: RESULT_FILE
+              value: "/tmp/cms-check-result"
+          {{- /* BCCE-6375: the root filesystem is read-only, so RESULT_FILE and the JVM's temp
+                 files land on the pod's init-tmp emptyDir. */}}
+          volumeMounts:
+            - name: init-tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.initContainers.waitForCms.resources | nindent 12 }}
+          {{- /*
+            BCCE-6027 (S-18): 1100/2000 is the bcce-helper-utility image's OWN identity --
+            `groupadd bcceGroup --gid 2000` + `useradd bcceUser --uid 1100 --gid 2000`,
+            `chown -R bcceUser.bcceGroup /app`, `USER bcceUser`. uid 1000 does NOT
+            exist in that image. It only ever worked
+            because /app/*.jar is 0644 (COPY default) and world-read let uid 1000 read a
+            file owned by 1100:2000 -- so any hardening pass tightening /app to 0640
+            CrashLoops every one of these at once. runAsGroup was also unset, so gid fell
+            through from the pod: the process ran uid 1000 / gid 2000 with no passwd
+            entry, satisfying runAsNonRoot numerically while getpwuid() failed and
+            user.name / user.home stayed unresolvable. This pod says 1100; so does the
+            image; the init container now agrees with both.
+
+            BCCE-6027 (P1-T19) finishes that: the identity triple is now GONE from here
+            rather than restated correctly. a5899d80c only CORRECTED the duplicate from
+            1000 to 1100, which leaves two places that must agree and no mechanism that
+            makes them; this pod is 1100/2000 and the helper image is 1100:2000, so
+            plain inheritance yields the identical effective identity and the drift is
+            no longer REPRESENTABLE instead of merely currently-absent.
+
+            The `runAsNonRoot: true` that used to sit here has NOT been dropped -- it
+            moved UP to podSecurityContext in the same change, where it now covers this
+            container, storage-preflight-edi and fsrest itself instead of this one
+            container.
+            Deleting it from here without that move would have been a net loss.
+
+            What remains below is hardening, and it stays explicit because it must:
+            allowPrivilegeEscalation, capabilities and readOnlyRootFilesystem are
+            container-only fields that no pod can express and no container inherits.
+            Do NOT "tidy" them upward into podSecurityContext -- they would vanish.
+
+            NOTE the asymmetry with bcce-as and bcce-pmp, which keep their identity
+            here: those pods run uid 1000 (Node images, correctly so) while this same
+            helper image needs 1100, so inheriting there would re-create S-18 exactly.
+            This pod does not have that problem. Identity is overridden per container
+            ONLY when the container's image needs an identity the pod's does not.
+          */}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+        {{- end }}
+      {{- end }}
+      {{- /*
+        BCCE-6027 (P1-T12): `init-edi-dirs` WAS HERE and is DELETED, not moved. It ran
+        `mkdir -p <edi>/{jobs,maps,controlfiles,datafiles,guidelines,retainjobs}` and, on
+        the root:root 0755 hostPath this ticket is about, CrashLooped on a bare mkdir with
+        no diagnosis: no uid, no owner, no mode, no remediation. The six directories it
+        created are now REQUIRE_SUBDIRS + CREATE_MISSING=true on the storage-preflight-edi
+        container above, so they are still created -- and when they cannot be, the reason
+        is printed instead of inferred.
+
+        Two things got strictly better in the swap. bcce-is mounts the SAME EDI store and
+        now requires the same six, so the directories no longer depend on fsrest having
+        started first (fsrest is EDI-only and conditionally deployed; bcce-is is not). And
+        the set moved from six literal strings in a shell command to bcceCommon.ediSubdirs,
+        which fsrest/templates/configmap.yaml now asserts the five FSREST_*DIR keys against
+        -- see the note in that helper about the claim this corrects.
+      */}}
+      containers:
+        - name: fsrest
+          {{- /* BCCE-6375: in cp mode readOnlyRootFilesystem is forced true, whatever the values say;
+                 standalone renders securityContext exactly as given. See $readOnlyRoot at the top. */}}
+          {{- $securityContext := deepCopy (.Values.securityContext | default dict) }}
+          {{- if $readOnlyRoot }}
+          {{- $_ := set $securityContext "readOnlyRootFilesystem" true }}
+          {{- end }}
+          {{- with $securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          image: {{ include "bcceCommon.image" . }}
+          imagePullPolicy: {{ include "bcceCommon.imagePullPolicy" (dict "ctx" .) }}
+          ports:
+            - containerPort: {{ .Values.fsrest.port }}
+              protocol: TCP
+          env:
+            {{- $cm := printf "%s-configmap" (include "fsrest.fullname" .) }}
+            - name: FSREST_LOGLEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ $cm }}
+                  key: FSREST_LOGLEVEL
+            - name: FSREST_DATADIR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ $cm }}
+                  key: FSREST_DATADIR
+            - name: FSREST_GUIDELINEDIR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ $cm }}
+                  key: FSREST_GUIDELINEDIR
+            - name: FSREST_MAPDIR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ $cm }}
+                  key: FSREST_MAPDIR
+            - name: FSREST_JOBSDIR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ $cm }}
+                  key: FSREST_JOBSDIR
+            - name: FSREST_CONTROLDIR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ $cm }}
+                  key: FSREST_CONTROLDIR
+            - name: FSREST_VALCALLBACKADDR
+              value: {{ include "fsrest.valCallbackAddr" . | quote }}
+            - name: FSREST_TRANSCALLBACKADDR
+              value: {{ include "fsrest.transCallbackAddr" . | quote }}
+            - name: FSREST_FILEREQUESTCALLBACKADDR
+              value: {{ include "fsrest.fileRequestCallbackAddr" . | quote }}
+            - name: FSREST_MESSAGEPOSTADDR
+              value: {{ include "fsrest.messagePostAddr" . | quote }}
+            {{- /*
+              BCCE-6563: FSREST_LOG_FILE -- where the image's console formatter also appends its
+              output, for the fluent-bit sidecar to tail. fsrest has no log4j2 config for the chart
+              to swap (the other seven get their file appender from a -fluentbit config asset); the
+              fsrest image normalises its own console instead (tp-iapp-bc-buildpack
+              fsrest-base/scripts/logpipe.sh + logfmt.awk) into the formattedlog shape the sidecar's
+              start rule matches, and writes the same bytes to this file when the variable is set.
+              Rotated copies are fsrest.log.1..3, outside the sidecar's /bcce-logs/*.log glob. An
+              operator env FSREST_LOG_FORMAT=raw turns the formatter off and with it the file, so
+              the sidecar then has nothing to ship.
+
+              Set ONLY on the sidecar's gate, so the file and the /bcce-logs mount below ship
+              together or not at all -- the same pairing the other seven get from mounting their
+              -log4j2-fluentbit Secret only with the switch on (BCCE-6564 D23). The path comes from bcceCommon.fluentbitLogDir, the one
+              definition the mount and the sidecar also read. An fsrest image built before
+              BCCE-6563 (1.2.0.028-CP-T06, the catalog pin, and earlier) ignores the variable: it
+              still starts and serves, and the sidecar tails an empty directory.
+            */ -}}
+            {{- if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}
+            - name: FSREST_LOG_FILE
+              value: {{ printf "%s/fsrest.log" (include "bcceCommon.fluentbitLogDir" .) | quote }}
+            {{- end }}
+            {{- /*
+              TIB_ACTIVATION -- fsrest's own container entrypoint (scripts/setup.sh,
+              function copyLicense) exits immediately if this is unset ("Environment
+              property TIB_ACTIVATION wasn't set! Exit now."). The chart never set it and
+              never mounted a licence Secret into fsrest, so fsrest could never start --
+              confirmed live: CrashLoopBackOff with that exact message. Fixed here.
+
+              THE TRAP: bcce-is's TIB_ACTIVATION is the mount DIRECTORY ($licenseMountPath
+              above, verbatim). fsrest's is NOT -- it needs the full path to the licence
+              FILE, and copying bcce-is's value form verbatim silently breaks it. setup.sh
+              does `if [ -f "$TIB_ACTIVATION" ]; then mode=LOCAL; else mode=SERVER`, then
+              `licenseDir=$(dirname "$TIB_ACTIVATION")` / `newLicense=$(basename
+              "$TIB_ACTIVATION")` to copy the file in and rewrite LICENSE_FILE_NAME. Point
+              it at the directory instead of the file and `[ -f ]` fails: setup.sh falls
+              into SERVER mode with no error and writes the directory path into SERVER_URL
+              -- no licence, and nothing that says why. Do not "harmonise" this with
+              bcce-is's value; the two containers need different SHAPES of the same
+              setting, on purpose.
+
+              Gated on the SAME predicate the umbrella's secret-license.yaml and bcce-is's
+              deployment.yaml use (bcceCommon.licenseFileEnabled), so the Secret, the
+              volume below and this env var can never drift out of agreement. When
+              licensing is off entirely, TIB_ACTIVATION is left unset rather than pointing
+              at a mount that does not exist -- a path to nothing is worse than unset.
+
+              BCCE-6103 adds a third arm: bcceCommon.dataPlaneLicenseEnabled, the CP
+              Data-Plane-shared license fallback. $licenseFilePath is unchanged either way
+              (mountPath/fileName) -- what changes is which Secret backs the mount below, and
+              that volume's `items` remaps whichever key it carries onto $licenseFileName so
+              this exact `[ -f "$TIB_ACTIVATION" ]` check keeps working regardless of source.
+              Unlike bcce-is (a directory scan), fsrest cannot tolerate the DP-shared
+              Secret's own key landing under its own name -- see the volume comment below.
+            */ -}}
+            {{- if eq (include "bcceCommon.licenseFileEnabled" .) "true" }}
+            - name: TIB_ACTIVATION
+              value: {{ $licenseFilePath | quote }}
+            {{- else if and $globalLicense.enabled (eq ($globalLicense.type | default "") "url") }}
+            - name: TIB_ACTIVATION
+              value: {{ $globalLicense.serverUrl | quote }}
+            {{- else if eq (include "bcceCommon.dataPlaneLicenseEnabled" .) "true" }}
+            - name: TIB_ACTIVATION
+              value: {{ $licenseFilePath | quote }}
+            {{- end }}
+            {{- /* BCCE-6131: the hardcoded JAVA_OPTS/TZ block that used to sit above the
+                   TIB_ACTIVATION block, and the `range .Values.env` loop that used to sit
+                   here, are both replaced by the shared bcceCommon.renderEnvWithJavaTZ
+                   helper call below, which iterates .Values.env itself and
+                   appends/creates JAVA_OPTS + TZ. Keeping both the hardcoded block and
+                   the helper would have rendered TZ twice and .Values.env twice
+                   (last-wins) the moment an operator ever set `env` -- this is a strict
+                   behavior-preserving refactor for the timezone-blank case (today's
+                   default) and, for the first time, correctly handles an
+                   operator-supplied env-list JAVA_OPTS the same way gs already does. */}}
+            {{ include "bcceCommon.renderEnvWithJavaTZ" . | nindent 12 }}
+            {{- $tz := include "bcceCommon.effectiveTimezone" . | trim }}
+            {{- if ne $tz "" }}
+            - name: TZ
+              value: {{ $tz | quote }}
+            {{- end }}
+          {{- if .Values.healthcheck.readinessProbe.enabled }}
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.healthcheck.readinessProbe.tcpSocket.port }}
+            initialDelaySeconds: {{ .Values.healthcheck.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.readinessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.healthcheck.livenessProbe.enabled }}
+          livenessProbe:
+            tcpSocket:
+              port: {{ .Values.healthcheck.livenessProbe.tcpSocket.port }}
+            initialDelaySeconds: {{ .Values.healthcheck.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.livenessProbe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            # EDI data volume — single mount path holding the five FSREST_*DIR
+            # sub-directories (datafiles/guidelines/maps/jobs/controlfiles).
+            # The path is hardcoded and IDENTICAL to bcce-is's data-secondary mount,
+            # because bcce-is hands fsrest absolute canonical paths (BCCE-6027 / S-6,
+            # design D4). See the fsrest.ediMountPath helper for the full reasoning.
+            - name: edi-mount-volume
+              mountPath: {{ include "fsrest.ediMountPath" . }}
+            {{- if or (eq (include "bcceCommon.licenseFileEnabled" .) "true") (eq (include "bcceCommon.dataPlaneLicenseEnabled" .) "true") }}
+            - name: bcce-license
+              mountPath: {{ $licenseMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- /* BCCE-6375: the root filesystem is read-only in cp mode; these are the paths fsrest
+                   writes there -- measured on a running cp instance whose engine validated and
+                   translated an inbound X12, plus the FSRest.ini paths the env above does not move
+                   to the EDI volume. /tmp: JVM perf data, and (BCCE-6563) the Tomcat logging config
+                   the image generates at start, /tmp/fsrest-juli/logging.properties, which also sends
+                   the [localhost] logger to the console. tomcat temp/: java.io.tmpdir. tomcat
+                   logs/, work/: Catalina's logs and the exploded webapp. TibcoFSRest/logs: otel.log.
+                   TibcoFSRest/retainjobs: RestRetainJobsPath. /var/cache/tomcat/temp:
+                   TIInboundPath/TIOutboundPath. fseng/License: the engine's FlexNet state (.cached,
+                   .tibflx). fseng/Logs: instream.log. Nothing is written into fseng/bin or
+                   fseng/Database. The image ships no content at these paths beyond a JVM
+                   leftover, Tomcat's empty safeToDelete.tmp marker and an empty TibcoFSRestJobs/
+                   (RestJobsPath is on the EDI volume), so plain emptyDirs hide nothing.
+                   /bcce-logs (FSREST_LOG_FILE) is not one of these: it is the fluent-bit sidecar's
+                   shared emptyDir, mounted just below on the sidecar's own gate, in either mode. */}}
+            {{- if $readOnlyRoot }}
+            - name: fsrest-tmp
+              mountPath: /tmp
+            - name: fsrest-catalina-temp
+              mountPath: /usr/local/tomcat/temp
+            - name: fsrest-catalina-logs
+              mountPath: /usr/local/tomcat/logs
+            - name: fsrest-catalina-work
+              mountPath: /usr/local/tomcat/work
+            - name: fsrest-logs
+              mountPath: /usr/local/tomcat/TibcoFSRest/logs
+            - name: fsrest-retainjobs
+              mountPath: /usr/local/tomcat/TibcoFSRest/retainjobs
+            - name: fsrest-ti-temp
+              mountPath: /var/cache/tomcat/temp
+            - name: fsrest-engine-license
+              mountPath: /usr/share/tomcat/tibco/instream/fseng/License
+            - name: fsrest-engine-logs
+              mountPath: /usr/share/tomcat/tibco/instream/fseng/Logs
+            {{- end }}
+            {{- /* BCCE-6563: shared log dir the fluent-bit sidecar tails (gated on global.logging.fluentbit.enabled, BCCE-6564) */}}
+            {{- with (include "bcceCommon.fluentbitAppLogMount" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+        {{- /* BCCE-6563: in-pod fluent-bit log shipper sidecar (gated) */}}
+        {{- with (include "bcceCommon.fluentbitSidecar" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      volumes:
+        {{- /* the storage-preflight init containers mount this (see
+               bcceCommon.storagePreflightContainers), so it is declared exactly when they render. */}}
+        {{- if ne (trim $preflight) "" }}
+        {{- include "bcceCommon.saToken.volume" . | nindent 8 }}
+        {{- end }}
+        {{- /* BCCE-6375: /tmp for the init containers, whose root filesystems are read-only.
+               Kept apart from any /tmp the service container uses, so init leftovers never
+               reach the service. emptyDir: {} with no sizeLimit, as everywhere in the chart. */}}
+        - name: init-tmp
+          emptyDir: {}
+        {{- /* BCCE-6375: the main container's writable paths in cp mode -- see its volumeMounts.
+               No sizeLimit, as everywhere in the chart. */}}
+        {{- if $readOnlyRoot }}
+        - name: fsrest-tmp
+          emptyDir: {}
+        - name: fsrest-catalina-temp
+          emptyDir: {}
+        - name: fsrest-catalina-logs
+          emptyDir: {}
+        - name: fsrest-catalina-work
+          emptyDir: {}
+        - name: fsrest-logs
+          emptyDir: {}
+        - name: fsrest-retainjobs
+          emptyDir: {}
+        - name: fsrest-ti-temp
+          emptyDir: {}
+        - name: fsrest-engine-license
+          emptyDir: {}
+        - name: fsrest-engine-logs
+          emptyDir: {}
+        {{- end }}
+        # EDI data volume backed by bcceCommon.resolvedStorage (hostPath | pvc).
+        # Cloud file shares (AWS EFS, Azure Files, GKE) are consumed as a
+        # pre-provisioned PVC via global.storage.edi.pvc.existingClaimName.
+        {{- /* The EDI arm is chosen on $storage.edi.mode, as in bcce-is; it equals mode unless the store is switched off, which fsrest is refused for. */}}
+        {{- if eq $storage.edi.mode "hostPath" }}
+        # THE **EDI** STORE, NOT THE DATA STORE (BCCE-6027 / S-2). This resolves to
+        # hostPath.SECONDARY -- the same store bcce-is mounts as data-secondary --
+        # so the is<->fsrest EDI handoff works in the hostPath arm exactly as it
+        # already does in the pvc arm. It read hostPath.primary until BCCE-6027,
+        # which is bcce-is's and bcce-ps's DATA store: fsrest was writing its six
+        # EDI sub-directories into the poller store beside license-cache (S-3), and
+        # the absolute paths bcce-is hands fsrest could never resolve. (license-cache
+        # is no longer there either: BCCE-6027 / S-24 moved it to a bcce-is-private
+        # emptyDir. That clause is where it USED to be, not where it is.)
+        - name: edi-mount-volume
+          hostPath:
+            path: {{ $storage.hostPath.secondary }}
+            type: DirectoryOrCreate
+        {{- else if eq $storage.edi.mode "pvc" }}
+        # Shared release-scoped RWX EDI store OWNED by bcce-is (BCCE-5672): fsrest
+        # references bcce-is's secondary/EDI claim so both pods mount ONE backing
+        # store. fsrest does NOT create this PVC (see pvc.yaml) — bcce-is is the
+        # single owner. Requires bcce-is (or global.storage.edi.pvc.existingClaimName)
+        # and a DP RWX StorageClass.
+        - name: edi-mount-volume
+          persistentVolumeClaim:
+            claimName: {{ $storage.edi.claimName }}
+        {{- else if eq $storage.edi.mode "emptyDir" }}
+        # EPHEMERAL (BCCE-6092 / S1). fsrest gets its OWN empty EDI directory, NOT the
+        # one bcce-is mounts. Ordinary EDI still works -- bcce-is and fsrest talk over
+        # HTTP and small payloads travel inside the request -- but the absolute paths
+        # bcce-is hands fsrest for LARGE payloads resolve to nothing here, so
+        # large-file EDI must stay off. That is the documented consequence of the
+        # `ephemeral` profile. The six bcceCommon.ediSubdirs are created per-pod by the
+        # storage preflight (CREATE_MISSING=true), so the per-pod tree is correct.
+        # Erased on every pod restart.
+        - name: edi-mount-volume
+          emptyDir: {}
+        {{- else }}
+        {{- fail (printf "BCCE: global.storage.mode is %q, which no volume arm implements. Supported: \"hostPath\", \"pvc\", \"emptyDir\", or \"\" to take the install-mode default (cp => pvc, standalone => hostPath). This FAILS rather than skipping on purpose: this pod mounts `edi-mount-volume` UNCONDITIONALLY, so an unimplemented mode would emit a volumeMount naming a volume that does not exist -- kubelet rejects that at pod admission, long after helm reported success. NOTE: values.schema.json enumerates the same set and rejects an unknown mode BEFORE templates render, so reaching this message means schema validation was skipped (--skip-schema-validation). It is kept as the second line of defence and as this guard's negative control." $storage.mode) -}}
+        {{- end }}
+      {{- /*
+        The licence Secret -- same gate and same defaultMode as bcce-is's own bcce-license
+        volume (bcceCommon.licenseFileEnabled / bcceCommon.dataPlaneLicenseEnabled /
+        secretDefaultMode), widened for BCCE-6103 to resolve to EITHER this instance's own
+        license Secret or the CP Data-Plane-shared cp-license-file-secret
+        (bcceCommon.licenseSecretName). `optional: true` for the same reason as bcce-is's: a
+        DP with no license configured is a valid state.
+
+        UNLIKE bcce-is, THIS ONE NEEDS `items`. fsrest's TIB_ACTIVATION (above) is an exact
+        FILE path, mountPath/fileName, and its own setup.sh does `[ -f "$TIB_ACTIVATION" ]` --
+        a directory-scan mount (bcce-is's shape) is not an option here. Without `items`, a
+        Secret's key becomes the projected filename verbatim; the own Secret's key already
+        matches $licenseFileName (bcceCommon.licenseSecretKey mirrors global.license.fileName
+        exactly), but the DP-shared Secret's key defaults to "license-file.bin" -- a
+        DIFFERENT name than fsrest expects. `items` remaps whichever key resolves onto the
+        SAME fixed path both branches already agree on, so the `[ -f ]` check keeps working
+        regardless of which Secret backs the mount. Do not delete this thinking it is
+        redundant with bcce-is's plain mount -- the two consumers need different SHAPES here,
+        exactly as the TIB_ACTIVATION comment above already establishes for a different reason.
+      */ -}}
+      {{- if or (eq (include "bcceCommon.licenseFileEnabled" .) "true") (eq (include "bcceCommon.dataPlaneLicenseEnabled" .) "true") }}
+        - name: bcce-license
+          secret:
+            secretName: {{ include "bcceCommon.licenseSecretName" . }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+            optional: true
+            items:
+              - key: {{ include "bcceCommon.licenseSecretKey" . }}
+                path: {{ $licenseFileName }}
+      {{- end }}
+      {{- /* BCCE-6563: shared emptyDir + fluent-bit config CM (gated) */}}
+      {{- with (include "bcceCommon.fluentbitVolumes" .) }}
+        {{- . | nindent 8 }}
+      {{- end }}
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler

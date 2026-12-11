@@ -1,0 +1,45 @@
+{{- /*
+  [BCCE-4742] NO Role is created on cp. CP infra owns the runtime grant: one
+  `<dataPlaneId>-bcce` Role per capability per DATA PLANE (not per instance), rendered by
+  dp-configure-namespace and bound to the shared Data Plane service account that every
+  BCCE pod runs as (bcceCommon.serviceAccountName). A per-instance Role from this chart
+  would duplicate that grant and bind a ServiceAccount this chart no longer creates.
+
+  THE GATE IS THE INSTALL MODE, NOT A VALUES FLAG, deliberately. The CP recipe's
+  `global.rbac.create: false` was inert -- no template in this chart ever read it -- and a
+  switch that can be mis-set or silently ignored is the exact failure this replaces.
+
+  Standalone is untouched: rbac.create alone still decides, as before.
+*/ -}}
+{{- if and .Values.rbac.create (ne (include "bcceCommon.installMode" .) "cp") -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "fsrest.fullname" . }}
+  namespace: {{ include "fsrest.namespace" . }}
+  labels:
+    {{- include "fsrest.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets", "pods", "services"]
+    verbs: ["get", "list", "watch"]
+{{- /*
+  BCCE-6027 P2-T5: the storage preflight asks the API what the bound claim actually GRANTS,
+  rather than echoing back what was requested. `get` on the one namespaced object it reads,
+  and only in pvc mode -- in hostPath there is no claim and this would be dead privilege.
+
+  DELIBERATELY NOT persistentvolumes OR storageclasses. Both are CLUSTER-SCOPED and would
+  need a ClusterRole, which design D1.1b forbids this chart from creating. The checker used
+  to attempt those reads and degrade to "not verified" on the 403; BCCE-6027 S4 deleted the
+  two checks that needed them, because they never once verified on any conforming cluster
+  and their only observable effect was a NOTE on every pvc-mode pod start. Granting this
+  Role more than `get` on persistentvolumeclaims buys nothing today -- see StorageChecker.
+  Gated on $storage.edi.mode: fsrest's only store is the EDI store, whose preflight this grant serves.
+*/ -}}
+{{- $storage := include "bcceCommon.resolvedStorage" . | fromYaml }}
+{{- if eq $storage.edi.mode "pvc" }}
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+{{- end }}
+{{- end }}

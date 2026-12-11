@@ -1,0 +1,259 @@
+{{- $namespace := include "bcce.namespace" . -}}      {{/* OBJECT namespace — unchanged value, now via the single resolver */}}
+{{- $releaseNamespace := .Release.Namespace -}}        {{/* RELEASE namespace — new (BCCE-6121) */}}
+{{- $cmsEnabled := and (hasKey .Values "bcce-cms") (index .Values "bcce-cms" "enabled") -}}
+{{- $cmsServiceType := index .Values "bcce-cms" "service" "type" | default "ClusterIP" -}}
+{{- $cmsServicePort := index .Values "bcce-cms" "service" "port" | default 6070 -}}
+{{- $cmsNodePort := index .Values "bcce-cms" "service" "nodePort" | default 30001 -}}
+{{- $asEnabled := index .Values "bcce-as" "enabled" | default false -}}
+{{- $asServiceType := index .Values "bcce-as" "service" "type" | default "ClusterIP" -}}
+{{- $asNodePort := index .Values "bcce-as" "service" "nodePort" | default 30000 -}}
+{{- $asSSLEnabled := and (hasKey .Values "bcce-as") (hasKey (index .Values "bcce-as") "ssl") (index .Values "bcce-as" "ssl" "enabled") | default false -}}
+{{- $externalHost := .Values.global.externalHost | default "" -}}
+{{- $isEnabled := index .Values "bcce-is" "enabled" | default false -}}
+{{- $gsEnabled := and (hasKey .Values "bcce-gs") (index .Values "bcce-gs" "enabled") | default false -}}
+{{- $gsService := dict -}}
+{{- if hasKey .Values "bcce-gs" -}}
+  {{- $_ := set $gsService "service" (index .Values "bcce-gs" "service" | default dict) -}}
+{{- end -}}
+{{- $gsServiceType := index $gsService "service" "type" | default "NodePort" -}}
+{{- $gsPorts := index $gsService "service" "ports" | default dict -}}
+{{- $gsHttpPort := $gsPorts.http | default 6700 -}}
+{{- $gsExternalAccess := index $gsService "service" "externalAccess" | default dict -}}
+{{- $gsNodePorts := index $gsExternalAccess "nodePorts" | default dict -}}
+{{- $gsHttpNodePort := $gsNodePorts.http | default 30003 -}}
+{{- $psEnabled := index .Values "bcce-ps" "enabled" | default false -}}
+{{- /* BCCE-4941 (R9): three more enabled lookups, needed only for the LOGGING section below
+       -- cas, pmp and fsrest aren't tracked by the pre-existing DEPLOYED SERVICES section
+       above and this does not add them there, deliberately (out of scope for this ticket). */ -}}
+{{- $casEnabled := and (hasKey .Values "bcce-cas") (index .Values "bcce-cas" "enabled") | default false -}}
+{{- $pmpEnabled := and (hasKey .Values "bcce-pmp") (index .Values "bcce-pmp" "enabled") | default false -}}
+{{- $fsrestEnabled := and (hasKey .Values "fsrest") (index .Values "fsrest" "enabled") | default false -}}
+================================================================================
+  TIBCO BusinessConnect Container Edition (BCCE)
+  Umbrella Chart Deployment
+================================================================================
+
+Release: {{ .Release.Name }}
+Release namespace: {{ $releaseNamespace }}
+Object namespace:  {{ $namespace }}
+Version: {{ .Chart.AppVersion }}
+
+================================================================================
+  DEPLOYED SERVICES
+================================================================================
+
+{{- if $cmsEnabled }}
++ bcce-cms (Configstore Management Server)
+  {{- if eq $cmsServiceType "NodePort" }}
+  URL: http://{{ $externalHost }}:{{ $cmsNodePort }}
+  {{- else }}
+  URL: http://{{ include "bcce.fullname" . }}-cms.{{ $namespace }}.svc.cluster.local:{{ $cmsServicePort }}
+  {{- end }}
+  {{- /* BCCE-6029: the three per-service DB lines below all resolve the SAME value now —
+         one instance, one database, read through bcceCommon.db.url in either mode. They
+         used to read each subchart's own database.url, which no longer exists. */}}
+  DB:  {{ include "bcceCommon.db.url" . }}
+{{- else }}
+- bcce-cms (Configstore Management Server) DISABLED
+{{- end }}
+
+
+{{- if $asEnabled }}
++ bcce-as (Application Server)
+  {{- if eq $asServiceType "NodePort" }}
+  {{- if $asSSLEnabled }}
+  URL: https://{{ $externalHost }}:{{ $asNodePort }}
+  {{- else }}
+  URL: http://{{ $externalHost }}:{{ $asNodePort }}
+  {{- end }}
+  {{- else }}
+  URL: http://{{ include "bcce.fullname" . }}-as.{{ $namespace }}.svc.cluster.local
+  {{- end }}
+{{- else }}
+- bcce-as (Application Server) DISABLED
+{{- end }}
+
+{{- if $isEnabled }}
++ bcce-is (Interior Server)
+  DB:  {{ include "bcceCommon.db.url" . }}
+{{- else }}
+- bcce-is (Interior Server) DISABLED
+{{- end }}
+
+{{- if $gsEnabled }}
++ bcce-gs (Gateway Server)
+  {{- if and (eq $gsServiceType "NodePort") (hasKey .Values "bcce-gs") }}
+  URL: http://{{ index .Values "bcce-gs" "service" "externalAccess" "host" | default $externalHost }}:{{ $gsHttpNodePort }}
+  {{- else }}
+  URL: http://{{ include "bcce.fullname" . }}-gs.{{ $namespace }}.svc.cluster.local:{{ $gsHttpPort }}
+  {{- end }}
+{{- else }}
+- bcce-gs (Gateway Server) DISABLED
+{{- end }}
+
+{{- if $psEnabled }}
++ bcce-ps (Poller Server)
+  DB:  {{ include "bcceCommon.db.url" . }}
+{{- /* The umbrella is the ONE context that can resolve a subchart's real fullname,
+       because only the parent's .Subcharts is populated (BCCE-5965). So this line is
+       exact even under bcce-cms.fullnameOverride, which bcceCommon.siblingFullname
+       cannot see from inside a sibling. */}}
+{{- $cmsName := printf "%s-bcce-cms" (default .Release.Name .Values.global.instanceName) }}
+{{- if hasKey .Subcharts "bcce-cms" }}{{ $cmsName = include "bcce-cms.fullname" (index .Subcharts "bcce-cms") }}{{ end }}
+  CMS: {{ index .Values "bcce-ps" "tas" "baseURL" | default (printf "http://%s.%s.svc.cluster.local:6070/cms/v1 (derived)" $cmsName $namespace) }}
+{{- range (index .Values "bcce-ps" "env" | default list) }}{{ if eq .name "tasProperties.server.baseURL" }}
+
+  ** ACTION REQUIRED (BCCE-5965): your values still set tasProperties.server.baseURL
+  ** under bcce-ps.env. That entry is obsolete and now renders the variable TWICE.
+  ** Remove it and set bcce-ps.tas.baseURL instead.
+  ** Left in place: a fresh install silently uses the chart's value instead of yours,
+  ** and the next `helm upgrade` that also touches any env entry at or after it fails
+  ** with "The order in patch list ... doesn't match $setElementOrder list".
+  ** See charts/bcce-ps/documentation/OVERRIDABLE_VALUES.md, "Upgrading from a
+  ** release that overrode env".
+{{- end }}{{ end }}
+{{- else }}
+- bcce-ps (Poller Server) DISABLED
+{{- end }}
+
+================================================================================
+  LOGGING
+================================================================================
+{{- /* BCCE-4941 (R9/AC4): shows the LIVE RESOLVED level per enabled service, not a static
+       one-liner -- (index .Subcharts "<chart>") carries the coalesced `global`, so this is
+       the TRUE resolved value (per-service override, else global switch, else the R4
+       default), not global-blind. Mirrors the "DEPLOYED SERVICES" section's own enabled/
+       disabled gating and its .Subcharts convention (already used above at line 96 for
+       bcce-cms.fullname) -- not a new idiom. frameworkLevel is a documented no-op on
+       bcce-as/bcce-pmp/fsrest (AC4); shown anyway for a uniform table, not hidden. */}}
+
+{{- range $row := (list
+      (dict "chart" "bcce-cms" "label" "bcce-cms (CMS)"      "enabled" $cmsEnabled    "framework" true)
+      (dict "chart" "bcce-is"  "label" "bcce-is (IS)"        "enabled" $isEnabled     "framework" true)
+      (dict "chart" "bcce-gs"  "label" "bcce-gs (GS)"        "enabled" $gsEnabled     "framework" true)
+      (dict "chart" "bcce-ps"  "label" "bcce-ps (PS)"        "enabled" $psEnabled     "framework" true)
+      (dict "chart" "bcce-cas" "label" "bcce-cas (CAS)"      "enabled" $casEnabled    "framework" true)
+      (dict "chart" "bcce-as"  "label" "bcce-as (AS)"        "enabled" $asEnabled     "framework" false)
+      (dict "chart" "bcce-pmp" "label" "bcce-pmp (PMP)"      "enabled" $pmpEnabled    "framework" false)
+      (dict "chart" "fsrest"   "label" "fsrest"              "enabled" $fsrestEnabled "framework" false)
+    ) }}
+{{- if $row.enabled }}
+  {{- if hasKey $.Subcharts $row.chart }}
+{{ printf "%-20s root=%-6s framework=%s" $row.label (include "bcceCommon.logging.rootLevel" (index $.Subcharts $row.chart)) (ternary (include "bcceCommon.logging.frameworkLevel" (index $.Subcharts $row.chart)) "(n/a)" $row.framework) }}
+  {{- end }}
+{{- else }}
+{{ printf "%-20s DISABLED" $row.label }}
+{{- end }}
+{{- end }}
+
+To raise logging across the WHOLE deployment: --set global.logging.rootLevel=DEBUG
+To raise one service only:                     --set <chart>.logging.rootLevel=DEBUG
+                                                (e.g. --set bcce-cms.logging.rootLevel=DEBUG --
+                                                a per-service value always wins over the global one)
+To see first-line diagnostics hidden by the quiet ERROR-level framework default:
+                                                --set global.logging.frameworkLevel=WARN
+fsrest has a fourth, highest-precedence raw escape hatch: --set fsrest.fsrest.logLevel=<0-5>
+(see charts/fsrest/documentation/OVERRIDABLE_VALUES.md for the vendor level-name mapping)
+
+================================================================================
+  GETTING STARTED
+================================================================================
+
+Pods:
+  kubectl get pods -n {{ $namespace }} -l app.kubernetes.io/part-of=bcce
+  kubectl get services -n {{ $namespace }} -l app.kubernetes.io/part-of=bcce
+
+{{/*
+  BCCE-6322 / C-4: the registry MUST come from the shared resolver, for exactly the
+  reason recorded below about the storage mode. It read .Values.global.imageRegistry
+  directly, which prints BLANK on every CP install -- there the registry in play is the
+  orchestrator-injected global.cp.containerRegistry, and every image in the render
+  carries it. A summary line that reads "Registry:" while the pods pull from jfrog is
+  the display telling the operator the opposite of what was deployed.
+
+  ⚠ THE WHITESPACE TRIM ON THIS COMMENT IS LOAD-BEARING, AND SO IS ITS ABSENCE. The
+  OPENING delimiter must NOT carry a dash and the CLOSING one must. With a dash on the
+  opening delimiter the trim eats the blank line AND the newline above it, and
+  "Registry:" renders glued onto the end of the "kubectl get services" line. MEASURED --
+  that is exactly what the first version of this comment did.
+
+  ⚠ AND DO NOT WRITE EITHER DELIMITER LITERALLY IN HERE. Go closes the comment at the
+  first closing sequence it meets, so a comment that quotes its own terminator ends
+  early and dumps its remaining prose into the NOTES. MEASURED -- the second version of
+  this comment did that, and it is why the rule is described in words above instead of
+  being shown.
+
+  ⚠ "helm template" does NOT emit NOTES at all, so no render diff can see any of this.
+  Check NOTES with "helm install <name> <chart> --dry-run=client", which is local and
+  touches no cluster.
+*/ -}}
+Registry:      {{ include "bcceCommon.effectiveImageRegistry" . }}
+External host: {{ .Values.global.externalHost }}
+
+{{- /*
+  BCCE-6027 / S-12: the mode MUST come from the shared resolver (today
+  bcceCommon.effectiveStorageMode — bcceCommon.storageMode until BCCE-6092 / S2.1
+  deleted it, see below), never from a hand-rolled
+  `global.storage.mode | default "hostPath"`. `mode` ships blank so the profile or
+  the install mode picks the default (cp => emptyDir, standalone => hostPath), so the hand-rolled
+  default reported hostPath and two unused /mnt paths on every default cp install
+  — the same render that emits three PersistentVolumeClaims. `helm template`
+  EXECUTES this file but never EMITS it, so the render-only suite can catch a
+  crash here and can never catch wrong CONTENT; that is why it survived. To see
+  it, use `helm install --dry-run=client` (which does need a reachable cluster).
+
+  The whole block reads global.storage through guarded locals. Calling the
+  resolver fixes the mode line's nil deref under `--set global.storage=null`,
+  but the body dereferences .hostPath/.pvc too, so without these locals the
+  crash would simply relocate a line or two down.
+
+  BOTH STORES ARE REPORTED, IN BOTH ARMS (BCCE-6027 / P3-T2, design D1.1). The
+  self-note that used to sit here said this block reported only the `data` store
+  and only its own knobs, and that P3-T2 owed the rest; this is that. The tree is
+  now global.storage.{data,edi}.{hostPath,pvc}.<leaf>, so the two stores read the
+  same way and the block below is one loop over them instead of two hand-written
+  halves that could drift. `mode` selects the ARM, so exactly one arm per store is
+  printed — printing the other would report a path or a claim nothing mounts.
+
+  It still reads the RAW values rather than bcceCommon.resolvedStorage, and that
+  is deliberate: this block reports what the OPERATOR SET, so an unset leaf shows
+  the shipped default rather than a resolved name they never chose. The resolved
+  claim names are `kubectl get pvc` away and are shown in the guard messages when
+  they matter.
+
+  BCCE-6092 / S2.1: this line used to call bcceCommon.storageMode, which was a SECOND
+  copy of the mode resolution that bcceCommon.resolvedStorage also did inline. Harmless
+  while the two agreed leaf for leaf; wrong the moment `global.storage.profile` sat above
+  `mode`, because only resolvedStorage would have learned about it and this block would
+  have reported the install-mode default on an instance deployed as something else — a
+  wrong-CONTENT defect of exactly the S-12 kind described above, invisible to the
+  render-only suite for exactly the same reason. bcceCommon.storageMode is now DELETED and
+  this calls the single resolver both sides share. The defines contract and G1's floor
+  moved with it, in the same commit.
+*/}}
+{{- $storageMode := include "bcceCommon.effectiveStorageMode" . }}
+{{- $storage := (.Values.global | default dict).storage | default dict }}
+Storage ({{ $storageMode }}):
+  {{- range $s := (list (dict "id" "data" "who" "bcce-is + bcce-ps" "path" "/mnt/bcce/data") (dict "id" "edi" "who" "bcce-is + fsrest" "path" "/mnt/bcce/fsrest-data")) }}
+  {{- $store := (index $storage $s.id) | default dict }}
+  {{- /* A switched-off EDI store is reported as such in every mode, read with kindIs "bool" like the resolver. */}}
+  {{- if and (eq $s.id "edi") (kindIs "bool" $store.enabled) (not $store.enabled) }}
+  {{ printf "%-5s" $s.id }} ({{ $s.who }}): SWITCHED OFF (global.storage.edi.enabled=false) -- no EDI store; bcce-is gets per-pod scratch, fsrest must stay disabled
+  {{- else if eq $storageMode "hostPath" }}
+  {{ printf "%-5s" $s.id }} ({{ $s.who }}): {{ (($store.hostPath | default dict).path) | default $s.path }}
+  {{- else if eq $storageMode "pvc" }}
+  {{- $pvc := $store.pvc | default dict }}
+  {{- if $pvc.existingClaimName }}
+  {{ printf "%-5s" $s.id }} ({{ $s.who }}): adopting claim {{ $pvc.existingClaimName }}
+  {{- else }}
+  {{ printf "%-5s" $s.id }} ({{ $s.who }}): claim {{ $pvc.claimName | default "<derived>" }}, class {{ $pvc.storageClass | default "<cluster default>" }}, size {{ $pvc.size | default "10Gi" }}
+  {{- end }}
+  {{- else if eq $storageMode "emptyDir" }}
+  {{ printf "%-5s" $s.id }} ({{ $s.who }}): EPHEMERAL (emptyDir, per-pod) -- erased on pod restart, NOT shared between pods
+  {{- end }}
+  {{- end }}
+
+Upgrade:   helm upgrade {{ .Release.Name }} bcce -f custom-values.yaml -n {{ $releaseNamespace }}
+Uninstall: helm uninstall {{ .Release.Name }} -n {{ $releaseNamespace }}
+
+================================================================================

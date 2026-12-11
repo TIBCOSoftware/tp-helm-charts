@@ -1,0 +1,38 @@
+{{- /*
+  BCCE-5706 — the umbrella-owned Search ConfigMap (non-secret half only; see design §2.2/§2.3
+  for why there is no matching umbrella Secret: cp hands the API key as a reference, not a
+  value, so there is nothing safe for Helm to copy into a shared Secret).
+
+  Published for a FUTURE second consumer, which does not exist yet (bcce-cms remains the
+  sole real consumer, and keeps its own richer ConfigMap/Secret/properties-file path
+  unchanged, §2.3). A future consumer does a plain envFrom against this object and never
+  needs to know global.cp.resources.searchconfig or global.search exist.
+
+  CREATED IN BOTH MODES, same reasoning as BCCE-6029 gave the DB ConfigMap: mode selects
+  only the SOURCE the bcceCommon.search.* helpers read.
+
+  NOT a helm hook — same reasoning as database-configmap.yaml: ordering is the consuming
+  init containers' job, not Helm's.
+*/ -}}
+{{- if eq (include "bcceCommon.shouldCreateSearchConfigMap" .) "true" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bcceCommon.search.configMapName" . }}
+  namespace: {{ include "bcce.namespace" . }}
+  labels:
+    {{- include "bcce.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "search")) | nindent 4 }}
+  {{- with include "bcce.annotations" . }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+data:
+  SEARCH_TYPE: {{ include "bcceCommon.search.searchType" . | quote }}
+  SEARCH_HOST: {{ include "bcceCommon.search.host" . | quote }}
+  SEARCH_PORT: {{ include "bcceCommon.search.port" . | quote }}
+  SEARCH_SCHEME: {{ include "bcceCommon.search.scheme" . | quote }}
+  SEARCH_AUTH_MODE: {{ include "bcceCommon.search.authMode" . | quote }}
+  SEARCH_INDEX: {{ include "bcceCommon.search.index" . | quote }}
+  SEARCH_FIXED_INDEX_MODE: {{ include "bcceCommon.search.fixedIndexMode" . | quote }}
+  SEARCH_HOSTNAME_VERIFICATION: {{ include "bcceCommon.search.hostnameVerification" . | quote }}
+{{- end }}
