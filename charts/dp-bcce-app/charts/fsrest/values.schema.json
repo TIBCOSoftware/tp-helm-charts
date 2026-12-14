@@ -1,0 +1,384 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "BCCE FsREST (TIBCO Instream REST API) Helm Chart",
+  "description": "Schema for the fsrest subchart (BCCE-6027 / P3-T4, defect S-10). fsrest was the only deployable subchart in this umbrella with NO schema at all, and it is a consumer of the shared EDI store, so every value it takes reached the render unchecked: `--set fsrest.servcie.port=1` and `--set fsrest.storage.moed=pvc` were both measured rc=0, silent, byte-identical. The ROOT is closed with additionalProperties:false -- that, and not the per-key declarations, is what turns a misspelt key from silence into a failure, because JSON Schema `properties` constrains a key WHEN PRESENT and says nothing about a key it has never heard of. WHEN THIS FIRES: Helm validates a subchart's schema only when the subchart RENDERS, and fsrest ships enabled:false, so this file is inert in the `standalone` and `cp` stacks and grades in the seven `-all` stacks (measured: `helm template -f standalone.yaml` unaffected; `-f standalone.yaml -f cp-all-subcharts.yaml` validated). THE 22 KEYS BELOW ARE THE MEASURED SET, not the values.yaml set: Helm merges the umbrella's `fsrest:` block into this chart's values and injects `enabled` and the coalesced `global` map, so the root sees 20 keys from charts/fsrest/values.yaml PLUS `enabled` PLUS `global`. Omitting either injected key makes the chart un-renderable outright rather than merely strict.",
+  "additionalProperties": false,
+  "properties": {
+    "annotations": {
+      "type": "object",
+      "description": "Chart-level annotations, merged with global.annotations by bcceCommon.mergeAnnotations; chart level takes precedence. Free-form, so no key namespace to close."
+    },
+    "cms": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How fsrest reaches bcce-cms. Also the target of the waitForCms init container.",
+      "properties": {
+        "serviceName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    },
+    "database": {
+      "type": "object",
+      "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+    },
+    "elasticsearch": {
+      "type": "object",
+      "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+    },
+    "enabled": {
+      "type": "boolean",
+      "title": "Subchart enable switch",
+      "description": "Injected by the umbrella's dependency condition (bcce/Chart.yaml `condition: fsrest.enabled`). Ships FALSE: fsrest is deployed only when the `edi` protocol is provisioned, and it is declared in edi's protocol.json `additionalServices`. Must be declared here even though this chart's own values.yaml does not carry it, or the root close rejects the umbrella's own default."
+    },
+    "env": {
+      "type": "array",
+      "description": "Extra environment entries, appended verbatim to the container. Items are the Kubernetes EnvVar shape (name plus value or valueFrom), so the item schema is left open rather than half-mirrored here.",
+      "items": {
+        "type": "object"
+      }
+    },
+    "externalHost": {
+      "type": "string",
+      "description": "Externally reachable host for this service, resolved by bcceCommon.externalHost with global.externalHost as the fallback."
+    },
+    "fsrest": {
+      "type": "object",
+      "title": "FsREST server settings",
+      "description": "The chart's own nested `fsrest:` block. Reached from an umbrella install as fsrest.fsrest.<leaf>, which reads as a typo and is not -- the subchart genuinely carries a same-named node, and that is why the two retired keys below are declared HERE and not at the root.",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Hostname the FsREST server binds/advertises."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "FsREST HTTP port. bcce-is calls this port for EDI validation and translation."
+        },
+        "logLevel": {
+          "type": [
+            "string",
+            "integer",
+            "number"
+          ],
+          "description": "BCCE-4941 (R5.1): fsrest's RAW escape hatch, tier 1 of four, wins over everything (global.logging.rootLevel, this chart's own logging.rootLevel, and the untranslated default below). Shipped as the EMPTY STRING, not '1' -- shipping '1' would make this tier look permanently set and tiers 2/3 unreachable on every fresh install (R1/AC1 would fail specifically for fsrest). fsrest.resolvedLogLevel's own tier-4 fallback constant is '1' (Warnings), so an operator who never touches this key still gets exactly today's behaviour. Typed permissively (string/integer/number) because a values file written by hand yields the integer, --set-json a float, and all three reach the ConfigMap through fsrest.resolvedLogLevel's hasKey+printf(\"%v\") normalisation, not a bare `quote`."
+        },
+        "callbacks": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Addresses FsREST calls back on. All four default blank and are filled by the chart from the bcce-is service when left unset.",
+          "properties": {
+            "valCallbackAddr": {
+              "type": "string"
+            },
+            "transCallbackAddr": {
+              "type": "string"
+            },
+            "fileRequestCallbackAddr": {
+              "type": "string"
+            },
+            "messagePostAddr": {
+              "type": "string"
+            }
+          }
+        },
+        "ediMountPath": {
+          "type": "string",
+          "title": "RETIRED",
+          "description": "RETIRED IN 1.8.0 (BCCE-6027, defect S-6) and refused at render time by bcceCommon.assertRemovedValues. It defaulted to /tmp, which overlaid the shared EDI store onto the container's own /tmp and left every absolute path bcce-is sends unresolvable. The mount path is now the hardcoded /mnt/bcce/fsrest-data, matching bcce-is, and it does not become a knob again: bcce-is hands fsrest absolute canonical paths resolved in ITS filesystem, so a different mount path here breaks EDI translation while rendering perfectly. Declared here only so the guard's message stays reachable once this node is closed -- see the root `storage` note for why a schema error is the wrong thing to print at an operator carrying a 1.7.x values file. To move the backing store use global.storage.edi.hostPath.path or global.storage.edi.pvc.*."
+        },
+        "dirs": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "title": "RETIRED",
+          "description": "RETIRED IN 1.8.0 (BCCE-6027, defect S-6) and refused at render time by bcceCommon.assertRemovedValues. The five FSREST_*DIR keys are fixed sub-directories of the mount and are not configurable. Declared here only so the guard's message stays reachable once this node is closed. Typed permissively because a carried-forward file may hold either the map or a blank."
+        }
+      }
+    },
+    "fullnameOverride": {
+      "type": "string",
+      "description": "Overrides the whole computed object name. Blank keeps <instanceBase>-fsrest."
+    },
+    "global": {
+      "type": "object",
+      "title": "Umbrella globals, injected by Helm",
+      "description": "DELIBERATELY OPEN, and it must stay that way. Helm coalesces the ENTIRE umbrella `global` map into every subchart before validating, so an additionalProperties:false here would have to mirror all 20 top-level global keys and every leaf under them -- measured, and it is why bcce-as, bcce-gs and bcce-ps also leave their `global` open. The umbrella's own values.schema.json is the single place the global tree is described; duplicating it per subchart creates six copies that drift. fsrest reads only global.storage.* (through bcceCommon.resolvedStorage), global.instanceName, global.namespace and the image/label/timezone globals. global.logging.{rootLevel,frameworkLevel} (BCCE-4941) needs no entry here for the same reason -- this node is already open."
+    },
+    "logging": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "BCCE-4941 (R1/R2/R5.1): per-service log-level overrides, tiers 2-3 of fsrest's four-tier precedence (fsrest.logLevel, tier 1, is the raw escape hatch below and outranks this). Declared at the SCHEMA ROOT, a sibling of `fsrest:`/`global:`, NOT nested inside `properties.fsrest` -- this chart's root AND its `fsrest` node are BOTH additionalProperties:false, so a `logging` node written under `fsrest:` would fail the render exactly as surely as one omitted from the schema entirely, just via the sibling schema node instead of the root one. frameworkLevel is read nowhere in fsrest -- a true, documented no-op (AC4) -- but is still declared for shape consistency with the other seven services. BCCE-6564: `logging.fluentbit` is deliberately NOT declared, so this closed node rejects it -- the Fluent Bit sidecar is the instance-wide global.logging.fluentbit block (bcceCommon.assertRemovedValues rejects it on every subchart as well).",
+      "properties": {
+        "rootLevel": {
+          "type": "string",
+          "description": "The Root logger / fsrest's own base level, subject to R5.1's fsrest.logLevel tier. Effective default: INFO, translated through fsrest's numeric scale -- see fsrest.resolvedLogLevel."
+        },
+        "frameworkLevel": {
+          "type": "string",
+          "description": "No-op on fsrest -- declared for shape consistency with the other seven services only."
+        }
+      }
+    },
+    "healthcheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "readinessProbe": {
+          "$ref": "#/definitions/tcpProbe"
+        },
+        "livenessProbe": {
+          "$ref": "#/definitions/tcpProbe"
+        }
+      }
+    },
+    "helperImages": {
+      "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "description": "Optional: leave unset to inherit global.imageTag. BCCE-6027 moved the non-empty check to bcceCommon.imageTag, which accepts either value and fails the render if neither is set -- a schema cannot see the global tier."
+        },
+        "pullPolicy": {
+          "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+        },
+        "registry": {
+          "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+        },
+        "pullSecrets": {
+          "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+    },
+    "initContainers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "waitForCms": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Gate fsrest on bcce-cms being up. fsrest is a Phase-1 service only in the sense that it is protocol-scoped; it still needs the config store before it serves.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "host": {
+              "type": "string",
+              "description": "Blank derives the host from cms.serviceName."
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "healthPath": {
+              "type": "string",
+              "pattern": "^/"
+            },
+            "retryInterval": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "resources": {
+              "type": "object",
+              "description": "Open, same reason as the top-level resources."
+            }
+          }
+        },
+        "imagePullPolicy": {
+          "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+        }
+      }
+    },
+    "javaOpts": {
+      "type": "string",
+      "description": "Extra JVM options appended for the fsrest process."
+    },
+    "labels": {
+      "type": "object",
+      "description": "Chart-level labels, merged with global.labels by bcceCommon.objectLabels onto the metadata of every object this chart renders (never onto pod templates). Free-form, so no key namespace to close -- but add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247)."
+    },
+    "nameOverride": {
+      "type": "string",
+      "description": "Overrides the chart name in bcceCommon.fullname. Blank keeps 'fsrest'."
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "description": "Pod-level securityContext. DELIBERATELY OPEN: this is the Kubernetes PodSecurityContext vocabulary verbatim, and closing it would make this chart reject a field the API server accepts. Ships runAsUser 1100 / runAsGroup 2000 / fsGroup 2000 -- the uid:gid the shared EDI store must be owned by, so changing it here without changing bcce-is desynchronises the two."
+    },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "type": "boolean",
+          "description": "Emit the namespaced Role/RoleBinding. The Role is namespace-scoped by construction -- this chart creates no cluster-scoped object in either install mode, and the storage preflight's two cluster-scoped checks were refused by design rather than dropped (BCCE-6027)."
+        }
+      }
+    },
+    "registryCredentials": {
+      "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+    },
+    "restartedAt": {
+      "type": "string",
+      "title": "Restart nonce",
+      "description": "Server-stamped RFC-3339 timestamp. Changing it changes the pod template and rolls the Deployment; it configures nothing. Written only by the BCCE webserver's applyRestart (BCCE-5717). ⚠ REQUIRED HERE, not optional: this is the one subchart schema with a closed root (additionalProperties: false), so without this entry a restart of fsrest alone is refused at helm's schema validation before any template renders."
+    },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 0,
+      "title": "Pod Replica Count",
+      "description": "BCCE-5717 relaxed the minimum from 1 to 0 so fsrest can be STOPPED: the catalog marks it monitoringPriority 'optional' and CP renders status 'stopped' for an optional service at zero replicas. fsrest MAY scale. The `maximum: 1` cap was removed by BCCE-6092 / S3: only bcce-ps is inherently single-replica (two pollers double-process every document), and capping fsrest here made the multi-node ReadWriteMany storage profile unusable for the very case it exists to enable. The old rationale -- that fsrest and bcce-is address one EDI store through absolute paths, so a second replica is a second writer -- describes an ACCESS-MODE constraint, not a replica-count one: under RWX multiple writers are supported, and under RWO it is the fsrest->bcce-is podAffinity (BCCE-6092 / S4) that co-locates them. The residual hazard on a ZONE-scoped RWO class is documentation-only, since helm cannot read a StorageClass's provisioner at render time."
+    },
+    "resources": {
+      "type": "object",
+      "description": "Container resource requests/limits. DELIBERATELY OPEN: the resource-name space is Kubernetes' (cpu, memory, ephemeral-storage, and any extended resource a cluster defines), not this chart's. The same call is recorded on global.storage.preflight.resources in the umbrella schema."
+    },
+    "secrets": {
+      "type": "object",
+      "description": "RETIRED (BCCE-6027 / C4 follow-up). Declared PERMISSIVELY and on purpose: this chart's root is `additionalProperties: false`, and Helm validates the schema BEFORE rendering templates, so an undeclared retired key yields a bare `additional properties not allowed` instead of bcceCommon.assertRemovedValues' migration message. Declaring it keeps the guard reachable. Do not add constraints here -- the guard, not the schema, owns the rejection."
+    },
+    "securityContext": {
+      "type": "object",
+      "description": "Container-level securityContext. DELIBERATELY OPEN, same reason as podSecurityContext."
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "ClusterIP",
+            "NodePort",
+            "LoadBalancer"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "targetPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Free-form annotations for the Service."
+        },
+        "externalAccess": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "host": {
+              "type": "string"
+            },
+            "nodePort": {
+              "type": "integer",
+              "minimum": 30000,
+              "maximum": 32767
+            }
+          }
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "type": "boolean"
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Free-form annotations for the ServiceAccount."
+        },
+        "name": {
+          "type": "string",
+          "description": "Use an existing ServiceAccount. Blank derives the name; only meaningful with create:false."
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "title": "RETIRED -- the per-service storage tier",
+      "description": "RETIRED IN 1.8.0 (BCCE-6027 / P3-T1, defects S-6/S-7/S-13, design D1.2) and refused at render time by bcceCommon.assertRemovedSubchartStorage and by the chart-scoped `storage.mountPath` / `storage.pvc` entries in bcceCommon.assertRemovedValues. Replacement: global.storage.edi.hostPath.path (hostPath arm) and global.storage.edi.pvc.* (pvc arm), which move bcce-is and fsrest TOGETHER -- the point of the deletion is that fsrest only REFERENCES the shared EDI claim bcce-is owns, so a value set on this side could only ever point the reference somewhere the owner did not. Left DECLARED, and deliberately OPEN, for the same reason the retired global.storage.{hostPath,pvc} nodes are: Helm validates values against this schema BEFORE it renders any template, so an undeclared `storage` would print \"additional properties 'storage' not allowed\" -- whose obvious remedy is to delete the block, which on the pvc arm is how an operator loses track of the claim holding their EDI data -- instead of the guard's migration text, which names the replacement key leaf by leaf. Open rather than closed so that a MISSPELLING under it (storage.moed, storage.edi.siez) also reaches the guard: the guard's test is `hasKey .Values \"storage\"`, on the node."
+    },
+    "timezone": {
+      "type": "string",
+      "description": "TZ for the container, resolved by bcceCommon.timezone with global.timezone as the fallback."
+    }
+  },
+  "definitions": {
+    "tcpProbe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "tcpSocket": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        },
+        "initialDelaySeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

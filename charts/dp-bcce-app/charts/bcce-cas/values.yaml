@@ -1,0 +1,195 @@
+# NOTE: chart-level `namespace` was REMOVED. All services in a BCCE instance must
+# share one namespace (cross-service URLs resolve siblings in the caller's own
+# namespace). Use umbrella global.namespace; setting it here now fails the render.
+externalHost: ""
+
+# NOTE: chart-level `imagePullSecrets` was REMOVED (BCCE-6009).
+# It was read by NOTHING anywhere in the chart tree - declared in 8 subcharts, zero
+# consumers. Use global.imagePullSecrets.
+
+labels: {}
+annotations: {}
+
+# NOTE: chart-level `registryCredentials` was REMOVED (BCCE-6009, category G).
+# A BCCE instance pulls from ONE registry, so it needs ONE credential. The chart tier
+# created a near-duplicate dockerconfigjson Secret per service holding the same
+# password (measured: 6 charts with create=true -> 5 Secrets, vs 1 via global).
+# Use global.registryCredentials, or global.registryCredentials.existingSecret.
+
+# NOTE: chart-level `helperImages` was REMOVED (BCCE-6009, category G).
+# The helper utility is one shared image for the whole instance — no deployment needs
+# bcce-cas to use a different one from its siblings — so it has a single tier:
+# global.helperImages.helperUtility.{registry,repository,tag}.
+# Removing the chart tier also removes the partial-override trap it carried: setting
+# only `registry` or only `repository` aborted the render, and setting only `tag`
+# emitted `image: <registry>/:<tag>` — an empty repository that passes YAML, schema
+# and lint, then fails at pull time.
+
+replicaCount: 1
+
+image:
+  # NOTE: chart-level `registry` was REMOVED (BCCE-6009, category G). Services,
+  # protocols, supplements and the helper utility all come from ONE registry ->
+  # global.imageRegistry. BCCE-6322 removed the per-artifact registry override along
+  # with the `image` key it rode on: an artifact is named by `repo` + `tag` and the
+  # chart prefixes the registry itself, in bcceCommon.artifactImage.
+  repository: "bcce-cas"
+  tag: ""  # MANDATORY: set a non-empty image tag (e.g. 1.8.0.001)
+
+  # NOTE: `pullPolicy` and `pullSecrets` were REMOVED here (BCCE-6009, category G).
+  #
+  # pullPolicy  -> use global.imagePullPolicy. Pull policy is a property of the
+  #   environment, not of this service; no deployment needs bcce-cas to pull
+  #   differently from its siblings. The chart tier was also non-empty ("Always"),
+  #   which made global.imagePullPolicy unreachable — and the umbrella's own
+  #   `bcce-cas:` block then shadowed it a second time with IfNotPresent, so the
+  #   declared chart default never reached a rendered pod either.
+  #
+  # pullSecrets -> use global.imagePullSecrets. The chart tier did not merge with the
+  #   global list, it REPLACED it — and silently discarded the Secret that
+  #   registryCredentials.create had just generated.
+
+cas:
+  host: "bcce-cas"
+  port: 7070
+  cmsUrl: ""
+
+service:
+  # blank => bcceCommon.serviceType picks per global.installMode (standalone=NodePort / cp=ClusterIP); an explicit value wins (BCCE-5671)
+  type: ""
+  port: 7070
+  targetPort: 7070
+  annotations: {}
+  externalAccess:
+    enabled: true
+    host: ""
+    nodePort: 30020
+
+healthcheck:
+  readinessProbe:
+    enabled: true
+    httpGet:
+      path: /
+      port: 7070
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  livenessProbe:
+    enabled: true
+    httpGet:
+      path: /
+      port: 7070
+    initialDelaySeconds: 60
+    periodSeconds: 60
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 2Gi
+  requests:
+    cpu: 100m
+    memory: 512Mi
+
+# ============================================================================
+# JAVA OPTIONS
+# ============================================================================
+# BCCE-6131: bcce-cas had no JVM hook of any kind before this ticket (no javaOpts
+# key, no template call to bcceCommon.renderEnvWithJavaTZ -- see templates/
+# deployment.yaml for the template-side half of this change). Provisional: this
+# chart is not deployed on the measurement cluster, so these values are not yet
+# live-measured -- Step 5 confirms.
+#
+# ActiveProcessorCount below MUST equal max(1, floor(resources.limits.cpu in millicores / 1000)).
+# Sub-1-CPU limits (cms, cas: 500m) floor to 0 and clamp to 1 -- do not compute a lower value.
+# No template derives this automatically (BCCE-6131 non-goal) -- if you change limits.cpu,
+# change this value too. bcce-cas: limits.cpu is 500m -> ActiveProcessorCount=1.
+#
+# -XX:+UseG1GC is explicit, not incidental: cas sits at a sub-1-CPU limit, so
+# ActiveProcessorCount can never legally rise to 2 here without lying to the JVM about
+# a CPU budget that doesn't exist -- this flag is the ONLY way to keep G1 on this chart
+# (see the identical note in bcce-is/values.yaml for the HotSpot ergonomics mechanism).
+javaOpts: "-Xms1024m -Xmx1024m -XX:ActiveProcessorCount=1 -XX:+UseG1GC"
+
+# BCCE-6027 (S-4): fsGroup is 2000, not the legacy 3000. CAS/Dockerfile does
+# `groupadd bcceGroup --gid 2000` + `useradd bcceUser --uid 1100 --gid 2000`, so 2000 is the
+# process's own gid; gid 3000 exists in no image in the fleet. Not inert despite
+# there being no data volume -- fsGroup applies to the log4j secret volume this pod
+# mounts (design D3.2). Secret volumes are tmpfs, so nothing on disk migrates.
+# BCCE-6027 (S-25): seccompProfile RuntimeDefault, at POD level -- seccomp is one of
+# the few securityContext fields a container genuinely inherits, so one entry covers
+# the app container and every init container. PSA `restricted` requires it on every
+# workload and it was set on none.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1100
+  runAsGroup: 2000
+  fsGroup: 2000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+rbac:
+  create: true
+
+timezone: ""
+
+# BCCE-4941 (R1/R2): per-service log-level overrides. Empty string = inherit
+# global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over
+# the global switch. There is no `logging.fluentbit` here: the Fluent Bit
+# sidecar is ONE instance-wide setting, global.logging.fluentbit (BCCE-6564), and a chart-level
+# block fails the render.
+logging:
+  rootLevel: ""        # effective default: INFO
+  frameworkLevel: ""   # effective default: ERROR
+
+secrets:
+  log4j2:
+    existingSecret: ""
+    name: "bcce-cas-common-log4j2"
+    key: "log4j2.xml"
+    mountPath: "/usr/bcce-cas/log4j"
+    # BCCE-4941 (R6): chart-relative path, OR (via --set-file) literal file content;
+    # "" = ship the bundled default asset.
+    configFile: ""
+
+# BCCE-4941 (R7.1/R7.2): the bcce-log4j entry that used to be this list's sole default is
+# REMOVED -- deployment.yaml now renders it unconditionally, ahead of this (now genuinely
+# empty) operator-extensible list, deriving its path from secrets.log4j2.mountPath/.key
+# instead of a hardcoded literal that only agreed with them by coincidence. DECLARED
+# BREAKING CHANGE (R7.2/K4a): if your values file overrides this list, remove any
+# `bcce-log4j` entry you retyped into it -- a duplicate mountPath is hard-rejected by the
+# API server at `helm upgrade` (`must be unique`).
+volumeMounts: []
+
+initContainers:
+  # Wait for bcce-cms to be ready
+  # Ensures CMS service is available before starting Configuration API Server
+  waitForCms:
+    enabled: true
+    port: 6070
+    healthPath: "/cms/v1/serverInfo/status"
+    retryInterval: 5
+    timeout: 300
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+env: []

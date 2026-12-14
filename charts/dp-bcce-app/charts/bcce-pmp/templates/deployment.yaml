@@ -1,0 +1,352 @@
+{{- include "bcceCommon.assertRemovedValues" . -}}
+{{- /* BCCE-6070: reject, rather than silently discard, a passphrase the chart
+       cannot deliver. Safe by construction -- default passphrase "" never trips
+       any of these three. See design §4.5. */}}
+{{- if .Values.ssl.privateKey.passphrase }}
+{{- if .Values.ssl.privateKey.existingSecret }}
+{{- fail (printf "BCCE-6070: %s.ssl.privateKey.passphrase is set together with ssl.privateKey.existingSecret. The chart creates no Secret in that mode, so the passphrase would be silently discarded. Add a %q data key to your own Secret instead, or unset existingSecret." .Chart.Name (.Values.ssl.privateKey.passphraseKey | default "passphrase")) }}
+{{- end }}
+{{- if not .Values.ssl.enabled }}
+{{- fail (printf "BCCE-6070: %s.ssl.privateKey.passphrase is set but ssl.enabled is false, so no TLS material is rendered and the passphrase would be silently discarded. Set ssl.enabled=true or remove the passphrase." .Chart.Name) }}
+{{- end }}
+{{- if eq .Values.ssl.privateKey.passphraseKey .Values.ssl.privateKey.key }}
+{{- fail (printf "BCCE-6070: %s.ssl.privateKey.passphraseKey (%q) collides with ssl.privateKey.key. The Secret would emit that data key twice and the mounted private-key file would silently become the passphrase instead. Use a different passphraseKey." .Chart.Name .Values.ssl.privateKey.passphraseKey) }}
+{{- end }}
+{{- end }}
+{{- /* BCCE-6027: image.tag guard moved to bcceCommon.imageTag (accepts global.imageTag too). */ -}}
+{{- /* BCCE-6375: ONE gate for the main container's read-only root filesystem and the emptyDirs
+     that make it workable -- the securityContext, the volumeMounts and the volumes below all read
+     this, so the three can never disagree. cp mode only, as for bcce-cms, bcce-is and bcce-ps; for
+     PMP that is a scope choice (the image bakes nothing at the mounted paths), so standalone renders
+     exactly as before. */ -}}
+{{- $readOnlyRoot := eq (include "bcceCommon.installMode" .) "cp" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bcce-pmp.fullname" . }}
+  namespace: {{ include "bcce-pmp.namespace" . }}
+  labels:
+    {{- include "bcce-pmp.labels" . | nindent 4 }}
+  {{- with (include "bcce-pmp.annotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "bcce-pmp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bcce-pmp.selectorLabels" . | nindent 8 }}
+        {{- include "bcceCommon.podLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "bcce-pmp.checksumConfig" . }}
+        checksum/secret-log4j2: {{ include "bcce-pmp.checksumSecretLog4j2" . }}
+        checksum/secret-private-key: {{ include "bcce-pmp.checksumSecretPrivateKey" . }}
+        checksum/secret-certificate: {{ include "bcce-pmp.checksumSecretCertificate" . }}
+        {{- /* BCCE-5972: rolls the pod when only the fluent-bit config body changes — fluent-bit
+               does not watch its config file, so without this a ConfigMap-only upgrade would
+               leave the sidecar serving the old config. Gated with the sidecar, so the gate-off
+               render is untouched. */}}
+        {{- if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}
+        checksum/configmap-fluentbit: {{ include "bcce-pmp.checksumConfigMapFluentbit" . }}
+        {{- end }}
+        {{- with (include "bcceCommon.restartAnnotation" .) }}{{- . | nindent 8 }}{{- end }}
+    spec:
+      {{- with include "bcceCommon.imagePullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "bcce-pmp.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.initContainers.waitForCms.enabled }}
+      initContainers:
+        {{- if .Values.initContainers.waitForCms.enabled }}
+        - name: wait-for-cms
+          image: {{ include "bcceCommon.helperUtilityImage" . }}
+          imagePullPolicy: {{ include "bcceCommon.helperUtilityPullPolicy" . }}
+          {{- /* BCCE-6323: `java -jar` is CORRECT HERE, and only because CHECK_TYPE=checkurl needs
+                 no JDBC driver. `java -jar` ignores -cp, so this form gets the helper jar and
+                 NOTHING ELSE. A check that touches a database must go through the image
+                 ENTRYPOINT or call /app/bcce-helper-utility.sh explicitly -- that wrapper is
+                 what assembles the driver classpath from /app/drivers and the mounted
+                 supplement bundle. See bcceCommon.storagePreflightContainers for the same
+                 note. */}}
+          command: ['java', '-jar', '/app/bcce-helper-utility.jar']
+          env:
+            - name: CHECK_TYPE
+              value: "checkurl"
+            - name: URL
+              value: "http://{{ printf "%s.%s.svc.cluster.local" (include "bcceCommon.siblingFullname" (dict "context" . "chart" "bcce-cms")) (include "bcce-pmp.namespace" .) }}:{{ .Values.initContainers.waitForCms.port }}{{ .Values.initContainers.waitForCms.healthPath }}"
+            - name: EXPECTED_STATUS
+              value: "200,302"
+            - name: RETRY_INTERVAL
+              value: "{{ .Values.initContainers.waitForCms.retryInterval }}"
+            - name: TIMEOUT
+              value: "{{ .Values.initContainers.waitForCms.timeout | default 300 }}"
+            - name: RESULT_FILE
+              value: "/tmp/cms-check-result"
+          {{- /* BCCE-6375: the root filesystem is read-only, so RESULT_FILE and the JVM's temp
+                 files land on the pod's init-tmp emptyDir. */}}
+          volumeMounts:
+            - name: init-tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.initContainers.waitForCms.resources | nindent 12 }}
+          {{- /*
+            BCCE-6027 (S-18): 1100/2000 is the bcce-helper-utility image's OWN identity --
+            `groupadd bcceGroup --gid 2000` + `useradd bcceUser --uid 1100 --gid 2000`,
+            `chown -R bcceUser.bcceGroup /app`, `USER bcceUser`. uid 1000 does NOT
+            exist in that image. It only ever worked
+            because /app/*.jar is 0644 (COPY default) and world-read let uid 1000 read a
+            file owned by 1100:2000 -- so any hardening pass tightening /app to 0640
+            CrashLoops every one of these at once. runAsGroup was also unset, so gid fell
+            through from the pod: the process ran uid 1000 / gid 2000 with no passwd
+            entry, satisfying runAsNonRoot numerically while getpwuid() failed and
+            user.name / user.home stayed unresolvable.
+
+            NOTE this container deliberately does NOT match its pod, which runs uid 1000.
+            That is correct on both sides: the bcce-pmp image is a Node image whose `USER
+            node` really is uid 1000, while the helper image it runs here is not. The pod
+            value is out of scope here (its runAsGroup 2000 vs image gid 1000 mismatch is
+            P1-T18, image-side hygiene).
+
+            BCCE-6027 (P1-T19) -- THIS IS THE EXCEPTION, DO NOT "TIDY" IT AWAY.
+            P1-T19's rule is identity at POD level, hardening explicit per container,
+            and it deleted exactly this triple from the identical wait-for-cms in
+            bcce-cas and fsrest. It is deliberately KEPT here, for the reason stated
+            immediately above: those two pods run 1100 so inheritance is a no-op, this
+            one runs 1000 so inheritance would re-create S-18.
+
+            The rule for the whole fleet, stated once: a container overrides identity
+            ONLY when it runs a different image whose required identity differs from
+            the pod's. Three containers in the chart qualify -- this one, the same
+            container in bcce-as, and the fluent-bit sidecar in
+            bcce-common/templates/_fluentbit.tpl. Nothing else may.
+          */}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1100
+            runAsGroup: 2000
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: bcce-pmp
+          {{- /* BCCE-6375: in cp mode readOnlyRootFilesystem is forced true, whatever the values say;
+                 standalone renders securityContext exactly as given. See $readOnlyRoot at the top. */}}
+          {{- $securityContext := deepCopy .Values.securityContext }}
+          {{- if $readOnlyRoot }}
+          {{- $_ := set $securityContext "readOnlyRootFilesystem" true }}
+          {{- end }}
+          securityContext:
+            {{- toYaml $securityContext | nindent 12 }}
+          image: {{ include "bcceCommon.image" . }}
+          imagePullPolicy: {{ include "bcceCommon.imagePullPolicy" (dict "ctx" .) }}
+          {{- /* BCCE-6375: no command override in any mode. The cp-only `sed -i` that rewrote
+                 views/index.html (BCCE-5757/5872) is gone -- it edited the image's own filesystem,
+                 which a read-only root forbids, and it failed silently there. The PMP server now
+                 applies BASE_HREF to index.html in memory at startup (TCM/src/main/common/indexPage.ts),
+                 so this chart must only ever ship with a PMP image that carries that code. */}}
+          ports:
+            - containerPort: {{ .Values.pmp.port }}
+              protocol: TCP
+          env:
+            {{- if eq (include "bcceCommon.installMode" .) "cp" }}
+            {{- $seg := (.Values.ingress | default dict).pathSegment | default "pmp" }}
+            # BCCE-5872: base-href = the full external subpath the ingress strips (must end in /) =
+            # capabilityInstancePath (<prefix>/<instance>) + "/<seg>/". Consumed by the PMP server at startup
+            # (BCCE-6375, TCM/src/main/common/indexPage.ts), which substitutes it into index.html in memory.
+            # Always ABSOLUTE: capabilityPathPrefix trims a trailing "/" but never adds a leading one, so a
+            # prefix typed as "tibco/bc" used to yield a RELATIVE base href. The leading "/" here (collapsed
+            # by the replace when the prefix already has one) fixes that, and the server rejects anything
+            # that is not an absolute path rather than writing it into the page.
+            - name: BASE_HREF
+              value: {{ printf "/%s/%s/" (include "bcceCommon.capabilityInstancePath" .) $seg | replace "//" "/" | quote }}
+            {{- end }}
+            {{- if .Values.ssl.enabled }}
+            - name: ssl_enabled
+              value: "true"
+            - name: ssl_private_key
+              value: {{ .Values.ssl.privateKey.mountPath }}/{{ .Values.ssl.privateKey.key }}
+            - name: ssl_certificate
+              value: {{ .Values.ssl.certificate.mountPath }}/{{ .Values.ssl.certificate.key }}
+            {{- /* BCCE-6070: passphrase for an ENCRYPTED private key. secretKeyRef, not
+                   a plaintext value -- travels with the key in the same Secret as
+                   "bcce-pmp.privateKeySecretName". optional: true is DELIBERATE and
+                   required for backward compatibility: an existingSecret from before
+                   this change, or a chart-created Secret with the (default) empty
+                   passphrase, has no such key, and this must not block the pod from
+                   starting either way. An absent/empty passphrase is a measured no-op
+                   against an unencrypted key. */}}
+            - name: ssl_private_key_passphrase
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bcce-pmp.privateKeySecretName" . }}
+                  key: {{ .Values.ssl.privateKey.passphraseKey | default "passphrase" }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.pmp.redirectUrl }}
+            - name: pmp.redirect.url
+              value: {{ .Values.pmp.redirectUrl | quote }}
+            {{- end }}
+            {{- $tz := include "bcceCommon.effectiveTimezone" . | trim }}
+            {{- if $tz }}
+            - name: TZ
+              value: {{ $tz | quote }}
+            {{- end }}
+            - name: PMP_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcce-pmp.fullname" . }}-configmap
+                  key: PMP_HOST
+            - name: PMP_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcce-pmp.fullname" . }}-configmap
+                  key: PMP_PORT
+            - name: PMP_CMS_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcce-pmp.fullname" . }}-configmap
+                  key: PMP_CMS_URL
+            - name: ENABLE_RECAPTCHA
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcce-pmp.fullname" . }}-configmap
+                  key: ENABLE_RECAPTCHA
+            - name: RECAPTCHA_SITE_KEY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "bcce-pmp.fullname" . }}-configmap
+                  key: RECAPTCHA_SITE_KEY
+            {{- /* BCCE-4941 (R7.1/R7.2): rendered explicitly and unconditionally, ahead of
+                   the (now genuinely NODE_OPTIONS-only) generic range below -- was a
+                   hardcoded literal in that list, agreeing with secrets.log4j2.mountPath/.key
+                   only by coincidence. */}}
+            - name: log4j2_configurationFile
+              value: {{ printf "%s/%s" .Values.secrets.log4j2.mountPath .Values.secrets.log4j2.key | quote }}
+            {{- /* BCCE-4941 (R1/R2): the two global/per-service log-level switches.
+                   frameworkLevel is a documented no-op here (AC4) -- bcce-pmp has no
+                   framework loggers -- but the env var is still emitted for shape
+                   consistency with the other seven services. */}}
+            - name: BCCE_LOG_LEVEL
+              value: {{ include "bcceCommon.logging.rootLevel" . | quote }}
+            - name: BCCE_FRAMEWORK_LOG_LEVEL
+              value: {{ include "bcceCommon.logging.frameworkLevel" . | quote }}
+            {{- range .Values.env }}
+            - name: {{ .name }}
+              {{- if .value }}
+              value: {{ .value | quote }}
+              {{- else if .valueFrom }}
+              valueFrom:
+                {{- toYaml .valueFrom | nindent 16 }}
+              {{- end }}
+            {{- end }}
+          {{- if .Values.healthcheck.readinessProbe.enabled }}
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.healthcheck.readinessProbe.tcpSocket.port }}
+            initialDelaySeconds: {{ .Values.healthcheck.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.readinessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.healthcheck.livenessProbe.enabled }}
+          livenessProbe:
+            tcpSocket:
+              port: {{ .Values.healthcheck.livenessProbe.tcpSocket.port }}
+            initialDelaySeconds: {{ .Values.healthcheck.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthcheck.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthcheck.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthcheck.livenessProbe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            {{- /* BCCE-4941 (R7.1/R7.2): rendered explicitly and unconditionally, ahead of the
+                   (now genuinely empty-by-default) operator-extensible list below -- was a
+                   hardcoded entry in that list, agreeing with secrets.log4j2.mountPath only by
+                   coincidence (R7.1's "two live values" hazard, same class as is/gs/cas/as). */}}
+            - name: bcce-log4j
+              mountPath: {{ .Values.secrets.log4j2.mountPath }}
+              readOnly: true
+            {{- /* BCCE-5972: `with`, not a bare toYaml — an empty/nil list makes toYaml emit the
+                   scalar `[]`/`null`, and the gated fluent-bit mount appended below would then be
+                   a list item under a scalar (invalid YAML). Guarded, the key just gets its
+                   entries from the blocks that follow. */}}
+            {{- with .Values.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.ssl.enabled }}
+            - name: bcce-private-key
+              mountPath: {{ .Values.ssl.privateKey.mountPath }}
+            - name: bcce-certificate
+              mountPath: {{ .Values.ssl.certificate.mountPath }}
+            {{- end }}
+            {{- /* BCCE-6375: the root filesystem is read-only in cp mode; these are the only paths PMP
+                   writes, measured on a running instance -- logs/server.log, npm's own logs under
+                   ~/.npm, and Node's compile cache in /tmp (the image's own cache there is
+                   regenerated). The SPA base href is set by the PMP server in memory, so nothing is
+                   written into views/ any more. */}}
+            {{- if $readOnlyRoot }}
+            - name: pmp-logs
+              mountPath: /usr/bcce-pmp/logs
+            - name: pmp-npm
+              mountPath: /home/node/.npm
+            - name: pmp-tmp
+              mountPath: /tmp
+            {{- end }}
+            {{- /* BCCE-5687: shared log dir the fluent-bit sidecar tails (gated on global.logging.fluentbit.enabled, BCCE-6564) */}}
+            {{- with (include "bcceCommon.fluentbitAppLogMount" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+        {{- /* BCCE-5687: in-pod fluent-bit log shipper sidecar (gated) */}}
+        {{- with (include "bcceCommon.fluentbitSidecar" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      volumes:
+        {{- /* BCCE-6375: /tmp for the init containers, whose root filesystems are read-only.
+               Kept apart from any /tmp the service container uses, so init leftovers never
+               reach the service. emptyDir: {} with no sizeLimit, as everywhere in the chart. */}}
+        - name: init-tmp
+          emptyDir: {}
+        {{- /* BCCE-6375: the main container's writable paths in cp mode -- see its volumeMounts. */}}
+        {{- if $readOnlyRoot }}
+        - name: pmp-logs
+          emptyDir: {}
+        - name: pmp-npm
+          emptyDir: {}
+        - name: pmp-tmp
+          emptyDir: {}
+        {{- end }}
+        - name: bcce-log4j
+          secret:
+            {{- /* BCCE-6564 D23: the pod picks its log4j2 Secret -- the -fluentbit twin (carries the /bcce-logs file appender) only with the switch on, the plain one otherwise. Both always render, so a toggle rewrites neither. existingSecret still wins. */}}
+            secretName: {{ if .Values.secrets.log4j2.existingSecret }}{{ .Values.secrets.log4j2.existingSecret }}{{ else }}{{ include "bcce-pmp.fullname" . }}-log4j2{{ if eq (include "bcceCommon.fluentbitEnabled" .) "true" }}-fluentbit{{ end }}{{ end }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- if .Values.ssl.enabled }}
+        - name: bcce-private-key
+          secret:
+            secretName: {{ include "bcce-pmp.privateKeySecretName" . }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        - name: bcce-certificate
+          secret:
+            secretName: {{ include "bcce-pmp.certificateSecretName" . }}
+            defaultMode: {{ include "bcceCommon.secretDefaultMode" . }}
+        {{- end }}
+        {{- /* BCCE-5687: shared emptyDir + fluent-bit config CM (gated) */}}
+        {{- with (include "bcceCommon.fluentbitVolumes" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler

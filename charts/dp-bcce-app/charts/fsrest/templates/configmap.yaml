@@ -1,0 +1,34 @@
+{{- /*
+  BCCE-6027 (P1-T12): the five keys below name sub-directories of the shared EDI store,
+  and the storage preflight creates that store's sub-directories from
+  bcceCommon.ediSubdirs. Those two sets MUST agree -- a key naming a directory nothing
+  creates is a runtime failure fsrest reports as a missing file.
+
+  Until now the agreement was only asserted in a comment, and the comment was wrong: the
+  deleted init-edi-dirs container carried its six names as literal strings, the five keys
+  came from five separate path helpers, and the two had ALREADY drifted (`retainjobs` is
+  created and named by no key -- deliberately; it is fsrest's own retained-jobs area and
+  is not exported as an env). This loop makes the claim true instead of restating it: each
+  of the five basenames must be a member of the canonical set, or the render fails here
+  naming the offender.
+*/ -}}
+{{- $ediSubdirs := include "bcceCommon.ediSubdirs" . | fromYamlArray -}}
+{{- range $dir := (list (include "fsrest.dataDir" .) (include "fsrest.guidelineDir" .) (include "fsrest.mapDir" .) (include "fsrest.jobsDir" .) (include "fsrest.controlDir" .)) -}}
+{{- if not (has (base $dir) $ediSubdirs) -}}
+{{- fail (printf "fsrest: FSREST_*DIR key points at %q, whose basename %q is not in bcceCommon.ediSubdirs (%v). Nothing creates that directory -- add it to the canonical set or correct the helper." $dir (base $dir) $ediSubdirs) -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fsrest.fullname" . }}-configmap
+  namespace: {{ include "fsrest.namespace" . }}
+  labels:
+    {{- include "fsrest.labels" . | nindent 4 }}
+data:
+  FSREST_LOGLEVEL: {{ include "fsrest.resolvedLogLevel" . | quote }}
+  FSREST_DATADIR: {{ include "fsrest.dataDir" . | quote }}
+  FSREST_GUIDELINEDIR: {{ include "fsrest.guidelineDir" . | quote }}
+  FSREST_MAPDIR: {{ include "fsrest.mapDir" . | quote }}
+  FSREST_JOBSDIR: {{ include "fsrest.jobsDir" . | quote }}
+  FSREST_CONTROLDIR: {{ include "fsrest.controlDir" . | quote }}

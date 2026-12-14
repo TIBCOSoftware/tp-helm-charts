@@ -1,0 +1,135 @@
+{{- /*
+  BCCE-6027 (design D1.6) — the single call site for the UMBRELLA-SCOPE render guards.
+
+  THIS FILE DELIBERATELY RENDERS NOTHING. It is not a manifest; it exists so that guards
+  that must see the WHOLE release — not one subchart's slice of it — run exactly ONCE,
+  unconditionally. NINE kinds live here today, listed below IN THE ORDER THEY RUN — which is
+  the order that matters, because Helm aborts on the FIRST fail() and this list is what a reader
+  uses to predict which single message they will see.
+
+  THAT ORDERING CLAIM HAS BEEN FALSE TWICE, AND THE SECOND TIME WAS INSIDE THE FIX FOR THE
+  FIRST. Before BCCE-6027 / P3-T3 the header said "four" over five bullets and listed G-A third
+  and G-G fifth where the code ran G-G third and G-A fourth. P3-T3 corrected the count, added
+  G-E, and wrote the paragraph claiming the order was now reconciled — but reordered nothing:
+  it left G-A and G-H ahead of G-G in the list while the includes still ran G-G first. C2 and C3
+  then carried the list forward unchanged, so the sentence asserting the order was correct
+  outlived the correction it described. Reordered for real in BCCE-6027 / C5. If you add a
+  guard, MOVE THE BULLET as well as adding it; a list that is merely nearly-ordered is worse
+  than an unordered one, because it invites the reader to trust it.
+
+    - bcceCommon.assertRemovedGlobals — global-tier retirements. A `global.*` key is
+      visible from all nine subcharts, so no single subchart owns the check.
+    - bcceCommon.assertNamespaceMatchesRelease (BCCE-6121) — global.namespace, when set,
+      must agree with .Release.Namespace. Same shape as the row above: a `global.*` key
+      visible from every subchart, owned by nobody, needing only .Values.global and
+      .Release — not a subchart's resolved view — so it belongs here and not inside any
+      chart-scoped template. Placed second, right after the retirements: cheapest-fix-first
+      is still the rule, and namespace coherence is the most fundamental of the checks that
+      remain.
+    - bcceCommon.assertRemovedSubchartStorage (BCCE-6027 / P3-T1, defects S-7/S-9) — the
+      per-service `<chart>.storage.*` tier, deleted from bcce-is, bcce-ps and fsrest. This
+      one is a CHART-scoped key hosted at the umbrella on purpose, which is the exception to
+      the rule the next paragraph states: all three of those charts ship `enabled: false`, so
+      an assertRemovedValues entry would have been silent in a default install — exactly where
+      a carried-forward 1.7.x values file lands.
+    - bcceCommon.assertRemovedSubchartGsToken (BCCE-5697 / v3) — the
+      `bcce-gs.secrets.combined.*` tier, retired when the GS startup-token Secret moved out
+      of the bcce-gs subchart and into templates/secret-gs-token.yaml next door. Hosted here
+      for the identical reason as the row above, and it is MEASURED rather than argued: same
+      tree, same `--set bcce-gs.secrets.combined.dir=...`, GS enabled → hard fail, GS
+      DISABLED → rc=0 with the guard never firing. The CP recipe ships
+      `bcce-gs: enabled: false`, so the silent arm was the supported one.
+    - bcceCommon.assertSharedStoreCoherence (guard G-E, defect S-7/S-9) — CROSS-SUBCHART
+      coherence: the `data` and `edi` stores are shared BY DEFINITION, but every leaf of
+      resolvedStorage reads a per-service tier ahead of the global one and nothing
+      cross-checks the answers, so one override moves one consumer and strands the other.
+      Invisible at runtime — the container mount paths stay identical on both sides of a
+      split, so nothing inside either pod can see the divergence.
+    - bcceCommon.assertEdiStoreOwner (guard G-F, defect S-5) — CROSS-SUBCHART coherence:
+      fsrest mounts the shared EDI claim that bcce-is owns and creates, so enabling fsrest
+      with bcce-is disabled in pvc mode references a claim nothing emits. Its condition
+      spans two subcharts' values, which no subchart's own .Values can see.
+      Its switched-off arm, checked first, also refuses fsrest when global.storage.edi.enabled is false, in every mode.
+    - bcceCommon.assertExclusiveClaimSource (guard G-J, design DEC-10) — a store that sets
+      createPVC AND existingClaimName. values.yaml has called the two mutually exclusive
+      since the chart was imported and nothing checked it: the chart emits a PVC manifest
+      carrying the ADOPTED name, which either fails the install on ownership metadata or
+      provisions an empty claim under the name the operator believes holds their data.
+    - bcceCommon.assertStorageClassIntent (guard G-A, defect S-17) — a shared store
+      (`data` or `edi`) about to be created at ReadWriteMany with no storageClass named.
+      Evaluated through bcce-is's resolved view of both stores, since P2-T1 made bcce-is
+      the creator of both.
+    - bcceCommon.assertSingleReplica (guard G-H, defect S-21; RESCOPED by BCCE-6092 / S3)
+      — bcce-ps configured with replicaCount > 1, which double-processes every polled
+      document. bcce-is and fsrest were dropped from its scope: only bcce-ps is inherently
+      single-replica, and scaling the other two is what the multi-node ReadWriteMany
+      storage profile exists to enable.
+
+  Why it needs a file of its own:
+
+    - In one place, owned by nobody in particular. assertRemovedValues is called from all
+      nine subchart deployments because the keys it rejects are chart-scoped. Hosting a
+      `global.*` check there makes the failure blame a subchart for a value the operator
+      set in the global block, and WHICH subchart depends on Helm's template load order.
+      (Measured: Helm aborts on the first fail(), so it is one misleading message rather
+      than the nine design D1.6 predicts — the design's conclusion is right, its stated
+      reason is not.) Worse, a chart-scoped guard only runs for charts that render, so it
+      would acquire a silent off-switch.
+
+    - Unconditionally. Every OTHER template in this directory is gated —
+      secret-registry.yaml on shouldCreateRegistrySecret, secret-license.yaml on
+      licenseFileEnabled, database-*.yaml and search-configmap.yaml on the install mode
+      and on whether a connection is configured at all. A guard hosted inside any of
+      them would stop running the moment its host's gate closed, and the render would
+      go green with the retired key still sitting in the values file. A guard that can
+      silently not run is worse than no guard.
+
+  Helm renders this file, gets nothing but comments, and emits no document — so the
+  object count in both install modes is unchanged. The only observable effect is the
+  fail() inside the guards.
+
+  Add future global-tier retirements to assertRemovedGlobals, and future cross-subchart
+  coherence checks as a new helper called from here — not as logic in this file. Note that
+  Helm aborts on the FIRST fail(), so the order of the includes below is the order in which
+  an operator with two mistakes sees them; retirements first is deliberate, since a retired
+  key is the cheaper fix and may itself be what mis-shaped the storage resolution. That is
+  not hypothetical: before BCCE-6027 / P3-T1 a carried-forward `bcce-ps.storage.mode` surfaced
+  as G-E's "the shared `data` store resolves to TWO DIFFERENT backing stores", a true statement
+  about the symptom at the moment the operator needed to be told about the key.
+
+  THIS ORDERING GUARANTEE IS SCOPED TO THIS FILE (BCCE-6121). "The order below is what an
+  operator with two mistakes sees first" holds only AMONG the guards hosted here — Helm
+  aborts on the first fail() anywhere in the chart, and template execution order is NOT the
+  textual order of the includes below. A subchart-hosted fail() (e.g. a chart's own
+  db-profile check) can win the whole-chart race and abort the render before this file is
+  reached at all, for an input that would also have failed one of the guards below. Do not
+  assume a guard added here is guaranteed to be what an operator sees first; it is only
+  guaranteed to be first AMONG THIS FILE'S OWN GUARDS.
+
+  G-J IS ORDERED BEFORE G-A, AND THAT ORDER IS LOAD-BEARING (BCCE-6027 / C5, DEC-10). Both can
+  be outstanding at once (createPVC true, a name pinned, RWX, no class) and G-A's escapes do
+  not clear G-J — naming a StorageClass leaves the chart creating a claim it was told already
+  exists — while dropping createPVC clears both, since G-A's condition opens with
+  `$storage.pvc.createPVC`.
+
+  G-E IS ORDERED BEFORE G-F, G-J AND G-A, AND THAT ORDER IS LOAD-BEARING TOO (BCCE-6027 /
+  P3-T3). Those three each resolve the stores through bcce-is's eyes ALONE, through a single
+  synthetic context. If the store is split, their verdict describes bcce-is's half only — so
+  G-A can report "the claim bcce-is is about to create needs a storageClass", perfectly
+  correctly, while bcce-ps is pointed at a different volume entirely and nothing mentions it.
+  G-E is the only guard here that reads more than one chart's resolution, so it establishes
+  that the single-context assumption holds before any guard that rests on it reports. G-E and
+  G-F can never both fire — G-E skips a store with fewer than two enabled consumers, which is
+  precisely G-F's case — so their relative order costs nothing.
+  G-F's switched-off arm can see two consumers, but both then resolve the store identically, so G-E stays silent.
+*/ -}}
+{{- include "bcceCommon.assertRemovedGlobals" . -}}
+{{- include "bcceCommon.assertNamespaceMatchesRelease" . -}}
+{{- include "bcceCommon.assertRemovedSubchartStorage" . -}}
+{{- include "bcceCommon.assertRemovedSubchartGsToken" . -}}
+{{- include "bcceCommon.assertSharedStoreCoherence" . -}}
+{{- include "bcceCommon.assertEdiStoreOwner" . -}}
+{{- include "bcceCommon.assertExclusiveClaimSource" . -}}
+{{- include "bcceCommon.assertStorageClassIntent" . -}}
+{{- include "bcceCommon.assertSingleReplica" . -}}
+{{- include "bcceCommon.search.assertNotRdbmsWithResource" . -}}

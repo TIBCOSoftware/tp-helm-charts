@@ -1,0 +1,29 @@
+{{- /*
+  bcce-cms web-UI / HTTP ingress (BCCE-5946 T11)
+
+  bcce-cms (ConfigStore Management Server) is a Spring Boot REST application
+  (NOT an Angular SPA — no index.html fallback), served on service port 6070.
+  In CP mode it can be exposed on the DP's OWN ingress controller (nginx OR
+  traefik — controller-agnostic via bcceCommon.capabilityIngress, BCCE-5946)
+  under the shared-host + instance-subpath model:
+
+      https://<fqdn>/<prefix>/<instance>/cms(/...)  ->  rewrite /$2  ->  bcce-cms:6070
+
+  where <prefix> = global.cp.capability.pathPrefix (fully configurable; wizard
+  default /tibco/bcce/<dp_id>). Non-SPA rewrite-only passthrough
+  (rewriteMode: rewriteonly), no base-href.
+
+  OPT-IN, DEFAULT OFF: unlike the other web UIs, bcce-cms ingress is disabled by
+  default (values.yaml ships an explicit `ingress.enabled: false`). The helper
+  AUTO-ENABLES ingress in CP mode when the value is absent, so the explicit
+  `false` is REQUIRED to keep cms un-exposed unless the operator sets
+  `bcce-cms.ingress.enabled: true`. All logic lives in the shared
+  bcceCommon.capabilityIngress helper. Renders only when global.installMode == cp
+  AND ingress.enabled == true.
+
+  Backend protocol (BCCE-5955): CP terminates TLS at the ingress, so cms runs
+  plain HTTP — there is NO backend-HTTPS on any controller. capabilityIngress
+  fails fast if cms is ever configured for an HTTPS backend (ssl.enabled: true or
+  ingress.backendProtocol: HTTPS); set backendProtocol: HTTP (the default).
+*/ -}}
+{{- include "bcceCommon.capabilityIngress" (dict "context" . "title" "BCCE CMS" "description" "BCCE ConfigStore Management Server (bcce-cms)") }}

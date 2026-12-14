@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+    <CustomLevels>
+    <CustomLevel name="VERBOSE" intLevel="550" />
+    </CustomLevels>
+	<Appenders>
+		<Console name="Console" target="SYSTEM_OUT">
+			<!--PatternLayout pattern="%d{YYYY-MM-dd HH:mm:ss} [%t] %-5p %c{1}:%L - %msg%n" /-->
+			<PatternLayout pattern="%d{yyyy MMM dd HH:mm:ss:SSS z} [%t] %-5p %c{1}:%L - %msg%n" />
+		</Console>
+		<!-- BCCE-5687 (o11y logging): ship-to-ES file sink. Writes a formattedlog-shaped line
+		     ("<ISO-ts,comma-millis> <LEVEL> <msg>") to the shared emptyDir (/bcce-logs) so the
+		     in-pod fluent-bit sidecar's `formattedlog` parser extracts log_level cleanly.
+
+		     THIS FILE IS THE FLUENT-BIT VARIANT of config/log4j2.xml (BCCE-5972 on the port), and
+		     it is the reason this appender is not in the base asset. Both are static chart assets,
+		     not templates, so an appender written into the base file cannot be gated at all: it
+		     would be baked into the log4j2 Secret by .Files.Get in EVERY install mode, including
+		     standalone, where /bcce-logs is not mounted. Measured with log4j-core 2.25.4 as a
+		     non-root UID against a root-owned container root: the JVM survives and Console still
+		     works, but every start emits a 78-line StatusLogger dump with 9 ERRORs
+		     ("java.io.IOException: Could not create directory /bcce-logs" plus one
+		     "Unable to locate appender BcceLogFile" per Logger). The log4js services (bcce-as,
+		     bcce-pmp) fail harder still - configure() THROWS EACCES and kills the process.
+
+		     This file is rendered as the <service>-log4j2-fluentbit Secret on EVERY install, beside
+		     the <service>-log4j2 Secret built from config/log4j2.xml (BCCE-6564 D23). Neither Secret
+		     follows the switch; the POD picks one by secretName, and mounts this one only when
+		     global.logging.fluentbit.enabled is true - the same switch that mounts the /bcce-logs
+		     emptyDir. Appender and mount therefore ship together or not at all, and a toggle
+		     rewrites neither Secret under a running pod.
+
+		     KEEP IN SYNC WITH config/log4j2.xml: this file is that file plus the BcceLogFile
+		     appender below and one extra AppenderRef per Logger. Any edit to the base asset that
+		     is not mirrored here silently applies only to installs with the switch off. -->
+		<RollingFile name="BcceLogFile" fileName="/bcce-logs/bcce-ps.log"
+		             filePattern="/bcce-logs/bcce-ps-%i.log">
+			<PatternLayout pattern="%d{yyyy-MM-dd'T'HH:mm:ss,SSS} %p %c{1}:%L - %msg%n" />
+			<Policies>
+				<SizeBasedTriggeringPolicy size="20 MB" />
+			</Policies>
+			<DefaultRolloverStrategy max="3" />
+		</RollingFile>
+	</Appenders>
+	<Loggers>
+		<Logger name="org.springframework.transaction" level="${env:BCCE_FRAMEWORK_LOG_LEVEL:-ERROR}" additivity="false">
+			<AppenderRef ref="Console" />
+			<AppenderRef ref="BcceLogFile" />
+		</Logger>
+		<Logger name="org.springframework.orm.jpa" level="${env:BCCE_FRAMEWORK_LOG_LEVEL:-ERROR}" additivity="false">
+			<AppenderRef ref="Console" />
+			<AppenderRef ref="BcceLogFile" />
+		</Logger>
+		<Logger name="org.hibernate.orm.connections.pooling" level="${env:BCCE_FRAMEWORK_LOG_LEVEL:-ERROR}" additivity="false">
+			<AppenderRef ref="Console" />
+			<AppenderRef ref="BcceLogFile" />
+		</Logger>
+		<Logger name="org.hibernate" level="${env:BCCE_FRAMEWORK_LOG_LEVEL:-ERROR}" additivity="false">
+			<AppenderRef ref="Console" />
+			<AppenderRef ref="BcceLogFile" />
+		</Logger>
+		<Logger name="org.apache.coyote.http11.Http11Processor" level="${env:BCCE_FRAMEWORK_LOG_LEVEL:-ERROR}" additivity="false">
+      		<AppenderRef ref="Console"/>
+      		<AppenderRef ref="BcceLogFile"/>
+    	</Logger>
+    	<Logger name="sun.net.www.protocol.http.HttpURLConnection" level="${env:BCCE_FRAMEWORK_LOG_LEVEL:-ERROR}" additivity="false">
+      		<AppenderRef ref="Console"/>
+      		<AppenderRef ref="BcceLogFile"/>
+    	</Logger>
+		<Root level="${env:BCCE_LOG_LEVEL:-INFO}">
+			 <AppenderRef ref="Console" />
+			 <AppenderRef ref="BcceLogFile" />
+		</Root>
+	</Loggers>
+</Configuration>

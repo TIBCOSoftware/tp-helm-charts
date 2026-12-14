@@ -1,0 +1,378 @@
+nameOverride: ""
+fullnameOverride: ""
+# NOTE: chart-level `namespace` was REMOVED. All services in a BCCE instance must
+# share one namespace (cross-service URLs resolve siblings in the caller's own
+# namespace). Use umbrella global.namespace; setting it here now fails the render.
+externalHost: ""
+
+# NOTE: chart-level `imagePullSecrets` was REMOVED (BCCE-6009).
+# It was read by NOTHING anywhere in the chart tree - declared in 8 subcharts, zero
+# consumers - so setting it here never had any effect. Use global.imagePullSecrets.
+
+labels: {}
+annotations: {}
+
+# NOTE: chart-level `registryCredentials` was REMOVED (BCCE-6009, category G).
+# A BCCE instance pulls from ONE registry, so it needs ONE credential. The chart tier
+# created a near-duplicate dockerconfigjson Secret per service holding the same
+# password (measured: 6 charts with create=true -> 5 Secrets, vs 1 via global).
+# Use global.registryCredentials, or global.registryCredentials.existingSecret.
+
+# NOTE: chart-level `helperImages` was never DECLARED here, but it was LIVE — nothing
+# sets additionalProperties:false and bcceCommon.resolveImage reads .Values.helperImages
+# whether or not the chart declares it, so `--set fsrest.helperImages...` silently
+# overrode the init containers' helper image. That undocumented path is now REJECTED
+# along with the declared keys (BCCE-6009, category G). The helper utility is one
+# shared image for the whole instance:
+# global.helperImages.helperUtility.{registry,repository,tag}.
+
+replicaCount: 1
+
+# BCCE-4941 (R1/R2/R5.1): per-service log-level overrides, tiers 2-3 of fsrest's four-tier
+# precedence (fsrest.logLevel above is tier 1 and outranks this). Empty string = inherit
+# global.logging.rootLevel (translated through fsrest's numeric scale if also unset -- see
+# fsrest.resolvedLogLevel). A non-empty value here wins over the global switch but loses to
+# fsrest.logLevel. Declared at the ROOT, a sibling of fsrest:/global:, not nested inside the
+# fsrest: block above -- this chart's `fsrest` node is its own additionalProperties:false
+# schema closure, same as the root, so a logging node written under fsrest: would fail the
+# render exactly as surely as one omitted from the schema entirely.
+#
+# LOG SHIPPING (BCCE-6563, BCCE-6564) -- the fluent-bit sidecar the other seven services get.
+# Nothing to set here: the instance-wide switch global.logging.fluentbit.enabled (umbrella
+# values.yaml; on the Control Plane the recipe writes it from the wizard) turns fsrest's
+# sidecar, its /bcce-logs emptyDir + config ConfigMap and the FSREST_LOG_FILE env on or off
+# together with the other seven, and global.logging.fluentbit.{image,resources} set the
+# sidecar for all eight. A `logging.fluentbit` block here is REJECTED (this chart's closed
+# `logging` schema, and bcceCommon.assertRemovedValues on every subchart).
+#
+# FSREST_LOG_FILE (/bcce-logs/fsrest.log) is set by the chart, not here, and only takes
+# effect with an fsrest image built with BCCE-6563 (tp-iapp-bc-buildpack); the catalog's
+# 1.2.0.028-CP-T06 and earlier ignore it, and the sidecar then tails an empty directory.
+#
+# The console FORMAT comes from that image, not from this chart, and applies to every
+# install, standalone included: one line format, `yyyy-MM-ddTHH:mm:ss,SSS LEVEL [comp]
+# message`, on the console and in the file. Unmarked FsREST `LOG:` lines are INFO at every
+# fsrest.logLevel -- that number is a verbosity threshold, not a severity. ERROR/WARN come
+# only from documented phrases (error markers such as `Exception` or `Job Rejected` ->
+# ERROR, `cancelled because` -> WARN) and from an engine-load failure (`$$$$$ iStatus = -<n>`
+# / `$$$$$ tStatus = -<n>` -> ERROR). Callback `secValue` / `secValue2` values in FsREST's
+# dumps are masked as '****'. To get the vendor console back (no formatter, no file, no
+# masking, Tomcat's [localhost] logger file-only; only the start script's own few lines stay
+# in the new format, plus one WARN [start] line saying raw is on), set:
+#   env: [{name: FSREST_LOG_FORMAT, value: raw}]
+logging:
+  rootLevel: ""        # effective default: INFO (translated to fsrest's own scale)
+  frameworkLevel: ""   # no-op -- read nowhere in fsrest (AC4)
+
+image:
+  # NOTE: chart-level `registry` was REMOVED (BCCE-6009, category G). Services,
+  # protocols, supplements and the helper utility all come from ONE registry ->
+  # global.imageRegistry. BCCE-6322 removed the per-artifact registry override along
+  # with the `image` key it rode on: an artifact is named by `repo` + `tag` and the
+  # chart prefixes the registry itself, in bcceCommon.artifactImage.
+
+  repository: "fsrest"
+  tag: ""
+
+  # NOTE: `pullPolicy` and `pullSecrets` were REMOVED here (BCCE-6009, category G).
+  #
+  # pullPolicy  -> use global.imagePullPolicy. Pull policy is a property of the
+  #   environment, not of this service; no deployment needs fsrest to pull
+  #   differently from its siblings. The chart tier was also non-empty (Always),
+  #   which made global.imagePullPolicy unreachable.
+  #
+  # pullSecrets -> use global.imagePullSecrets. The chart tier did not merge with the
+  #   global list, it REPLACED it — and silently discarded the Secret that
+  #   registryCredentials.create had just generated.
+
+# ForesightREST configuration
+fsrest:
+  host: "fsrest"
+  port: 8080
+  # BCCE-4941 (R5.1/§3.3): fsrest's RAW escape hatch, tier 1 of four, wins over everything.
+  # ESTABLISHED vendor mapping (TIBCO Foresight(R) REST API User Guide
+  # TIB_fs-restapi_1.2.0_user-guide.pdf, p.70, "LogLevel"): 0=Errors, 1=Warnings (fsrest's
+  # own default), 2=Recommendations, 3=Informational, 4=undefined, 5=Debug. There is no
+  # level that MEANS off (0 still logs Errors) -- global/per-service logging.rootLevel=OFF
+  # CLAMPS to 0, the quietest rung fsrest has, the same way TRACE/ALL clamp to 5 at the
+  # loud end (product decision; this is not a gap, it is the same "nearest rung" rule
+  # applied at both ends).
+  # Shipped as "", not "1" -- see fsrest.resolvedLogLevel (_helpers.tpl) for why this is
+  # required, not optional, for the four tiers to be distinguishable at all; an operator who
+  # never touches this key still gets "1" via that helper's tier-4 fallback, unchanged.
+  # Four-tier precedence, highest first:
+  #   1. fsrest.logLevel (this key)            -- raw numeric, used AS-IS, never translated
+  #   2. <this chart's own> logging.rootLevel   -- named level, translated via the vendor map
+  #   3. global.logging.rootLevel               -- named level, translated via the vendor map
+  #   4. (nothing set anywhere)                  -- "1" (Warnings), today's unchanged default
+  # 2 (Recommendations) and 4 (undefined) are unreachable from any log4j level name and are
+  # reachable ONLY through this raw tier. OFF has no vendor-scale representation and CLAMPS
+  # to 0 (Errors) rather than failing the render -- set this key directly if you need the
+  # EXACT vendor value 2 or 4, which OFF cannot express either.
+  logLevel: ""
+  # NOTE: `ediMountPath` and `dirs.*` were REMOVED (BCCE-6027 / S-6) and are rejected
+  # by bcceCommon.assertRemovedValues.
+  #
+  # The EDI mount path is now a hardcoded constant, /mnt/bcce/fsrest-data — IDENTICAL
+  # to the path bcce-is mounts the same store at. bcce-is sends fsrest absolute
+  # canonical paths resolved in ITS filesystem, so a different container path here
+  # meant those paths could not resolve, no matter that the backing store matched.
+  # The old default made it worse: `/tmp` overlaid the shared store onto the
+  # container's own /tmp. The five FSREST_*DIR keys derive from the constant, so they
+  # cannot be pointed outside the store either. See templates/_helpers.tpl.
+  # Callback / integration endpoints. Leave blank to derive the defaults:
+  #   *CallbackAddr   -> {instance}-bcce-cms:6070/cms/v1/fsIntegration/operationInfo
+  #   messagePostAddr -> {instance}-bcce-cms:6070/cms/v1/intercom/post
+  # where {instance} is global.instanceName, falling back to the release name.
+  callbacks:
+    valCallbackAddr: ""
+    transCallbackAddr: ""
+    fileRequestCallbackAddr: ""
+    messagePostAddr: ""
+
+# CMS service coordinates used to derive all callback URLs above.
+cms:
+  serviceName: "bcce-cms"
+  port: 6070
+
+# Optional JVM options; when set, rendered as the JAVA_OPTS env var.
+#
+# BCCE-6131: fsrest previously shipped no memory/cpu limit at all (see `resources`
+# below) and therefore could never be OOMKilled. It now has one, so this heap
+# cap matters in a way it did not before.
+#
+# ActiveProcessorCount below MUST equal max(1, floor(resources.limits.cpu in millicores / 1000)).
+# Sub-1-CPU limits (cms, cas: 500m) floor to 0 and clamp to 1 -- do not compute a lower value.
+# No template derives this automatically (BCCE-6131 non-goal) -- if you change limits.cpu,
+# change this value too. fsrest: limits.cpu is 2000m -> ActiveProcessorCount=2.
+#
+# -XX:+UseG1GC is explicit, not incidental: see the identical note in bcce-is/values.yaml
+# for the mechanism (HotSpot ergonomics need ActiveProcessorCount >= 2 for G1). fsrest
+# already qualifies at APC=2, so this is defensive rather than load-bearing here.
+#
+# UNVERIFIED PREMISE (BCCE-6131 design, §3.2/N2): fsrest is a third-party vendor image,
+# not built from this tree. Whether it actually honours JAVA_OPTS at all is INFERRED
+# from Tomcat `catalina.sh` convention, not measured -- if it does not, this chart just
+# gained a kill line (the new resources.limits.memory below) with no heap cap enforcing
+# it, which would make fsrest's failure mode WORSE than today rather than better. Step 5
+# must verify this with `jcmd` before or alongside the limit landing; see the ticket's
+# Design Review round 2 (R2.6).
+javaOpts: "-Xms1024m -Xmx1024m -XX:ActiveProcessorCount=2 -XX:+UseG1GC"
+
+# Service configuration
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+  annotations: {}
+  externalAccess:
+    enabled: false
+    host: ""
+    nodePort: 30100
+
+healthcheck:
+  readinessProbe:
+    enabled: true
+    tcpSocket:
+      port: 8080
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  livenessProbe:
+    enabled: true
+    tcpSocket:
+      port: 8080
+    initialDelaySeconds: 60
+    periodSeconds: 60
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+# Container resources. Parity requires requests.memory 1024Mi + ephemeral-storage 2Gi
+# and limits.ephemeral-storage 5Gi. cpu / memory limits are optional overrides
+# (commented out in the script's deployment.properties by default).
+#
+# BCCE-6131 (Human Gate decision A.3): requests.cpu/limits.cpu and limits.memory are
+# NEW here -- fsrest previously had no cpu or memory limit at all, so it could never
+# be OOMKilled or CPU-throttled. limits.memory 1536Mi leaves ~512Mi headroom above the
+# -Xmx1024m heap above for non-heap (Tomcat, thread stacks, native buffers); this is the
+# thinnest margin in the fleet (see the javaOpts comment above re: the unverified
+# JAVA_OPTS-consumption premise).
+resources:
+  requests:
+    memory: 1024Mi
+    ephemeral-storage: 2Gi
+    cpu: 500m
+  limits:
+    ephemeral-storage: 5Gi
+    memory: 1536Mi
+    cpu: 2000m
+
+# Pod-level securityContext (parity: runAsUser 1100 / runAsGroup 2000).
+#
+# BCCE-6027 (S-4): fsGroup DELIBERATELY diverges from the legacy script's 3000 -- see
+# PARITY.md. fsrest shares the EDI store with bcce-is, whose image (IS/Dockerfile) does
+# `groupadd bcceGroup --gid 2000` + `useradd bcceUser --uid 1100 --gid 2000`; the store is owned
+# 1100:2000 and gid 3000 is defined by no image in the fleet. No migration is needed:
+# fsGroup is inert on hostPath (the only mode deployed), so nothing on disk is 1100:3000.
+#
+# fsGroupChangePolicy is NOT cosmetic. Without it the kubelet recursively chowns the
+# whole volume on EVERY pod start; on a production-sized EDI store that is minutes of
+# startup. OnRootMismatch skips the walk when the volume root already matches.
+# BCCE-6027 (S-25): seccompProfile RuntimeDefault, at POD level -- seccomp is one of
+# the few securityContext fields a container genuinely inherits, so one entry covers
+# the fsrest container and the storage-preflight-edi init container. PSA `restricted`
+# requires it on every workload and it was set on none.
+#
+# BCCE-6027 (P1-T19): `runAsNonRoot: true` added -- an earlier revision of this
+# comment deferred it as "a separate finding". It is no longer separable: P1-T19
+# deletes the duplicated identity from wait-for-cms below, and that container is
+# where this pod's ONLY `runAsNonRoot: true` lives today. Removing it without
+# asserting the same thing here would be a net LOSS of protection, not a relocation.
+# Safe to assert: the fsrest image runs 1100:2000, so the workload already complies
+# and the kubelet assertion enforces what is already true. PSA `restricted` requires
+# the field explicitly.
+podSecurityContext:
+  runAsUser: 1100
+  runAsGroup: 2000
+  runAsNonRoot: true
+  fsGroup: 2000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# Container-level securityContext.
+#
+# BCCE-6027 (P1-T19): POPULATED -- this was `{}` "to match the script", which meant the
+# fsrest container was the only workload in the fleet running with NO container
+# securityContext at all. Parity with the legacy script is the wrong bar for a field the
+# script had no way to express: these three are container-ONLY fields that no pod can
+# express and no container inherits, so `{}` did not mean "inherit the pod's", it meant
+# "unset". PSA `restricted` requires allowPrivilegeEscalation false and drop ALL
+# explicitly on every container, so this pod could not have passed it.
+#
+# No identity here: the pod is 1100/2000 and this container runs the pod's own image,
+# so inheritance is already correct.
+#
+# BCCE-6375: readOnlyRootFilesystem false is now the STANDALONE value only. In cp mode the
+# Deployment forces it true and mounts emptyDirs at every path fsrest writes (see the
+# volumeMounts there). That requires an fsrest image whose Instream engine is unpacked --
+# 1.2.0.028-CP-T04 or later; earlier CP-T builds ship fseng as a single archive file.
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+rbac:
+  create: true
+
+timezone: ""
+
+# ============================================================================
+# EDI DATA STORAGE
+# ============================================================================
+# fsrest writes EDI files into datafiles/guidelines/maps/jobs/controlfiles under
+# ONE mount path; the five FSREST_*DIR ConfigMap keys are sub-directories of it.
+# Backing storage is resolved via bcceCommon.resolvedStorage (hostPath | pvc),
+# consistent with the rest of BCCE.
+#
+# SHARED with bcce-is (BCCE-5672): fsrest's EDI store is the SAME backing store
+# as bcce-is's secondary/EDI volume.
+#   - pvc mode (cp default): fsrest does NOT create its own PVC. bcce-is OWNS the
+#     shared instance-scoped RWX EDI claim (default <instanceBase>-edi-pvc)
+#     and fsrest REFERENCES it. Configure it via global.storage.edi.pvc.*, once for all
+#     consumers (needs a DP RWX StorageClass). Running fsrest WITHOUT bcce-is in
+#     pvc mode requires global.storage.edi.pvc.existingClaimName, because with the
+#     owner absent nothing would create the claim (guard G-F says so by name).
+#   - hostPath mode (standalone default): node-local directory. Since BCCE-6027
+#     this resolves to global.storage.edi.hostPath.path, the SAME store bcce-is
+#     mounts as data-secondary, so the two share by construction — there is
+#     nothing to align by hand any more. It used to resolve to hostPath.primary,
+#     i.e. the bcce-is/bcce-ps DATA store, which shared the wrong store (S-2).
+#
+# Example — hostPath:
+#   global.storage.mode: hostPath
+#   global.storage.edi.hostPath.path: /data/fsrest   # moves bcce-is too — one store
+# Example — reuse a pre-provisioned RWX file share (EFS / Azure Files / GKE):
+#   global.storage.mode: pvc
+#   global.storage.edi.pvc.existingClaimName: bcce-edi-shared
+# Example — auto-create the shared RWX EDI PVC (owned by bcce-is):
+#   global.storage.mode: pvc          # or global.installMode: cp
+#   global.storage.edi.pvc.storageClass: <your-rwx-class>
+#
+# ============================================================================
+# NO PER-SERVICE STORAGE TIER — REMOVED (BCCE-6027 / P3-T1, defect S-7,
+# design D1.2). This finishes what S-6 and S-13 started.
+# ============================================================================
+# The `storage:` block that used to sit here is DELETED in full — its last six
+# leaves (mode, hostPath.secondary and edi.{existingClaimName,storageClass,size,
+# accessModes}) join `storage.mountPath` (S-6) and `storage.pvc.*` (S-13), which
+# were retired one at a time before it. A carried-forward copy of ANY of them is
+# rejected at render time; the whole-tier check lives in
+# bcceCommon.assertRemovedSubchartStorage (an UMBRELLA guard, so it fires even
+# though this chart ships enabled: false — its two predecessors are chart-scoped
+# and did NOT fire at the shipped defaults), and the two older, more specific
+# messages still win on their own keys because Helm aborts on the first fail().
+#
+# WHY, IN ONE SENTENCE: the EDI store is not fsrest's, it is SHARED with bcce-is,
+# whose pvc.yaml is its single owner — so a value set from the referencing side
+# could only ever point the reference somewhere the owner did not. Measured before
+# the deletion, in cp mode: `--set fsrest.storage.edi.existingClaimName=X` gave
+# fsrest `claimName: X` while bcce-is went on creating and mounting
+# <instanceBase>-edi-pvc, exit 0. Two of the six leaves (edi.storageClass,
+# edi.size) were dead on arrival for the same reason S-13's five were — fsrest
+# creates no claim, so there is nothing here for a class or a size to shape.
+#
+# The replacements are the global keys, which move bcce-is and
+# fsrest together — that is the whole difference:
+#   storage.mode                      -> global.storage.mode
+#   storage.hostPath.secondary        -> global.storage.edi.hostPath.path
+#   storage.edi.{existingClaimName,storageClass,size,accessModes}
+#                                     -> global.storage.edi.pvc.<same leaf>
+# The mount path is NOT in that list and never becomes a knob: it is the hardcoded
+# /mnt/bcce/fsrest-data, identical to bcce-is's, because bcce-is hands fsrest
+# absolute canonical paths resolved in its own filesystem (S-6).
+# ============================================================================
+
+# ============================================================================
+# INIT CONTAINERS
+# ============================================================================
+# fsrest waits for bcce-cms before starting (all callbacks route through CMS).
+# ============================================================================
+initContainers:
+  # NOTE: `imagePullPolicy` was REMOVED here (BCCE-6027, audit A22). It shipped a non-empty
+  # IfNotPresent, so it shadowed global.imagePullPolicy for fsrest's two init containers —
+  # the same shadow BCCE-6009 removed from image.pullPolicy, surviving under a second key
+  # name and unguarded because the guard set named the retired key rather than the concept.
+  # Both init containers run the shared helper-utility image and now resolve through
+  # bcceCommon.helperUtilityPullPolicy. Use global.imagePullPolicy, or
+  # global.helperImages.helperUtility.pullPolicy for the helper image alone.
+  # bcceCommon.assertRemovedValues rejects the key rather than ignoring it.
+
+  # Wait for bcce-cms to be ready before starting fsrest.
+  waitForCms:
+    enabled: true
+    # Host of the bcce-cms service. Defaults to {instance}-bcce-cms (in-cluster DNS),
+    # where {instance} is global.instanceName, falling back to the release name.
+    host: ""
+    port: 6070
+    healthPath: "/cms/v1/serverInfo/status"
+    retryInterval: 5
+    timeout: 300
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+
+# Extra env vars appended verbatim (name/value or name/valueFrom).
+env: []
