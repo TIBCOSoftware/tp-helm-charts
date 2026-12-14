@@ -1,0 +1,53 @@
+BCCE AS (Frontend) has been deployed!
+
+Release Name: {{ .Release.Name }}
+Namespace: {{ include "bcce-as.namespace" . }}
+Chart Version: {{ .Chart.Version }}
+App Version: {{ .Chart.AppVersion }}
+
+=======================================================
+FRONTEND INFORMATION
+=======================================================
+
+Service Name: {{ .Values.as.host }}
+Service Port: {{ .Values.as.port }}
+Service Type: {{ include "bcceCommon.serviceType" . }}
+
+{{- if .Values.ssl.enabled }}
+SSL/TLS: Enabled
+  Certificate Secret: {{ include "bcce-as.certificateSecretName" . }}
+  Private Key Secret: {{ include "bcce-as.privateKeySecretName" . }}
+{{- else }}
+SSL/TLS: Disabled
+{{- end }}
+
+{{- if .Values.service.externalAccess.enabled }}
+External Access:
+  Host: {{ include "bcceCommon.externalHost" . }}
+  NodePort: {{ .Values.service.externalAccess.nodePort }}
+
+To access the service externally:
+  NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="ExternalIP")].address}')
+  curl http://$NODE_IP:{{ .Values.service.externalAccess.nodePort }}
+{{- end }}
+
+=======================================================
+INIT CONTAINERS STATUS
+=======================================================
+
+Init Containers:
+{{- if .Values.initContainers.waitForCms.enabled }}
+  - wait-for-cms (BCCE CMS :{{ .Values.initContainers.waitForCms.port }})
+{{- end }}
+
+Pod status:
+  kubectl get pods -n {{ include "bcce-as.namespace" . }} -l app.kubernetes.io/name={{ include "bcce-as.name" . }},app.kubernetes.io/instance={{ default .Release.Name (.Values.global | default dict).instanceName }}
+  kubectl describe pod -l app.kubernetes.io/name={{ include "bcce-as.name" . }},app.kubernetes.io/instance={{ default .Release.Name (.Values.global | default dict).instanceName }} -n {{ include "bcce-as.namespace" . }}
+
+{{- if .Values.ssl.enabled }}
+SSL: Enabled — certificate: {{ include "bcce-as.certificateSecretName" . }}, private key: {{ include "bcce-as.privateKeySecretName" . }}
+{{- else }}
+SSL: Disabled
+{{- end }}
+
+For more information, see the documentation/ directory.

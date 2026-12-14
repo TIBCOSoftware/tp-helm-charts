@@ -1,0 +1,20 @@
+{{- /*
+  bcce-gs HTTP ingress (BCCE-5757 / BCCE-5872)
+
+  bcce-gs is the BCCE partner Gateway Server. In CP mode its plaintext HTTP
+  listener (service.ports.http = 6700) is exposed on the DP's own nginx ingress
+  under the shared-host + instance-subpath model:
+
+      https://<fqdn>/<prefix>/<instance>/gs(/...)  ->  rewrite /$2  ->  bcce-gs:6700
+
+  where <prefix> = global.cp.capability.pathPrefix (fully configurable; wizard
+  default /tibco/bcce/<dp_id>), falling back to global.cp.resources.ingress.basePath
+  then /tibco/bcce. Non-SPA rewrite-only passthrough (rewriteMode: rewriteonly),
+  no base-href. Only http/6700 is L7-exposable; partner mTLS / non-HTTP protocols
+  need TCP/SSL-passthrough and are out of scope here.
+
+  All logic lives in the shared bcceCommon.capabilityIngress helper. Renders only
+  when global.installMode == cp AND ingress.enabled != false (default enabled:
+  true in CP mode; set false to opt out).
+*/ -}}
+{{- include "bcceCommon.capabilityIngress" (dict "context" . "title" "BCCE Gateway Server" "description" "BCCE partner gateway HTTP (bcce-gs)") }}

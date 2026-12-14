@@ -1,0 +1,131 @@
+{{- /*
+Persistent Volume Claims for BCCE Interior Server (IS).
+
+Two stores, both created only when global.storage.mode resolves to pvc:
+  1. PRIMARY/DATA ($storage.pvc.claimName, e.g. <instanceBase>-data-pvc,
+     ReadWriteMany by default since BCCE-6027 P2-T1) — the document-handoff store
+     SHARED with bcce-ps (PS writes a document, IS unlinks it — a cross-pod
+     filesystem handoff, not a per-service private store). bcce-is is the SINGLE
+     OWNER of this claim; bcce-ps only REFERENCES it (bcce-ps/templates/pvc.yaml
+     creates nothing) so exactly one PVC manifest per shared store is emitted,
+     the same relationship bcce-is already has with fsrest over the EDI store
+     below. Set global.storage.data.pvc.existingClaimName to reuse a
+     pre-provisioned RWX claim instead of auto-creating. GLOBAL ONLY: the
+     per-service bcce-is.storage.pvc.existingClaimName this line used to offer
+     alongside it was deleted in BCCE-6027 P3-T1 and is refused by name, because
+     it moved the owner without moving the referencing consumer.
+  2. SHARED SECONDARY/EDI ($storage.edi.claimName, e.g. <instanceBase>-edi-pvc,
+     ReadWriteMany by default) — the EDI backing store SHARED with fsrest
+     (BCCE-5672). bcce-is is the SINGLE OWNER of this claim; fsrest only
+     REFERENCES it (fsrest/templates/pvc.yaml creates nothing) so exactly one
+     PVC manifest per shared store is emitted. Needs a DP RWX StorageClass; set
+     global.storage.edi.pvc.existingClaimName to reuse a pre-provisioned RWX
+     claim instead of auto-creating. GLOBAL ONLY, for the same reason as the
+     `data` store above — fsrest.storage.edi.* and bcce-is.storage.edi.* are gone.
+     Not emitted when global.storage.edi.enabled is false: the resolver then forces $storage.edi.createPVC false.
+
+Both carry `helm.sh/resource-policy: keep` unless global.storage.retain is set
+to false (BCCE-6027 P2-T4, design D5). With dynamic provisioning the reclaim
+policy is the StorageClass's, not the chart's, so this annotation is the only
+lever the chart has over whether an uninstall takes the data with it. It is
+also what makes a claim survive long enough to be adopted by name on the next
+install, via global.storage.<store>.pvc.existingClaimName.
+
+PER-STORE annotations/labels ARE ADDITIVE, AND A COLLISION IS A RENDER ERROR
+(BCCE-6027 / P3-T2, design D1.1). global.annotations and global.labels already
+reach both of these claims through bcceCommon.mergeAnnotations/objectLabels, so
+global.storage.<store>.pvc.{annotations,labels} sit ON TOP of them rather than
+replacing them. Emitting a colliding key twice would put a duplicate key in the
+manifest -- accepted by the API server, rejected by kubeconform -strict and by
+sigs.k8s.io/yaml strict unmarshal, and ambiguous to a reader either way. Merging
+instead would work but would re-sort the whole label block, so every object's
+metadata bytes would move for a case nobody has. The collision is refused by
+name instead: it is pathological, and the operator can see exactly which key.
+
+Uses bcceCommon.resolvedStorage helper to determine effective settings.
+*/ -}}
+{{- $storage := include "bcceCommon.resolvedStorage" . | fromYaml }}
+{{- $stdLabels := merge (include "bcce-is.labels" . | fromYaml) (dict "app.kubernetes.io/component" "") }}
+{{- $stdAnnotations := merge (include "bcce-is.annotations" . | fromYaml | default dict) (dict "helm.sh/resource-policy" "") }}
+{{- if and (eq $storage.mode "pvc") $storage.pvc.createPVC }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $storage.pvc.claimName }}
+  namespace: {{ include "bcce-is.namespace" . }}
+  labels:
+    {{- include "bcce-is.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "storage")) | nindent 4 }}
+    {{- range $k, $v := ($storage.pvc.labels | default dict) }}
+    {{- if hasKey $stdLabels $k }}{{ fail (printf "BCCE: global.storage.data.pvc.labels.%q collides with a label already on the shared `data` claim: a chart-owned key (cannot be changed from values) or one of your global.labels/bcce-is.labels keys (change it there). Per-store labels are ADDITIVE on top of those, not a replacement for them, and emitting the key twice would make the manifest invalid to a strict validator. Rename your label." $k) }}{{ end }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+  annotations:
+    {{- include "bcce-is.annotations" . | nindent 4 }}
+    {{- if $storage.retain }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    {{- range $k, $v := ($storage.pvc.annotations | default dict) }}
+    {{- if hasKey $stdAnnotations $k }}{{ fail (printf "BCCE: global.storage.data.pvc.annotations.%q collides with an annotation this chart already puts on the shared `data` claim. Per-store annotations are ADDITIVE on top of global.annotations, not a replacement, and emitting the key twice would make the manifest invalid to a strict validator. If you are trying to control helm.sh/resource-policy, that is global.storage.retain -- setting the annotation by hand here would fight the resolver." $k) }}{{ end }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  accessModes:
+    {{- range $storage.pvc.accessModes }}
+    - {{ . }}
+    {{- end }}
+  {{- if $storage.pvc.volumeMode }}
+  volumeMode: {{ $storage.pvc.volumeMode }}
+  {{- end }}
+  {{- if $storage.pvc.storageClass }}
+  storageClassName: {{ $storage.pvc.storageClass }}
+  {{- end }}
+  {{- with $storage.pvc.selector }}
+  selector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $storage.pvc.size }}
+{{- end }}
+{{- if and (eq $storage.mode "pvc") $storage.edi.createPVC }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  # Shared secondary/EDI store, owned here by bcce-is and referenced by fsrest.
+  name: {{ $storage.edi.claimName }}
+  namespace: {{ include "bcce-is.namespace" . }}
+  labels:
+    {{- include "bcce-is.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "storage-edi")) | nindent 4 }}
+    {{- range $k, $v := ($storage.edi.labels | default dict) }}
+    {{- if hasKey $stdLabels $k }}{{ fail (printf "BCCE: global.storage.edi.pvc.labels.%q collides with a label already on the shared `edi` claim: a chart-owned key (cannot be changed from values) or one of your global.labels/bcce-is.labels keys (change it there). Per-store labels are ADDITIVE on top of those, not a replacement for them, and emitting the key twice would make the manifest invalid to a strict validator. Rename your label." $k) }}{{ end }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+  annotations:
+    {{- include "bcce-is.annotations" . | nindent 4 }}
+    {{- if $storage.retain }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    {{- range $k, $v := ($storage.edi.annotations | default dict) }}
+    {{- if hasKey $stdAnnotations $k }}{{ fail (printf "BCCE: global.storage.edi.pvc.annotations.%q collides with an annotation this chart already puts on the shared `edi` claim. Per-store annotations are ADDITIVE on top of global.annotations, not a replacement, and emitting the key twice would make the manifest invalid to a strict validator. If you are trying to control helm.sh/resource-policy, that is global.storage.retain -- setting the annotation by hand here would fight the resolver." $k) }}{{ end }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  accessModes:
+    {{- range $storage.edi.accessModes }}
+    - {{ . }}
+    {{- end }}
+  {{- if $storage.edi.volumeMode }}
+  volumeMode: {{ $storage.edi.volumeMode }}
+  {{- end }}
+  {{- if $storage.edi.storageClass }}
+  storageClassName: {{ $storage.edi.storageClass }}
+  {{- end }}
+  {{- with $storage.edi.selector }}
+  selector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $storage.edi.size }}
+{{- end }}

@@ -1,0 +1,264 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+#
+# OIDC client registration for BCCE — CP mode only.
+#
+# Registers an OIDC client with the CP IdM (through cp-proxy) at provision time
+# using the short-lived IAT injected by the CP orchestrator at
+# global.cp.secrets.iat, and stores the returned client_id/client_secret in the
+# Secret named by "bcce.oauth2.outputSecretName". The BCCE CMS consumes that
+# Secret later to drive the Authorization Code flow.
+#
+# Only renders when installMode == "cp" AND an IAT is present. Standalone
+# installs skip this file entirely.
+{{- if eq (include "bcce.installMode" .) "cp" }}
+{{- if .Values.oauth2ClientRegistration.enabled }}
+{{- $cp := .Values.global.cp | default dict }}
+{{- $secrets := $cp.secrets | default dict }}
+{{- $iat := $secrets.iat }}
+{{- if $iat }}
+{{- $res := $cp.resources | default dict }}
+{{- /* [BCCE-5899] ONE DERIVATION OF POD IDENTITY, FOR THE WHOLE CHART.
+
+       This line used to read its own copy:
+           $sa := ($res.serviceaccount | default dict).serviceAccountName
+       which is the same values path bcceCommon.serviceAccountName reads -- but WITHOUT the
+       `required`. That is not a style difference, it is a silent failure the Deployments do
+       not have. MEASURED on this tree before the change: with the DP service-account name
+       absent and the runtime subcharts disabled (which is the shape the CP recipe actually
+       provisions -- `bcce-gs: enabled: false`, and BCCE-4979 flipped bcce-is too), this file
+       rendered BOTH Jobs with `serviceAccountName:` and nothing after it. rc=0. Helm reports
+       success, Kubernetes substitutes the namespace `default` ServiceAccount, which no
+       RoleBinding covers, and the OIDC registration Job 403s trying to write the client
+       Secret -- at provision time, where it presents as a capability instance that came up
+       without working login rather than as an error anyone can see.
+
+       Two derivations of one fact, one guarded and one not, is exactly the split the helper
+       was created to close, and this file is the PRECEDENT the design cites for it: the
+       requirement is a single derivation used everywhere, so generalising it had to include
+       generalising this. */}}
+{{- $sa := include "bcceCommon.serviceAccountName" (dict "context" . "fullname" (include "bcce.fullname" .)) }}
+{{- $reg := $cp.containerRegistry | default dict }}
+{{- $pathPrefix := ($cp.capability | default dict).pathPrefix }}
+{{- /* The OIDC callback must land on the bcce-as SPA, which is served under
+       <pathPrefix>/<instance>/as (see bcceCommon.capabilityIngress: instance =
+       global.instanceName|Release.Name, segment "as"). infra-oauth-client builds
+       redirect_uri = <-d>/<-p>/oauth2/callback and backchannel_logout_uri the same
+       way, so -p must carry that FULL AS path, not just the capability pathPrefix. */}}
+{{- $instance := .Values.global.instanceName | default .Release.Name }}
+{{- $asPath := printf "%s/%s/as" $pathPrefix $instance | replace "//" "/" }}
+{{- $gw := ($res.gatewayapi | default dict).gatewayHostOrDomainName }}
+{{- $ingressFqdn := ($res.ingress | default dict).fqdn }}
+{{- $dpHost := printf "https://%s" (default $ingressFqdn $gw) }}
+{{- $secretName := include "bcce.oauth2.outputSecretName" . }}
+{{- $ignore := .Values.oauth2ClientRegistration.ignoreFailure }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "bcce.oauth2.appName" . }}-client-cred-creation-{{ randAlphaNum 4 | lower }}
+  namespace: {{ include "bcce.namespace" . | quote }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade,pre-rollback
+    "helm.sh/hook-weight": "0"
+    # BCCE-6352: "hook-succeeded" deletes a successful Job as soon as the hook completes,
+    # so finished Jobs (and their policy reports) no longer pile up across provisions.
+    # A FAILED Job is kept for ttlSecondsAfterFinished so `kubectl logs` still works.
+    # With ignoreFailure on the Job always exits 0, so its WARN lines go with it.
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+  labels:
+    {{- include "bcce.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 18000 # cleanup after 5hr
+  template:
+    metadata:
+      name: {{ include "bcce.oauth2.appName" . }}-client-cred-creation
+      labels:
+        {{- include "bcce.selectorLabels" . | nindent 8 }}
+        # Required by the namespace deny-all NetworkPolicy so the job can reach
+        # the Kubernetes API (write the Secret) and cp-proxy (register the client).
+        networking.platform.tibco.com/kubernetes-api: enable
+        networking.platform.tibco.com/cp-egress: enable
+        networking.platform.tibco.com/internet-web-egress: enable
+    spec:
+      restartPolicy: Never
+      {{- with .Values.oauth2ClientRegistration.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ $sa }}
+      {{- /* no auto-mounted token. This Job does call the Kubernetes API (it reads and
+             writes the OIDC client Secret), so it mounts an explicit projected token instead:
+             see volumeMounts and volumes below. */}}
+      automountServiceAccountToken: false
+      {{- if $reg.secret }}
+      imagePullSecrets:
+        - name: {{ $reg.secret }}
+      {{- end }}
+      containers:
+        - name: bcce-oauth2-client-cred-creation
+          image: {{ include "bcce.oauth2.image" . }}
+          imagePullPolicy: {{ .Values.oauth2ClientRegistration.image.pullPolicy | default .Values.global.imagePullPolicy | default "IfNotPresent" }}
+          {{- with .Values.oauth2ClientRegistration.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- /* BCCE-6352: always rendered, as on every BCCE service subchart. It used to be gated
+                 on global.cp.enableResourceConstraints, which the CP orchestrator never sets, so
+                 the live Jobs ran with `resources: {}` and failed the CP Kyverno gate's
+                 require-requests-limits. */}}
+          {{- with .Values.oauth2ClientRegistration.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.oauth2ClientRegistration.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $ignore }}
+          # fail-and-ignore mode: run under a shell, log any error, always exit 0
+          # so a registration failure NEVER fails the Helm release. Requires the
+          # image to contain /bin/sh (see oauth2ClientRegistration.ignoreFailure).
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              {{ .Values.oauth2ClientRegistration.binaryPath }} configure \
+                -i "{{ $iat }}" \
+                -o "https://{{ $cp.cpHostname }}" \
+                -s "{{ $secretName }}" \
+                -g authorization_code \
+                -p "{{ $asPath }}" \
+                -d "{{ $dpHost }}"
+              rc=$?
+              if [ "$rc" -ne 0 ]; then
+                echo "WARN: BCCE OIDC client registration failed (rc=$rc). Ignoring by design;"
+                echo "WARN: secret '{{ $secretName }}' was NOT created. BCCE will still start."
+                echo "WARN: re-run the capability upgrade to retry registration."
+              fi
+              exit 0
+          {{- else }}
+          args:
+            - configure
+            - -i
+            - {{ $iat }}
+            - -o
+            - "https://{{ $cp.cpHostname }}"
+            - -s
+            - {{ $secretName }}
+            - -g
+            - authorization_code
+            - -p
+            - {{ $asPath }}
+            - -d
+            - "{{ $dpHost }}"
+          {{- end }}
+          env:
+            - name: DATAPLANE_ID
+              value: {{ $cp.dataplaneId | quote }}
+            - name: NAMESPACE
+              value: {{ include "bcce.namespace" . | quote }}
+            - name: INSTANCE_ID
+              value: {{ $cp.instanceId | quote }}
+            - name: CP_DOMAIN
+              value: {{ include "bcce.cp.domain" . }}
+          volumeMounts:
+            {{- include "bcceCommon.saToken.volumeMount" . | nindent 12 }}
+            - name: logs
+              mountPath: /tmp/logs
+      volumes:
+        {{- include "bcceCommon.saToken.volume" . | nindent 8 }}
+        - name: logs
+          emptyDir: {}
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "bcce.oauth2.appName" . }}-client-cred-deletion-{{ randAlphaNum 4 | lower }}
+  namespace: {{ include "bcce.namespace" . | quote }}
+  annotations:
+    "helm.sh/hook": pre-delete
+    # BCCE-6352: same policy and reason as the creation Job above.
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+  labels:
+    {{- include "bcce.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 18000 # cleanup after 5hr
+  template:
+    metadata:
+      name: {{ include "bcce.oauth2.appName" . }}-client-cred-deletion
+      labels:
+        {{- include "bcce.selectorLabels" . | nindent 8 }}
+        networking.platform.tibco.com/kubernetes-api: enable
+        networking.platform.tibco.com/cp-egress: enable
+        networking.platform.tibco.com/internet-web-egress: enable
+    spec:
+      restartPolicy: Never
+      {{- with .Values.oauth2ClientRegistration.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ $sa }}
+      {{- /* no auto-mounted token. This Job does call the Kubernetes API (it reads and
+             writes the OIDC client Secret), so it mounts an explicit projected token instead:
+             see volumeMounts and volumes below. */}}
+      automountServiceAccountToken: false
+      {{- if $reg.secret }}
+      imagePullSecrets:
+        - name: {{ $reg.secret }}
+      {{- end }}
+      containers:
+        - name: bcce-oauth2-client-cred-deletion
+          image: {{ include "bcce.oauth2.image" . }}
+          imagePullPolicy: {{ .Values.oauth2ClientRegistration.image.pullPolicy | default .Values.global.imagePullPolicy | default "IfNotPresent" }}
+          {{- with .Values.oauth2ClientRegistration.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- /* BCCE-6352: always rendered -- see the creation Job above. */}}
+          {{- with .Values.oauth2ClientRegistration.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.oauth2ClientRegistration.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $ignore }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              {{ .Values.oauth2ClientRegistration.binaryPath }} delete -s "{{ $secretName }}"
+              rc=$?
+              if [ "$rc" -ne 0 ]; then
+                echo "WARN: BCCE OIDC client de-registration failed (rc=$rc). Ignoring so uninstall can proceed."
+              fi
+              exit 0
+          {{- else }}
+          args:
+            - delete
+            - -s
+            - {{ $secretName }}
+          {{- end }}
+          env:
+            - name: DATAPLANE_ID
+              value: {{ $cp.dataplaneId | quote }}
+            - name: NAMESPACE
+              value: {{ include "bcce.namespace" . | quote }}
+            - name: INSTANCE_ID
+              value: {{ $cp.instanceId | quote }}
+            - name: CP_DOMAIN
+              value: {{ include "bcce.cp.domain" . }}
+          volumeMounts:
+            {{- include "bcceCommon.saToken.volumeMount" . | nindent 12 }}
+            - name: logs
+              mountPath: /tmp/logs
+      volumes:
+        {{- include "bcceCommon.saToken.volume" . | nindent 8 }}
+        - name: logs
+          emptyDir: {}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,30 @@
+TIBCO BCCE - Interior Server (IS) deployed successfully.
+
+Release: {{ .Release.Name }}
+Namespace: {{ include "bcce-is.namespace" . }}
+
+Init Containers:
+{{- if .Values.initContainers.enabled }}
+{{- if .Values.initContainers.checkDbConnectivity.enabled }}
+  - check-db-connectivity (timeout: {{ .Values.initContainers.checkDbConnectivity.timeout }}s)
+{{- end }}
+{{- if .Values.initContainers.checkDbSchema.enabled }}
+  - check-db-schema (table: {{ .Values.initContainers.checkDbSchema.checkTable }}, timeout: {{ .Values.initContainers.checkDbSchema.timeout }}s)
+{{- end }}
+{{- else }}
+  WARNING: Init containers disabled
+{{- end }}
+
+{{- /* BCCE-6029: there is no inline database.url in EITHER mode now — bcceCommon.db.url and
+       .driver resolve them from whichever source the mode selects. Only Database Type stays
+       gated: db.persistenceType is a cp-only DBCONFIG field with no standalone counterpart. */}}
+{{- if eq (include "bcceCommon.installMode" .) "cp" }}
+Database Type: {{ include "bcceCommon.db.persistenceType" . }}
+{{- end }}
+Database URL: {{ include "bcceCommon.db.url" . }}
+Driver:       {{ include "bcceCommon.db.driver" . }}
+
+Pod status:
+  kubectl get pods -l app.kubernetes.io/name={{ include "bcce-is.name" . }} -n {{ include "bcce-is.namespace" . }}
+  kubectl describe pod -l app.kubernetes.io/name={{ include "bcce-is.name" . }} -n {{ include "bcce-is.namespace" . }}
+  kubectl logs -l app.kubernetes.io/name={{ include "bcce-is.name" . }} -n {{ include "bcce-is.namespace" . }} -f

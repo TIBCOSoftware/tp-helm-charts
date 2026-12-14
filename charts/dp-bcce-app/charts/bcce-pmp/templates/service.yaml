@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bcce-pmp.fullname" . }}
+  namespace: {{ include "bcce-pmp.namespace" . }}
+  labels:
+    {{- include "bcce-pmp.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ include "bcceCommon.serviceType" . }}
+  {{- if eq (include "bcceCommon.serviceType" .) "NodePort" }}
+  externalTrafficPolicy: Cluster
+  {{- end }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: {{ .Values.service.targetPort }}
+      protocol: TCP
+      name: http
+      {{- if and .Values.service.externalAccess.enabled (eq (include "bcceCommon.serviceType" .) "NodePort") }}
+      nodePort: {{ .Values.service.externalAccess.nodePort }}
+      {{- end }}
+  selector:
+    {{- include "bcce-pmp.selectorLabels" . | nindent 4 }}
+  sessionAffinity: None

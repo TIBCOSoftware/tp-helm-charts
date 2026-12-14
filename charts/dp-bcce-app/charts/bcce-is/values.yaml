@@ -1,0 +1,660 @@
+# ============================================================================
+# BCCE Interior Server (IS) Helm Chart Values
+# ============================================================================
+
+# ============================================================================
+# CHART-LEVEL OVERRIDES (Override umbrella global values for this chart only)
+# ============================================================================
+# NOTE: chart-level `namespace` was REMOVED. All services in a BCCE instance must
+# share one namespace (cross-service URLs resolve siblings in the caller's own
+# namespace). Use umbrella global.namespace; setting it here now fails the render.
+
+# NOTE: root-level `imageRegistry` was REMOVED (BCCE-6009, category G). It was the sole
+# member of a "ROOT-LEVEL CONFIG PROPERTIES (required for schema validation when global
+# not provided)" section whose comment was wrong on both counts: no template in bcce-is
+# ever read it, and the schema branch that supposedly required it declared
+# `required: []`, so it forced nothing. Use global.imageRegistry, which
+# bcceCommon.resolveImage already consults.
+
+# Common labels for this chart (merged with global labels if umbrella deployed)
+labels: {}
+
+# Common annotations for this chart (merged with global annotations if umbrella deployed)
+annotations: {}
+
+# NOTE: chart-level `imagePullSecrets` was REMOVED (BCCE-6009).
+# It was read by NOTHING anywhere in the chart tree - declared in 8 subcharts, zero
+# consumers - so the comment above was never true. Use global.imagePullSecrets.
+
+# NOTE: chart-level `helperImages` was REMOVED (BCCE-6009, category G).
+# The helper utility is one shared image for the whole instance — no deployment needs
+# bcce-is to use a different one from its siblings — so it has a single tier:
+# global.helperImages.helperUtility.{registry,repository,tag}.
+# Removing the chart tier also removes the partial-override trap it carried: setting
+# only `registry` or only `repository` aborted the render, and setting only `tag`
+# emitted `image: <registry>/:<tag>` — an empty repository that passes YAML, schema
+# and lint, then fails at pull time.
+
+# ============================================================================
+# INIT CONTAINERS CONFIGURATION
+# Controls init containers that run before the main application container
+# Init containers execute in the order: checkDbConnectivity -> checkDbSchema -> waitForAuditsafeDs
+# ============================================================================
+initContainers:
+  # Global switch for all init containers
+  enabled: true
+  
+  # 1. Database connectivity check
+  # Ensures database is accessible before starting the main application
+  checkDbConnectivity:
+    enabled: true
+    # Connection timeout in seconds
+    timeout: 30
+    # Number of retry attempts
+    retries: 3
+    # Resource limits and requests for this init container
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+  
+  # 2. Database schema check
+  # Ensures database schema table exists before starting the main application
+  checkDbSchema:
+    enabled: true
+    # Database table to check for schema existence
+    checkTable: "BC_AS_VERSION_INFO"
+    # Total timeout in seconds
+    timeout: 600
+    # Seconds between retry attempts
+    retryInterval: 5
+    # Resource limits and requests for this init container
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+  
+  # Extra: custom init containers (optional)
+  # Use this list to inject custom init containers without modifying the template
+  extra: []
+
+# ============================================================================
+# REPLICA COUNT
+# ============================================================================
+replicaCount: 1
+
+# ============================================================================
+# CONTAINER IMAGE CONFIGURATION
+# ============================================================================
+# Do not modify these settings unless you want a chart level overrides
+# It will default to the global values by default
+image:
+  # NOTE: bcce-is never declared a chart-level `registry`, and BCCE-6009 does not add
+  # one: services, protocols, supplements and the helper utility all come from ONE
+  # registry -> global.imageRegistry, which bcceCommon.resolveImage already reads for
+  # this chart. BCCE-6322 removed the per-artifact registry override along with the
+  # `image` key it rode on: an artifact is named by `repo` + `tag` and the chart
+  # prefixes the registry itself, in bcceCommon.artifactImage.
+  # Setting it here now fails the render rather than being ignored.
+
+  # Image repository (name without registry and tag)
+  # If global.imageRegistry is set, use just the image name: bcce-is
+  # If it is empty, use the full path: <REGISTRY_HOST>:<REGISTRY_PORT>/bcce-is
+  repository: bcce-is
+
+  # Image tag
+  # The version of BCCE that you would be installing
+  tag: ""
+  # MANDATORY: set a non-empty image tag (e.g. 1.6.1.004)
+
+  # NOTE: `pullPolicy` and `pullSecrets` were REMOVED here (BCCE-6009, category G).
+  #
+  # pullPolicy  -> use global.imagePullPolicy. Pull policy is a property of the
+  #   environment, not of this service; no deployment needs bcce-is to pull
+  #   differently from its siblings. The chart tier was also non-empty, which made
+  #   global.imagePullPolicy unreachable for every chart that shipped one.
+  #
+  # pullSecrets -> use global.imagePullSecrets. The chart tier did not merge with the
+  #   global list, it REPLACED it — and silently discarded the Secret that
+  #   registryCredentials.create had just generated.
+
+# NOTE: chart-level `registryCredentials` was REMOVED (BCCE-6009, category G).
+# A BCCE instance pulls from ONE registry, so it needs ONE credential. The chart tier
+# created a near-duplicate dockerconfigjson Secret per service holding the same
+# password (measured: 6 charts with create=true -> 5 Secrets, vs 1 via global).
+# Use global.registryCredentials, or global.registryCredentials.existingSecret.
+
+# ============================================================================
+# DATABASE CONFIGURATION
+# ============================================================================
+# There is nothing to configure here. BCCE-6029 moved the whole connection to
+# global.database.{url,driver,username,password} in the umbrella: bcce-is must open
+# the SAME database as bcce-cms — its check-db-schema init container blocks until
+# the BC_AS_VERSION_INFO table the CMS bootstrap creates exists — so a per-service
+# connection could only ever be wrong. In cp mode those four stay unset and the CP
+# Database Resource (DBCONFIG) supplies the connection instead; either way the
+# umbrella renders one ConfigMap + Secret that this chart references directly, and
+# a missing value aborts the render rather than half-configuring a pod.
+#
+# NOTE: database.url removed (BCCE-6029). Use global.database.url.
+# NOTE: database.driver removed (BCCE-6029). Use global.database.driver.
+# NOTE: database.username removed (BCCE-6029). Use global.database.username.
+# NOTE: database.password removed (BCCE-6029). Use global.database.password,
+#       or global.database.existingSecret to supply your own Secret.
+# ============================================================================
+# GATEWAY CONFIGURATION
+# ============================================================================
+gateway:
+  prefix: AX.BCCE
+  installationName: BCCE-CONTAINER
+
+# ============================================================================
+# FILE PATHS CONFIGURATION
+# ============================================================================
+paths:
+  database: /usr/bcce-is/database/database.properties
+  ediConfigDir: /usr/bcce-is/config
+  # log4j2 REMOVED (BCCE-4941 / R7.1) -- was a second, independently-settable declaration of
+  # the same path carried by secrets.log4j2.mountPath + .key (the container mount itself was a
+  # bare literal in deployment.yaml, not even a value). Set secrets.log4j2.mountPath instead;
+  # bcceCommon.assertRemovedValues rejects this key if still set.
+  customized: /usr/bcce-is/customized/customized.properties
+  encryptionKey: /usr/bcce-is/key/encryption_key.properties
+  javaTmpDir: /tmp/
+
+# ============================================================================
+# TAS CONFIGURATION
+# ============================================================================
+tas:
+  baseURL: ""
+
+
+# ============================================================================
+# RESOURCES
+# ============================================================================
+# BCCE-6131: requests.memory/limits.memory raised 1024Mi/2048Mi -> 2560Mi/4096Mi
+# (Human Gate decision A.2) to give the -Xmx2048m heap below room for its ~1GiB
+# non-heap footprint (Metaspace, thread stacks, JIT code cache, direct buffers)
+# without crowding the limit. cpu stays 1000m/500m -- deliberately not raised
+# here; see the ActiveProcessorCount note below.
+resources:
+  requests:
+    memory: 2560Mi
+    cpu: 500m
+  limits:
+    memory: 4096Mi
+    cpu: 1000m
+# ============================================================================
+# JAVA OPTIONS
+# ============================================================================
+# BCCE-6131: bcce-is previously had no javaOpts key at all -- the template-side
+# helper call (bcceCommon.renderEnvWithJavaTZ) was already wired in, but nothing
+# in values.yaml gave it a JAVA_OPTS to carry, so the JVM ran fully ergonomic.
+# A dead `bcce-is.javaOptions` override also sat in the umbrella values.yaml
+# (deleted by this same ticket) -- that key was never read by any template, so
+# whoever added it believed they had already fixed this and had not.
+#
+# -Xms2048m -Xmx2048m: heap is fully committed at startup and fixed at 2Gi,
+# replacing the unbounded ergonomic default that produced this ticket's OOM.
+#
+# ActiveProcessorCount below MUST equal max(1, floor(resources.limits.cpu in millicores / 1000)).
+# Sub-1-CPU limits (cms, cas: 500m) floor to 0 and clamp to 1 -- do not compute a lower value.
+# No template derives this automatically (BCCE-6131 non-goal) -- if you change limits.cpu,
+# change this value too. bcce-is: limits.cpu is 1000m -> ActiveProcessorCount=1.
+#
+# -XX:+UseG1GC is explicit, not incidental: HotSpot's ergonomic collector selection
+# requires ActiveProcessorCount >= 2 to pick G1 as a "server-class" default: dropping
+# it to 1 without this flag silently falls back to SerialGC, a materially different
+# GC regime under a 2Gi heap. This is EXPLICITLY here so that bcce-is keeps the same
+# collector (G1) it runs today, at ActiveProcessorCount=1's single GC thread instead
+# of today's ergonomic ~13 -- adequacy of one GC thread for the load that originally
+# OOMed this service is deferred to Step 5 measurement, not decided by this default.
+javaOpts: "-Xms2048m -Xmx2048m -XX:ActiveProcessorCount=1 -XX:+UseG1GC"
+# ============================================================================
+# POD SECURITY CONTEXT
+# ============================================================================
+# BCCE-6027 (S-4): 1100/2000/2000 is the image's own identity, not a chart opinion.
+# IS/Dockerfile does `groupadd bcceGroup --gid 2000` + `useradd bcceUser --uid 1100 --gid 2000`,
+# so the store this pod shares with bcce-ps and fsrest is owned 1100:2000. fsGroup was
+# 3000 -- a third gid no image in the fleet defines -- which on a PVC would chgrp the
+# volume away from the gid the process actually runs with. No migration is needed:
+# fsGroup is inert on hostPath (the only mode deployed), so nothing on disk is 1100:3000.
+#
+# fsGroupChangePolicy is NOT cosmetic. Without it the kubelet recursively chowns the
+# whole volume on EVERY pod start; on a production-sized EDI/data store that is minutes
+# of startup. OnRootMismatch skips the walk when the volume root already matches.
+# BCCE-6027 (S-25): seccompProfile RuntimeDefault, at POD level -- seccomp is one of
+# the few securityContext fields a container genuinely inherits, so one entry covers
+# the app container and all of this chart's init containers. PSA `restricted`
+# requires it on every workload and it was set on none.
+#
+# BCCE-6027 (P1-T19): `runAsNonRoot: true` added -- an earlier revision of this
+# comment deferred it as "a separate finding". It is no longer separable: P1-T19
+# deletes the duplicated identity from init containers that inherit from this block,
+# and this chart's wait-for-cms sibling in fsrest carried `runAsNonRoot: true` at
+# CONTAINER level. Deleting that without adding this one would REMOVE a protection
+# rather than relocate it. Safe to assert: IS/Dockerfile is `USER bcceUser` = uid
+# 1100, so the workload already complies and the kubelet assertion simply enforces
+# what is already true. PSA `restricted` requires the field explicitly.
+podSecurityContext:
+  runAsUser: 1100
+  runAsGroup: 2000
+  runAsNonRoot: true
+  fsGroup: 2000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+# ============================================================================
+# SECRETS CONFIGURATION
+# ============================================================================
+secrets:
+  # NOTE: database removed (BCCE-6029). It backed a per-chart database.properties
+  #       file that Server.java loaded AFTER its environment and applied over it, so
+  #       a chart-level credential silently outranked the shared one. The file, its
+  #       volume and its Secret are all retired; the credential now reaches the pod
+  #       only as env from the umbrella's single Secret. Use
+  #       global.database.{username,password}, or global.database.existingSecret.
+  log4j2:
+    create: true
+    # BCCE-4941 (R6/R7.1): canonical shape, converged with the other six log4j services.
+    # configFile: chart-relative path, or (via --set-file) literal file content; "" = ship
+    # the bundled default asset. key: the Secret's own data key. mountPath: the one
+    # authoritative path, now shared by the container mount AND the configurationFile env var
+    # (deployment.yaml:582,406) -- previously two independently-settable values (the mount was
+    # a bare literal) that agreed only by coincidence.
+    configFile: ""
+    key: "log4j2.xml"
+    mountPath: "/usr/bcce-is/log4j"
+  customized:
+    create: true
+  encryptionKey:
+    create: true
+
+# BCCE-4941 (R1/R2): per-service log-level overrides. Empty string = inherit
+# global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over the
+# global switch. There is no `logging.fluentbit` here: the Fluent Bit
+# sidecar is ONE instance-wide setting, global.logging.fluentbit (BCCE-6564), and a chart-level
+# block fails the render.
+logging:
+  rootLevel: ""        # effective default: INFO
+  frameworkLevel: ""   # effective default: ERROR
+# ============================================================================
+# SERVICE ACCOUNT
+# ============================================================================
+serviceAccount:
+  create: true
+
+# ============================================================================
+# SERVICE CONFIGURATION
+# ============================================================================
+service:
+  labels: {}
+  annotations: {}
+# ============================================================================
+# RBAC CONFIGURATION
+# ============================================================================
+rbac:
+  create: true
+  rules:
+    configmaps: true
+    secrets: true
+    pods: true
+    services: true
+    jobs: true
+
+# ============================================================================
+# AUTOSCALING
+# ============================================================================
+autoscaling:
+  enabled: false
+
+# ============================================================================
+# CONTAINER SECURITY CONTEXT
+# ============================================================================
+# BCCE-6027 (P1-T19): completed to the fleet's three hardening fields. This block had
+# allowPrivilegeEscalation and nothing else -- the same half-done state as bcce-ps's
+# init containers, and the same hazard: it LOOKS deliberate, so a reader assumes the
+# other two were considered and rejected rather than never added. bcce-is was one of
+# only two workloads in the fleet whose MAIN container dropped no capabilities.
+# capabilities and readOnlyRootFilesystem are container-only fields that no pod can
+# express and no container inherits, so unset means simply absent. No identity here:
+# the pod is 1100/2000 and this container runs the pod's own image, so inheritance is
+# already correct and a duplicate would only be somewhere for the two to drift apart.
+# BCCE-6375: in cp mode the Deployment FORCES readOnlyRootFilesystem to true, whatever
+# is set below, and mounts emptyDirs at the only paths IS writes (measured): /tmp, and
+# logs, resources, prot, ext and config under /usr/bcce-is. The `false` below is
+# therefore the STANDALONE value. Standalone stays writable on purpose: its images carry
+# the EDI guideline files baked into config/, which an emptyDir there would hide.
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+
+# ============================================================================
+# CONFIGMAP CONFIGURATION
+# ============================================================================
+configMaps:
+  create: true
+# ============================================================================
+# LICENSE CONFIGURATION -- CONFIGURED AT global.license, NOT HERE (BCCE-6027)
+# ============================================================================
+#
+# There is no bcce-is.license tier. Licensing is a property of the BCCE INSTANCE, not of one
+# service: the Secret is emitted once by the umbrella (bcce/templates/secret-license.yaml) and
+# every service that needs activation mounts that one object. Set global.license.* -- enabled,
+# type, filePath/serverUrl, fileName, mountPath, secretName.
+#
+# WHY THE CHART TIER WAS REMOVED, rather than repaired. It did not work in either direction:
+#
+#   - It could not opt OUT. The umbrella resolved `or bcce-is.license.enabled
+#     global.license.enabled`, so with the global tier on, bcce-is.license.enabled=false had
+#     no effect -- the exact opposite of the "chart overrides global" this block advertised.
+#   - It could opt out for EVERYONE. The umbrella read bcce-is.license.type to decide whether
+#     to emit the SHARED Secret, so --set bcce-is.license.type=url removed it cluster-wide.
+#   - Its secret.existingSecret was inert: it suppressed creating the Secret, but nothing ever
+#     used it as the volume's secretName, so setting it produced a dangling reference.
+#
+# The mount path default that used to live here (/usr/bcce-is/license) is unchanged; it is now
+# the final fallback in deployment.yaml, reachable via global.license.mountPath.
+
+# ============================================================================
+# PERSISTENT STORAGE — REFERENCE ONLY; THIS CHART DECLARES NO STORAGE VALUES
+# How bcce-is mounts its data directories. Every knob lives at global.storage.*
+# (BCCE-6027 / P3-T1); this section documents what the global keys do to bcce-is.
+#
+# bcce-is requires TWO mount paths:
+# 1. Primary: /mnt/bcce/data — bcce-is's runtime/config store AND the SHARED
+#    document store it hands documents over with bcce-ps.
+#    Fixed container path (same in every mode).
+#    BCCE-6027 (P1-T11 / S-24): the licence cache is NO LONGER on this store. It
+#    moved to a bcce-is-private `license-cache` emptyDir at /mnt/bcce/license-cache
+#    because its JKS truststore (password `changeit`) sat on a store bcce-ps also
+#    mounts. That volume takes no values — see deployment.yaml.
+#    BCCE-6027 (P1-T14 / S-15): bcce-ps mounts the identical container path
+#    /mnt/bcce/data, and that is a REQUIREMENT. The PS→IS document handoff is over
+#    the FILESYSTEM and is CROSS-POD — bcce-ps's inbound file poller picks a
+#    document up from this store and THIS pod unlinks it when the transaction
+#    completes (design decision D-9, confirmed by the product owner).
+#      - The text here used to assert the opposite, citing PS/CONTEXT.md (which
+#        agrees with it, which is why the claim kept recurring). The two facts it
+#        rested on are true — the shared RDBMS carries cluster coordination and
+#        transaction metadata (BC_POLLER_INFO under a DBLock), AuditSafe/TAS
+#        carries the audit trail, and the IS engine JARs really are linked
+#        in-process into bcce-ps for protocol parsing. The INFERENCE drawn from
+#        them, that no cross-pod filesystem handoff therefore exists, is the
+#        defect. Neither the RDBMS nor TAS carries the document file.
+#      - hostPath mode (standalone default): both pods resolve to /mnt/bcce/data
+#        on the node, so they DO share one directory and the handoff works
+#        (single-node only, by construction).
+#      - pvc mode (cp default): used to get TWO DIFFERENT RWO claims
+#        (<Release>-bcce-is-data / <Release>-bcce-ps-data), so THE HANDOFF WAS
+#        BROKEN IN pvc MODE — masked only because both subcharts shipped
+#        enabled: false. BCCE-6027 P2-T1 collapsed the two into ONE `data` claim
+#        (<instanceBase>-data-pvc) at ReadWriteMany, which is what makes the
+#        handoff hold in both modes now.
+#      - BCCE-5672, cited as the authority for the split, does not support it: it
+#        decided release-scoped claims against two INSTANCES sharing fixed host
+#        dirs. The <Chart.Name> component that also separates bcce-is from
+#        bcce-ps within ONE instance fell out of the naming, and was never a
+#        decision. Per-INSTANCE isolation stands; per-SERVICE separation of this
+#        store does not.
+#    The SECONDARY (EDI) store below is shared cross-pod too, with fsrest, and —
+#    unlike this one — the chart already resolves both sides to one claim.
+# 2. Secondary: /mnt/bcce/fsrest-data (fixed container path, large EDI files via
+#    fsrest; also exported to the app as the fsrest.nfs.home property)
+#
+# SHARED EDI STORE: the secondary volume MUST resolve to the SAME backing store
+# as the fsrest subchart's EDI volume for the shared-file flow to work.
+#   - pvc mode (cp default, BCCE-5672): AUTOMATIC. The secondary volume resolves
+#     to a SEPARATE instance-scoped RWX PVC (default <instanceBase>-edi-pvc, where
+#     instanceBase is global.instanceName or the release name) that bcce-is creates
+#     and fsrest references — configure via global.storage.edi.pvc.* (needs a DP RWX
+#     StorageClass).
+#   - hostPath mode (standalone default): AUTOMATIC TOO since BCCE-6027 (S-2).
+#     fsrest resolves its EDI volume from global.storage.edi.hostPath.path, the
+#     same key this chart's data-secondary reads, so the two share by construction
+#     and there is nothing to hand-align. (It used to be manual, and the pairing it
+#     told you to make — this chart's secondary against fsrest's PRIMARY — pointed
+#     fsrest at the bcce-is/bcce-ps DATA store, which was the defect.)
+# See the SHARED SECONDARY / EDI STORE sample in the umbrella values.yaml and the
+# fsrest section in README.md.
+#
+# ============================================================================
+# NO PER-SERVICE STORAGE TIER — REMOVED (BCCE-6027 / P3-T1, defects S-7 and S-9,
+# design D1.2)
+# ============================================================================
+# The `storage:` block that used to sit here — mode, hostPath.{primary,secondary},
+# pvc.{existingClaimName,createPVC,storageClass,size,accessModes} and
+# edi.{existingClaimName,storageClass,size,accessModes}, twelve leaves — is DELETED,
+# and a carried-forward copy is rejected at render time by
+# bcceCommon.assertRemovedSubchartStorage (an UMBRELLA guard, so it fires even
+# though this chart ships enabled: false).
+#
+# WHY, IN ONE SENTENCE: BOTH stores this chart mounts are shared with another pod,
+# so there is no correct per-service answer to either of them. `data` is the
+# bcce-is<->bcce-ps cross-pod handoff and `edi` is the bcce-is<->fsrest one; a value
+# set here moved bcce-is and left the other consumer behind, at exit 0, with no
+# error anywhere in the stack. Measured before the deletion, in cp mode:
+# `--set bcce-is.storage.pvc.existingClaimName=X` took the shared `data` claim out
+# of the render while bcce-ps went on mounting the name nothing now created; and
+# `--set bcce-is.storage.pvc.createPVC=false` did the same thing WITHOUT even
+# changing the claim name, which is why guard G-E (which compares resolved backing
+# stores) could not see it either.
+#
+# The replacements are the global keys, which move every consumer
+# of a store together — that is the whole difference:
+#   storage.mode                      -> global.storage.mode
+#   storage.hostPath.primary          -> global.storage.data.hostPath.path
+#   storage.hostPath.secondary        -> global.storage.edi.hostPath.path
+#   storage.pvc.{existingClaimName,createPVC,storageClass,size,accessModes}
+#                                     -> global.storage.data.pvc.<same leaf>
+#   storage.edi.{existingClaimName,storageClass,size,accessModes}
+#                                     -> global.storage.edi.pvc.<same leaf>
+# ============================================================================
+
+# ============================================================================
+# VOLUME MOUNTS
+# ============================================================================
+# BCCE-6027 / C5: `volumeMounts.hostPath.{enabled,path}` is DELETED, not merely
+# annotated. It was the last un-deleted row of design D1.4's dead surface and it
+# was dead in the strongest sense measurable here: no template in this chart, in
+# bcce-common, or anywhere in the umbrella reads bcce-is's .Values.volumeMounts —
+# `--set bcce-is.volumeMounts.hostPath.path=/SENT123` and both settings of
+# `.enabled` produced 0 sentinel hits and a BYTE-IDENTICAL render in standalone
+# and cp alike. It was never declared in this chart's values.schema.json either,
+# so nothing described it as real except this block.
+#
+# P1-T6 (27938bac7) deleted the rest of D1.4 — the bcce-is `volumeMounts` and
+# `volumes` DEFINES, and bcce-ps's volumeMounts.{storage,data} — and its tombstone
+# in templates/_helpers.tpl even names this row in passing ("this chart's
+# values.yaml declares volumeMounts.hostPath.{enabled,path} and nothing else")
+# while leaving it standing. That is the failure mode this chart keeps hitting: a
+# comment that correctly identifies a dead key is not a deletion, and a reader
+# looking for bcce-is's hostPath found a plausible enabled/path pair that no
+# render has ever consulted.
+#
+# THERE IS NO PER-MOUNT REPLACEMENT and there never was one to lose:
+# templates/deployment.yaml spells its volumeMounts: and volumes: out inline. The
+# hostPath this row purported to control is the `data` store's, and it is set
+# ONCE, globally, for every consumer of that store at the same time:
+#   arm selector         global.storage.mode: hostPath | pvc
+#   data store path      global.storage.data.hostPath.path   (default /mnt/bcce/data)
+#   edi store path       global.storage.edi.hostPath.path    (default /mnt/bcce/fsrest-data)
+# Setting it here could only ever have moved bcce-is and stranded bcce-ps on the
+# other half of a cross-pod handoff — which is defect S-9, and is exactly why the
+# per-service tier was deleted in P3-T1 rather than fixed.
+#
+# Deleting the declaration does NOT close the silence on its own: this chart's
+# values.schema.json does not set `additionalProperties: false` at its root, so
+# Helm accepts the unknown --set path. The bcceCommon.assertRemovedValues entry
+# added in the same commit is what turns it into a message. That entry is
+# chart-scoped and therefore MUTE while this chart ships enabled: false — measured
+# rc=0 at the shipped defaults, rc=1 with the all-subcharts fixture. Left
+# chart-scoped deliberately (design DEC-7): this is one dead leaf on one chart,
+# not a tier across three, and migrating the ~30 existing chart-scoped
+# retirements to the umbrella is its own change.
+
+# ============================================================================
+# PROTOCOL CONTRIBUTIONS  (image-volume delivery — k8s >= 1.35)
+# ============================================================================
+# Each entry = ONE selected protocol, delivered as a read-only Kubernetes `image`
+# volume mounted exactly where the base image's artifactshandler.sh/setup.sh look:
+#   /app/artifacts/protocols/<id>-<version>
+# The container's start.sh then extracts + copies per the protocol's serviceFiles
+# manifest into /usr/bcce-is/prot/<id>/lib, and bin/bcce-is's dynamic classpath
+# picks them up.
+#
+# INHERITANCE: leave this empty (default) to inherit global.protocols from the
+# umbrella values.yaml — configure protocols ONCE there and is/ps/cms all get
+# them. Set entries here only to OVERRIDE the global list for THIS service
+# (a non-empty per-service list wins; an empty one inherits global).
+#
+# Requires: base image with the dynamic classpath loader (CP_UPDATE build) whose
+# CMD is scripts/start.sh, k8s >= 1.35 (image VolumeSource), containerd 2.x / CRI-O.
+#
+# Fields per entry:
+#   id         protocol short-name (also the prot/<id> dir + the mount subdir)
+#   version    protocol version (contribution dir /opt/tibco/bcce-protocol/<id>/<version>)
+#   repo       repository NAME ONLY of the contribution image, e.g. bcce-protocol-ezcomm
+#              — no registry host and no tag; the chart composes <registry>/<repo>:<tag>
+#              in bcceCommon.artifactImage (BCCE-6322)
+#   tag        image tag of that image; a DIFFERENT key from `version` above
+#   pullPolicy Never (kind-loaded / preloaded) | IfNotPresent | Always (registry)
+protocols: []
+#  - id: ezcomm
+#    version: "1.7.0"
+#    repo: bcce-protocol-ezcomm
+#    tag: "1.7.0.020"
+#    pullPolicy: IfNotPresent
+#  - id: edi
+#    version: "1.6.1"
+#    repo: bcce-protocol-edi
+#    tag: "1.6.1.003"
+#    pullPolicy: IfNotPresent
+
+# ============================================================================
+# RUNTIME SUPPLEMENTS  (image-volume delivery — k8s >= 1.35)
+# ============================================================================
+# JDBC drivers (MySQL, Oracle, MSSQL) + FESI delivered at runtime on a dedicated
+# channel, exactly like protocols. The base service images name these jars on the
+# classpath but ship them absent; the supplements image supplies them and the
+# shared artifacts lib (_install_supplements) copies each into $APP_HOME/lib per
+# the supplements.json serviceFiles map (bcce-is/bcce-ps get fesi too; bcce-cms
+# does not).
+#
+# Mounted read-only where _ingest_supplements looks:
+#   /app/artifacts/supplements/<id>
+# subPath selects the payload dir inside the supplements image. INHERITANCE: leave
+# empty to inherit global.supplements (configure once); set here to override for
+# THIS service only (a non-empty per-service list wins; an empty one inherits global).
+#
+# Fields per entry:
+#   id         supplements bundle id (also the mount subdir); normally "supplements"
+#   repo       repository NAME ONLY of the supplements bundle image, e.g.
+#              bcce-supplements — no registry host and no tag; the chart composes
+#              <registry>/<repo>:<tag> in bcceCommon.artifactImage (BCCE-6322)
+#   tag        image tag of that image, required together with `repo`
+#   pullPolicy Never (kind-loaded / preloaded) | IfNotPresent | Always (registry)
+supplements: []
+#  - id: supplements
+#    repo: bcce-supplements
+#    tag: "1.7.1.003"
+#    pullPolicy: IfNotPresent
+
+# ============================================================================
+# NODE SELECTOR / AFFINITY / TOLERATIONS
+# ============================================================================
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# BCCE-5717: `podAnnotations: {}` was declared here and NO template rendered it -- measured,
+# the whole chart tree carried exactly one reference, this declaration. Deleted rather than
+# wired: wiring it would reintroduce the arbitrary-pod-annotation surface the day-2 update
+# rule deliberately refuses (a `*.podAnnotations.**` rule would let the update API inject any
+# pod annotation), and bcce-is already reaches its pod template through bcce-is.annotations,
+# so the key was doubly redundant. The restart nonce has its own narrow path:
+# .Values.restartedAt -> bcceCommon.restartAnnotation.
+podLabels: {}
+# ============================================================================
+# FSREST CONFIGURATION
+# ============================================================================
+fsRest:
+  retry:
+    intervalDuration: "5000"
+    count: "3"
+  # Blank = derive http://<fsrest-service>.<namespace>.svc.cluster.local:8080/ForesightREST
+  # in the deployment template, from the fsrest SUBCHART's own name. Set only for a
+  # genuinely custom URL.
+  baseUrl: ""
+  # NOTE: fsrest.nfs.home is NOT configurable here.
+  # It is hardcoded in the deployment template to always equal the
+  # data-secondary volume mountPath (/usr/bcce-is/fsrest-data).
+  # This is the container-side path where large EDI files land via fsrest,
+  # backed by whatever host path or PVC is configured under
+  # global.storage.edi.hostPath.path or global.storage.edi.pvc.* — the SECONDARY / EDI
+  # store, shared with fsrest, not the `data` store global.storage.data.pvc.* shapes.
+
+# ============================================================================
+# FEATURES
+# ============================================================================
+features:
+  # BCCE-6370 — blank = derived from the transaction store (bcceCommon.search.isRdbms):
+  #   elasticsearch/opensearch -> tasAuditLogEnable "true",  tasNRLogEnable "false"
+  #     (IS posts audit to CMS /intercom; unchanged from before)
+  #   rdbms                    -> tasAuditLogEnable "false", tasNRLogEnable "false"
+  #     (IS writes BC_TRANSACTIONS/BC_MESSAGES itself)
+  # Set "true"/"false" explicitly to override. Rendered as the bc.tas.auditLog.enable /
+  # bc.tas.NRLog.enable container env.
+  tasAuditLogEnable: ""
+  tasNRLogEnable: ""
+  useCachedJmsProducer: "true"
+  rfc9112Compliant: "true"
+  tempFileCleanupEnable: "true"
+  tempFileCleanupIntervalDays: "2"
+
+# ============================================================================
+# HEALTH CHECK CONFIGURATION
+# ============================================================================
+healthCheck:
+  interval: "60"
+  readiness:
+    initialDelaySeconds: 180
+    periodSeconds: 10
+  liveness:
+    initialDelaySeconds: 180
+    periodSeconds: 60
+# ============================================================================
+# INGRESS
+# ============================================================================
+ingress:
+  enabled: false
+
+# ============================================================================
+# NETWORK POLICY
+# ============================================================================
+networkPolicy:
+  enabled: false
+# ============================================================================
+# - Set to a TZ name such as "UTC" or "Europe/London".
+# - Per-chart `timezone` overrides umbrella `global.timezone` fallback.
+# - bcce-is is a Java application; when an effective timezone is present the
+#   chart will set the `TZ` env var in the Pod. For `JAVA_OPTS`: if a
+#   `JAVA_OPTS` entry is already present (via `javaOpts` above, or via
+#   `--set bcce-is.env.JAVA_OPTS=...`), the chart appends
+#   `-Duser.timezone=<tz>` to it. If no `JAVA_OPTS` entry is present at all,
+#   the chart CREATES one containing only `-Duser.timezone=<tz>` (BCCE-6131:
+#   this sentence corrects an earlier version of this comment, which claimed
+#   the chart would never do this -- it already did, independent of this
+#   ticket; see bcceCommon.renderEnvWithJavaTZ in bcce-common/templates/
+#   _helpers.tpl). This chart's own `javaOpts` default above means that path is
+#   no longer reachable at the shipped defaults -- it only fires for an
+#   operator who blanks `javaOpts` back out while leaving a timezone set.
+timezone: ""

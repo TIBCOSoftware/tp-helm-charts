@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bcce-gs.fullname" . }}
+  namespace: {{ include "bcce-gs.namespace" . }}
+  labels:
+    {{- include "bcce-gs.labels" . | nindent 4 }}
+spec:
+  type: {{ include "bcceCommon.serviceType" . }}
+  ports:
+    - name: http
+      port: {{ .Values.service.ports.http }}
+      targetPort: {{ .Values.service.ports.http }}
+      protocol: TCP
+      {{- if and (eq (include "bcceCommon.serviceType" .) "NodePort") (or (and .Values.service.externalAccess .Values.service.externalAccess.nodePorts .Values.service.externalAccess.nodePorts.http) (and .Values.service.nodePorts .Values.service.nodePorts.http)) }}
+      {{- if and .Values.service.externalAccess .Values.service.externalAccess.enabled }}
+      nodePort: {{ .Values.service.externalAccess.nodePorts.http }}
+      {{- else if and .Values.service.nodePorts .Values.service.nodePorts.http }}
+      nodePort: {{ .Values.service.nodePorts.http }}
+      {{- end }}
+      {{- end }}
+    - name: https
+      port: {{ .Values.service.ports.https }}
+      targetPort: {{ .Values.service.ports.https }}
+      protocol: TCP
+      {{- if and (eq (include "bcceCommon.serviceType" .) "NodePort") (or (and .Values.service.externalAccess .Values.service.externalAccess.nodePorts .Values.service.externalAccess.nodePorts.https) (and .Values.service.nodePorts .Values.service.nodePorts.https)) }}
+      {{- if and .Values.service.externalAccess .Values.service.externalAccess.enabled }}
+      nodePort: {{ .Values.service.externalAccess.nodePorts.https }}
+      {{- else if and .Values.service.nodePorts .Values.service.nodePorts.https }}
+      nodePort: {{ .Values.service.nodePorts.https }}
+      {{- end }}
+      {{- end }}
+    - name: https-ca
+      port: {{ .Values.service.ports.httpsCA }}
+      targetPort: {{ .Values.service.ports.httpsCA }}
+      protocol: TCP
+      {{- if and (eq (include "bcceCommon.serviceType" .) "NodePort") (or (and .Values.service.externalAccess .Values.service.externalAccess.nodePorts .Values.service.externalAccess.nodePorts.httpsCA) (and .Values.service.nodePorts .Values.service.nodePorts.httpsCA)) }}
+      {{- if and .Values.service.externalAccess .Values.service.externalAccess.enabled }}
+      nodePort: {{ .Values.service.externalAccess.nodePorts.httpsCA }}
+      {{- else if and .Values.service.nodePorts .Values.service.nodePorts.httpsCA }}
+      nodePort: {{ .Values.service.nodePorts.httpsCA }}
+      {{- end }}
+      {{- end }}
+  selector:
+    {{- include "bcce-gs.selectorLabels" . | nindent 4 }}

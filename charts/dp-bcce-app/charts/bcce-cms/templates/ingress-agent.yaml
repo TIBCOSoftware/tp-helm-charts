@@ -1,0 +1,505 @@
+{{- /*
+  bcce-cms CP AGENT-PATH route (BCCE-6226; flavour matrix completed by BCCE-6324)
+
+  The Control Plane's route INTO this instance's bcce-cms, over the standard CP->DP
+  agent transport: dp-proxy -> tibtunnel -> the DP's agent ingress controller.
+
+      https://dp-<dpId>.platform.local/tibco/agent/integration/<ciid>/bcce-cms/(.*)
+          -> rewrite /$1 -> bcce-cms:6070
+
+  FOUR KINDS COME OUT OF THIS ONE FILE, from three blocks, which is why it is named for
+  the route and not for the kind. What you get is decided by global.cp.routeResources:
+
+      ingressController haProxy | nginx | traefik       -> networking.k8s.io/v1 Ingress
+                                             (+ a traefik.io/v1alpha1 Middleware on traefik)
+      ingressController "" AND no gatewayapi            -> the same Ingress, on the DP's
+                                                           built-in haProxy controller
+      ingressController openshiftRouter                 -> route.openshift.io/v1 Route
+      gatewayapi.gatewayAPIControllerName set           -> gateway.networking.k8s.io/v1
+                                                           HTTPRoute — ALONGSIDE a named
+                                                           controller's object above, or
+                                                           INSTEAD OF the built-in Ingress
+
+  Four kinds, three blocks: the traefik Middleware ships inside the Ingress block, so the
+  count of KINDS and the count of BLOCKS differ by one. Say which you mean when you edit
+  this header — an earlier revision said "three kinds", counting the blocks.
+
+  The first two blocks are mutually exclusive. The HTTPRoute is gated independently of the
+  NAMED controllers but displaces the built-in one — both rules are bwprovisioner's (its
+  templates/ingress.yaml, the built-in block's `and (empty ...) (empty ...)` gate and the
+  gatewayapi block's own gate). The five ingressController values are bwprovisioner's five.
+  Everything below the fail-fasts is one of the three blocks, in that order.
+
+  ⚠ THIS IS NOT ingress.yaml, AND IT MUST NOT BE FOLDED INTO IT. The sibling template
+  calls bcceCommon.capabilityIngress, which is the USER-FACING route. The two differ in
+  every parameter that matters, and both shapes are observable side by side in one DP
+  namespace (BCCE-6226 design L-P3):
+
+      | | agent route (this file)          | user-facing route (ingress.yaml)       |
+      | value tree | global.cp.routeResources.* | global.cp.resources.ingress.*     |
+      | class      | tibco-dp-<dpId>           | nginx                             |
+      | host       | dp-<dpId>.platform.local  | <fqdn> e.g. bccedp2.localhost...  |
+      | path head  | /tibco/agent/integration/<ciid>/ | global.cp.capability.pathPrefix |
+      | rewrite    | ingress.kubernetes.io/path-rewrite | nginx...io/rewrite-target |
+
+  capabilityIngress ALSO fail-fasts when global.cp.resources.ingress is absent, reading
+  that as "this is a Gateway-API DP". That is a judgement about a value tree this route
+  never reads, so reusing the helper would make the agent route fail on a DP it could
+  have served. A behaviour, not a parameter mismatch — the stronger reason of the two.
+
+  WHY A LOCAL TEMPLATE AND NOT A bcceCommon.* DEFINE. A bcceCommon define is the shared
+  surface contract: adding one obliges _helpers.tpl + contracts/bcce-common-defines.txt
+  + the G1 floor in ONE commit. There is exactly one consumer (bcce-cms) and no second
+  in prospect — no other BCCE service has a CP-facing API. Promote it if one ever
+  appears, with that three-file commit.
+
+  ⚠ THE DEFAULT IS ON, AND THAT IS DELIBERATELY THE OPPOSITE OF ingress.yaml.
+  `ingress.enabled` ships false because a user-facing console is a choice. This ships
+  true because the agent route is infrastructure: an instance the Control Plane cannot
+  query is a broken instance, so its default must be "reachable". Do not "fix" the
+  inconsistency — it is the whole point.
+
+  NO platform.tibco.com/service-discoverable LABEL, ON PURPOSE. Measured on this DP:
+  that label is carried by exactly the two BCCE user-facing web-UI Ingresses
+  (bcce02-bcce-as-webui, bcce02-bcce-gs-webui) and by NO agent route. It is the
+  discriminator the CP uses between "user-facing endpoint" and "CP agent route", so
+  setting it here would publish a dead link into the instance Endpoints view — the
+  failure already live on this initiative as BCCE-5880. Its absence is load-bearing.
+
+  Renders only when global.installMode == cp AND agentIngress.enabled.
+*/ -}}
+
+{{- /*
+  NIL-SAFETY — EVERY READ BELOW IS A NODE-LEVEL dig, AND IT MUST STAY THAT WAY.
+  These keys are absent on a standalone install and, for routeResources.ingress /
+  .gatewayapi, absent on a REAL cp provision too unless the DP has a SYSTEM INGRESS or
+  GATEWAYAPI resource: the orchestrator fills those two blocks only from one of those
+  (tp-cp-orchestrator, PCP-18809). A DP on the built-in haProxy has neither — every BCCE
+  release on bcce-cp2 carries only routeResources.pathPrefix and .controllerServiceDNS
+  (design L-P1; re-measured with `helm get values`, BCCE-6324). So all five shapes
+  are reachable — global.cp populated, empty, explicitly null, absent, and global itself
+  null. Both obvious alternatives are MEASURED FATAL in this repo, each on a DIFFERENT
+  shape (see bcceCommon.instanceIdentityEnv's comment in bcce-common/_helpers.tpl):
+
+    .Values.global.cp.routeResources.ingress.ingressController   cp ABSENT ->
+        "nil pointer evaluating interface {}.ingressController"
+    dig "cp" "routeResources" "" $global                         cp explicitly NULL ->
+        "error calling dig: interface conversion: interface {} is nil,
+         not map[string]interface {}"     (dig walks INTO the nil node)
+
+  ⚠ AND THERE IS NO DECLARED DEFAULT TO FALL BACK ON. An earlier revision of this comment
+  said the umbrella values.yaml "ALSO declares these defaults". It does not: the whole
+  global.cp tree in the umbrella values.yaml — its `# CP AGENT PATH` block; search for that
+  anchor, the line numbers move — is COMMENTARY, every line of it prefixed with #.
+  Measured on this tree (BCCE-6324): `grep -nE "^[[:space:]]*cp:" values.yaml` matches
+  nothing, and `helm show values` reports no `cp` key under `global` at all. So the dig is
+  not a belt-and-braces convenience over a declared default — it is the ONLY thing standing
+  between this template and a nil-pointer on every render. Do not "simplify" into either form.
+*/ -}}
+{{- $cp    := dig "cp" dict (.Values.global | default dict) | default dict -}}
+{{- $agent := .Values.agentIngress | default dict -}}
+
+{{- /*
+  BCCE-6027 polarity fix applied here from the start. An ABSENT `enabled` is nil, and
+  `nil | toString` is "<nil>", not "" — so a bare truthiness test makes a MISSING key
+  indistinguishable from an explicit `false`. capabilityIngress records that exact
+  defect; for THIS route it would fail CLOSED, silently withholding the only path the
+  Control Plane has into the instance. An absent key therefore means ON, which is also
+  what values.yaml declares; only an explicit `false` turns it off.
+*/ -}}
+{{- $enabled := $agent.enabled -}}
+{{- if or (kindIs "invalid" $enabled) (eq ($enabled | toString) "") -}}{{- $enabled = true -}}{{- end -}}
+
+{{- if and (eq (include "bcceCommon.installMode" .) "cp") $enabled -}}
+{{- $route := dig "routeResources" dict $cp   | default dict -}}
+{{- $ri    := dig "ingress"        dict $route | default dict -}}
+{{- $ga    := dig "gatewayapi"     dict $route | default dict -}}
+{{- $dpUrl := dig "dpUrl"          dict $cp    | default dict -}}
+
+{{- /*
+  REQUIRED, WITH NO FALLBACK — AND THAT DIVERGES FROM THE LABEL HELPERS ON PURPOSE.
+  bcceCommon.podLabels and bcceCommon.objectLabels resolve the SAME global.cp.instanceId
+  with a .Release.Name fallback. The next person to read this will see `required` beside a field that has a
+  fallback three files away and reasonably wonder which is the mistake. The answer:
+
+      A LABEL IS TELEMETRY, SO A PLAUSIBLE VALUE COSTS LITTLE.
+      A ROUTE IS ADDRESSING, AND A PLAUSIBLE WRONG ADDRESS IS WORSE THAN A LOUD FAILURE.
+
+  Fabricating either id yields an Ingress on a class no controller watches, or at a path
+  no Control Plane will ever call: it renders green, installs clean, and is permanently
+  dead with nothing in the system reporting it — the worst failure profile available.
+  Precedent: bcceCommon.capabilityPathPrefix (BCCE-5872) is required for the same reason.
+*/ -}}
+{{- $ciid := required "BCCE-6226: global.cp.instanceId is required to render the bcce-cms CP agent route — it is the <ciid> segment of /tibco/agent/integration/<ciid>/bcce-cms/, the path the Control Plane calls. There is deliberately NO fallback: a fabricated instance id produces an Ingress at a path no Control Plane will ever call, which renders green and is permanently dead. The orchestrator injects this on every real provision; if you are rendering by hand, set it." $cp.instanceId -}}
+{{- $dpId := required "BCCE-6226: global.cp.dataplaneId is required to render the bcce-cms CP agent route — it names both the ingress class (tibco-dp-<dpId>) and the host (dp-<dpId>.platform.local) that the CP->DP tunnel presents. There is deliberately NO fallback: a fabricated data-plane id produces an Ingress on a class no controller watches, which renders green and is permanently dead. The orchestrator injects this on every real provision; if you are rendering by hand, set it." $cp.dataplaneId -}}
+
+{{- $ctrl := $ri.ingressController | default "" | toString -}}
+{{- $gw   := $ga.gatewayAPIControllerName | default "" | toString -}}
+
+{{- /*
+  GATEWAY API — RENDERED, NOT REFUSED (BCCE-6324). Until BCCE-6324 this position held a
+  `fail` with its own message, distinct from the allow-list one below. It is gone: the
+  HTTPRoute is emitted at the foot of this file.
+
+  ⚠ INDEPENDENTLY GATED, exactly as bwprovisioner gates it (bwprovisioner/templates/
+  ingress.yaml:238) — the HTTPRoute arm is NOT an `else` of the ingressController branch.
+  A Data Plane that sets BOTH an ingressController and a gatewayAPIControllerName gets
+  BOTH objects — though a CP provision never sends both: the orchestrator deletes the
+  routing block it is not using (PCP-18809), so that case is reachable only by hand.
+  A Data Plane that sets ONLY the gatewayAPIControllerName gets the HTTPRoute
+  ALONE: it displaces the built-in-haProxy Ingress rather than joining it (see the Ingress
+  arm's gate below).
+
+  WHY THE OLD `fail` HAD TO GO: it was not scoped to the route. `fail` aborts the whole
+  umbrella render, so a DP of this shape could not install the capability at all — not
+  even the services that have nothing to do with the agent path.
+
+  ⚠ BUT REMOVING IT IS NOT, BY ITSELF, WHAT MAKES EVERY SUCH DP INSTALLABLE. This file
+  reads the DP's SYSTEM routing resource (global.cp.routeResources). The web UIs read the
+  routing resource the user picked for the capability (global.cp.resources), through
+  bcceCommon.ingressControllerName, which still allows only nginx|traefik until BCCE-5947.
+  The orchestrator fills the two independently (tp-cp-orchestrator PCP-18809: a system
+  INGRESS/GATEWAYAPI resource goes to routeResources, a user-picked one to resources), and
+  the bc-recipes 1.8.0 recipe sets bcce-as.ingress.enabled: true, so that check runs on
+  every CP provision. Measured with those shapes (BCCE-6324), web-UI resource ->
+  outcome, for an openshiftRouter OR a gatewayapi agent route:
+      nginx or traefik INGRESS     -> installs (refused outright before BCCE-6324)
+      openshiftRouter INGRESS      -> still refused, in bcce-as's web-UI ingress
+      a GATEWAYAPI resource        -> still refused there ("resources.ingress is ABSENT")
+  So BCCE-6324 removes the agent-route blocker only. The other two shapes wait on
+  BCCE-5947.
+*/ -}}
+
+{{- /*
+  FAIL-FAST — the controller allow-list. THIS IS THE LOAD-BEARING HALF OF THE
+  FLAVOUR DECISION, NOT A TIDY-UP. A chart with no branch for the configured
+  controller renders NOTHING: the capability installs and is silently unreachable
+  through the agent path, and `helm template -s` cannot even see it (it prints nothing
+  when any selected template is empty — never use -s to assert this).
+
+  BCCE-6324 added openshiftRouter. It is NOT an Ingress variant — it emits
+  route.openshift.io/v1, a different kind, from its own block below; that is why the
+  Ingress further down is gated off for it rather than parameterised. The list now
+  matches bwprovisioner's five ingressController values exactly.
+
+  kong remains refused, and deliberately so: CP's stated position is that capability
+  instances do not support Kong (BCCE-5947, CP-BCCE Sync Up 2026-08-20), so a kong branch
+  would serve a DP shape CP does not offer for capabilities. Refusing it loudly is the
+  safe side if a CP screen ever lets it through.
+*/ -}}
+{{- if not (has $ctrl (list "" "haProxy" "nginx" "traefik" "openshiftRouter")) -}}
+{{- fail (printf "BCCE-6226: global.cp.routeResources.ingress.ingressController is %q, which bcce-cms cannot route the CP agent path through. Allow-list: \"\" (the DP's built-in haProxy agent controller, and the only flavour observed on any DP to date), \"haProxy\", \"nginx\", \"traefik\", \"openshiftRouter\". %q is refused rather than ignored: a silently unrendered agent route installs clean and leaves the instance permanently unreachable from the Control Plane." $ctrl $ctrl) -}}
+{{- end -}}
+
+{{- $class := $ri.ingressClassName | default "" | toString -}}
+{{- $fqdn  := $ri.fqdn             | default "" | toString -}}
+
+{{- /*
+  FAIL-FAST — an Ingress-kind named controller (haProxy | nginx | traefik) with no class
+  or no fqdn. Same argument as the allow-list above, one step further in: an empty
+  ingressClassName puts the route on whatever the cluster's default IngressClass happens
+  to be, and an empty host makes the rule match every host. Both render green and both
+  route the Control Plane somewhere it did not ask for. The built-in ("") flavour is
+  exempt because it derives BOTH from dataplaneId and reads neither key.
+
+  ⚠ openshiftRouter IS EXEMPT FROM BOTH CHECKS, MATCHING bwprovisioner's TEMPLATE (Shiv,
+  BCCE-6324: match BW exactly). A Route has no ingressClassName field at all, and BW's
+  Route takes its host through `with fqdn`, omitting it when empty — OpenShift then
+  generates a host, which the CP->DP tunnel does not call. BW's documented contract says
+  fqdn is required for every named controller; its template enforces neither key. From
+  dp-bwce-mon/values.yaml, under routeResources.ingress:
+
+      ingressClassName: ""  # required when ingressController is "haProxy", "nginx", or "traefik"
+      fqdn: ""              # required when ingressController is set
+*/ -}}
+{{- if has $ctrl (list "haProxy" "nginx" "traefik") -}}
+  {{- if not $class -}}
+  {{- fail (printf "BCCE-6226: global.cp.routeResources.ingress.ingressController is %q, so global.cp.routeResources.ingress.ingressClassName must name the IngressClass that controller watches. It is empty. An Ingress with no class is adopted by the cluster's default IngressClass, if any — the CP agent route would render green and be served by the wrong controller, or by none." $ctrl) -}}
+  {{- end -}}
+  {{- if not $fqdn -}}
+  {{- fail (printf "BCCE-6226: global.cp.routeResources.ingress.ingressController is %q, so global.cp.routeResources.ingress.fqdn must give the host the CP->DP tunnel presents to that controller. It is empty. A rule with no host matches EVERY host, so the agent route would silently claim this path on every domain the controller serves." $ctrl) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /*
+  THE PATH HEAD. /integration/<ciid>/bcce-cms/ is fixed by the CP->DP contract; only the
+  head is configurable, and the orchestrator injects it as /tibco/agent (design L-P1).
+  trimSuffix "/" is defensive, not cosmetic: a prefix of "/" or "/tibco/agent/" would
+  otherwise render "//integration/...", and a doubled slash is a MEASURED silent killer
+  on this platform — nginx never matches the location, the route is dead, and nothing
+  reports it (hub memory dp-route-pathprefix-slash-trap, where a "/" Path Prefix left
+  tibtunnel stuck at Init:1/2 and the DP Disconnected).
+*/ -}}
+{{- $prefix := $route.pathPrefix | default "/tibco/agent" | toString | trimSuffix "/" -}}
+{{- $path   := printf "%s/integration/%s/bcce-cms/" $prefix $ciid -}}
+
+{{- $svcName := include "bcce-cms.fullname" . -}}
+{{- /* -agent, never -webui: capabilityIngress owns the -webui name on this same service. */ -}}
+{{- $name    := printf "%s-agent" $svcName | trunc 63 | trimSuffix "-" -}}
+{{- $ns      := include "bcce-cms.namespace" . -}}
+{{- $port    := .Values.service.port -}}
+{{- /*
+  REFERENCE INTEGRITY: the traefik Middleware's object name and the name inside the
+  router.middlewares annotation are the SAME variable, computed once. Spelling the
+  printf twice would let the two drift apart the moment one of them is truncated and
+  the other is not — a long global.instanceName pushes past 63 chars, the trunc fires
+  on the object only, and Traefik then resolves a middleware that does not exist. The
+  Ingress still renders, still installs, and serves the UNSTRIPPED path to cms, which
+  404s. Same silent-dead-route failure the required ids above exist to prevent.
+*/ -}}
+{{- $mwName  := printf "%s-agent-strip-prefix" $svcName | trunc 63 | trimSuffix "-" -}}
+
+{{- /*
+  HOST. dpUrl is read node-level and honoured if the DP supplies one (dp-bwce-mon ships
+  it as a chart default and templates it); BCCE has no such default, so the same string
+  is reached by construction from dataplaneId. tpl is applied so a DP-supplied
+  templated host behaves as it does for dp-bwce-mon.
+*/ -}}
+{{- $builtinHost := tpl ($dpUrl.host | default (printf "dp-%s.platform.local" $dpId) | toString) . -}}
+{{- /*
+  ANNOTATIONS — three sources, laid onto bwprovisioner's split (BCCE-6324):
+
+    agentIngress.builtinAnnotations    BW's own chart defaults (its ingress.annotations:
+                                       haproxy.org/cors-enable, load-balance, src-ip-header).
+                                       Built-in ("") Ingress ONLY, as in BW.
+    routeResources.ingress.annotations the DP admin's, which the orchestrator copies from
+                                       the DP's system INGRESS resource (PCP-18809). Named
+                                       controllers ONLY — the haProxy | nginx | traefik
+                                       Ingress and the openshiftRouter Route — as in BW.
+    agentIngress.annotations           BCCE's per-instance extra, laid over BOTH sets. This
+                                       is the one addition to BW (Shiv, BCCE-6324). It wins
+                                       on a shared key, as chart-level values beat global
+                                       ones elsewhere in this chart (BCCE-6250).
+
+  No annotations reach the HTTPRoute, as in BW: Gateway-API behaviour is configured
+  through filters and the parent Gateway, not annotations.
+*/ -}}
+{{- $userAnn    := $agent.annotations | default dict -}}
+{{- $builtinAnn := merge (dict) $userAnn ($agent.builtinAnnotations | default dict) -}}
+{{- $namedAnn   := merge (dict) $userAnn ($ri.annotations | default dict) -}}
+{{- $ingressAnn := $namedAnn -}}
+{{- if not $ctrl -}}{{- $ingressAnn = $builtinAnn -}}{{- end -}}
+{{- /*
+  THE INGRESS ARM — every flavour EXCEPT openshiftRouter (BCCE-6324), and the built-in ("")
+  flavour only while no gatewayapi controller is set. openshiftRouter is gated off rather
+  than parameterised because route.openshift.io/v1 is a different kind with a different
+  schema, not an Ingress with different annotations; see its own block at the foot.
+
+  ⚠ THE `$gw` HALF IS bwprovisioner's OWN GATE, NOT AN ADDITION: its built-in block renders
+  only when ingressController AND gatewayAPIControllerName are BOTH empty. A Gateway-API DP
+  routes the agent path through its Gateway, so the built-in Ingress there is an extra
+  object for a controller the DP may not run — dead at best, a second way in at worst. An
+  earlier revision of this file gated on `ne $ctrl "openshiftRouter"` alone and rendered
+  that extra Ingress; caught by rendering bwprovisioner on the same values (BCCE-6324),
+  where gatewayapi-only gives the HTTPRoute and nothing else.
+
+  The `-}}` below is load-bearing for byte-identity: it eats the newline so the four
+  pre-existing flavours render exactly as they did before this gate was added.
+*/ -}}
+{{- if and (ne $ctrl "openshiftRouter") (or $ctrl (not $gw)) -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "bcce-cms.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "cp-agent-route")) | nindent 4 }}
+  annotations:
+  {{- if eq $ctrl "nginx" }}
+    nginx.ingress.kubernetes.io/use-regex: "true"
+    nginx.ingress.kubernetes.io/rewrite-target: /$1
+    nginx.ingress.kubernetes.io/x-forwarded-prefix: {{ printf "%s/integration/%s/bcce-cms" $prefix $ciid | quote }}
+  {{- else if eq $ctrl "traefik" }}
+    {{- /* <ns>-<name>@kubernetescrd is the form Traefik requires, and ns MUST be the
+           namespace the Middleware is created in — cross-namespace refs are off by default. */}}
+    traefik.ingress.kubernetes.io/router.middlewares: {{ printf "%s-%s@kubernetescrd" $ns $mwName | quote }}
+  {{- else }}
+    {{- /* built-in haProxy ("") and custom haProxy share the rewrite form. */}}
+    ingress.kubernetes.io/path-rewrite: {{ printf "%s(.*) /\\1" $path }}
+  {{- end }}
+  {{- with $ingressAnn }}
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ if $ctrl }}{{ $class }}{{ else }}{{ printf "tibco-dp-%s" $dpId }}{{ end }}
+  rules:
+    - host: {{ if $ctrl }}{{ $fqdn }}{{ else }}{{ $builtinHost }}{{ end }}
+      http:
+        paths:
+        {{- if eq $ctrl "nginx" }}
+          {{- /* nginx needs the capture group in the path for rewrite-target /$1, hence
+                 ImplementationSpecific rather than Prefix. */}}
+          - path: {{ printf "%s(.*)" $path }}
+            pathType: ImplementationSpecific
+        {{- else }}
+          - path: {{ $path }}
+            pathType: Prefix
+        {{- end }}
+            backend:
+              service:
+                name: {{ $svcName }}
+                port:
+                  number: {{ $port }}
+{{- /*
+  THE SEPARATOR BELOW IS LOAD-BEARING, AND SO IS THE WHITESPACE CONTROL AROUND IT.
+  Without the `---` this Middleware and the Ingress above merge into a single YAML
+  document and the INGRESS IS SILENTLY LOST while helm template still exits 0
+  (recorded at dp-bwce-mon/templates/ingress.yaml:232-237). Traefik has no rewrite
+  annotation; the companion Middleware is how the prefix is stripped, so the two
+  objects ship together or the route serves the wrong upstream path.
+
+  ⚠ REPRODUCED HERE, NOT INHERITED AS A WARNING. The first draft of this file put the
+  comment INSIDE the traefik conditional and closed it with a right-trim. That ate the
+  newline after the backend port line and rendered the port value immediately followed
+  by the three dashes, on one line. helm exited 0. A `grep -c '^kind:'` still counted
+  two kinds, because both words were still present in the text — so the obvious check
+  passed on the broken output. Only a yq document walk saw that the Ingress had ceased
+  to be a document at all. Hence the rule: the LAST action before the separator must
+  end with a plain close, never a right-trim, so its trailing newline survives. If you
+  edit this region, re-check it with a yq object count and never with a grep.
+*/ -}}
+{{- if eq $ctrl "traefik" }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $mwName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "bcce-cms.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "cp-agent-route")) | nindent 4 }}
+spec:
+  stripPrefix:
+    prefixes:
+      - {{ $path }}
+{{- end }}
+{{- end }}
+{{- /*
+  OPENSHIFT ROUTER (BCCE-6324) — mirrors bwprovisioner/templates/ingress.yaml:204-230
+  field for field, the host included: as in BW (its :219-221) it comes through
+  `with $fqdn`, so an empty fqdn omits it (see the fail-fast note above). The one
+  difference is the path, which is the shared $path: a missing pathPrefix defaults to
+  /tibco/agent and a trailing "/" is trimmed, where BW concatenates the raw pathPrefix.
+  With the orchestrator's injected /tibco/agent both render the same path.
+
+  NO LEADING `---`, AND THAT IS CORRECT RATHER THAN AN OMISSION: this arm is mutually
+  exclusive with the Ingress above (that block is gated off for openshiftRouter), so at
+  most one of the two is emitted and, when it is, it is the first document of this
+  template. The HTTPRoute below is the arm that always needs a separator, because it is
+  gated independently and can follow either of them.
+*/ -}}
+{{- if eq $ctrl "openshiftRouter" }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "bcce-cms.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "cp-agent-route")) | nindent 4 }}
+  annotations:
+    {{- /* rewrite-target maps the matched `path` prefix to /, the same transformation
+           the haProxy path-rewrite annotation and the traefik stripPrefix Middleware
+           perform. ALL FIVE ingressController flavours — six counting the HTTPRoute's
+           URLRewrite filter — hand bcce-cms the path with the agent prefix already
+           removed. It is the REQUEST that is identical at the backend, NOT the object:
+           the whole premise of this file is that the object differs per DP. An earlier
+           revision said "the same object on every DP", which inverted exactly that. */}}
+    haproxy.router.openshift.io/rewrite-target: /
+  {{- with $namedAnn }}
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $fqdn }}
+  host: {{ . | quote }}
+  {{- end }}
+  path: {{ $path }}
+  to:
+    kind: Service
+    name: {{ $svcName }}
+    weight: 100
+  port:
+    {{- /* ⚠ $port is service.port, and on a Route a NUMERIC targetPort resolves against
+           the ENDPOINT port, not the Service port — unlike the Ingress arm's
+           port.number, which resolves against the Service. They agree today only
+           because bcce-cms sets port and targetPort to the same 6070 (service.port and
+           service.targetPort in charts/bcce-cms/values.yaml). Set those two knobs
+           differently and this Route silently addresses the wrong port while every other
+           flavour stays correct. Left numeric for parity with bwprovisioner, which has
+           the same exposure; `targetPort: http` (the named port) would be immune to the
+           skew and is the fix if this ever bites (BCCE-6324). */}}
+    targetPort: {{ $port }}
+  wildcardPolicy: None
+{{- end }}
+{{- /*
+  GATEWAY API (BCCE-6324) — mirrors bwprovisioner/templates/ingress.yaml:238-270.
+
+  THE LEADING `---` IS NOT OPTIONAL. This block is gated INDEPENDENTLY of the controller
+  branches, so whatever rendered above it — Ingress, Ingress + Middleware, or Route — is
+  still an open document. Without the separator that document and this one merge and the
+  FIRST IS SILENTLY LOST while helm exits 0. (When nothing rendered above it — a
+  gatewayapi-only DP — the separator just opens this template's first document, which
+  helm accepts.) Re-read the separator note above the Middleware before editing this
+  region, and verify with a yq/python document walk: the obvious `grep -c '^kind:'`
+  PASSES on exactly that broken output.
+
+  ⚠ THE FOUR gatewayapi.* KEYS ARE READ WITHOUT `required` — UNLIKE EVERY OTHER ADDRESS
+  IN THIS FILE, AND DELIBERATELY SO (Shiv's call, 2026-10-10). bwprovisioner renders them
+  verbatim; matching it field for field, rather than being stricter than the chart being
+  mirrored, was the decision. If it is ever revisited, these four keys are what to
+  promote — and BCCE-6324 is where the trade-off was argued.
+
+  WHAT EMPTY gatewayapi KEYS DO AT APPLY — CHECKED AGAINST THE SCHEMA, NOT ON A CLUSTER.
+  An earlier revision said an empty gatewayName "installs clean and is permanently dead";
+  that was reasoned, never measured, and the schema says otherwise. Validated offline
+  against the Gateway API standard CRDs v1.2.1–v1.7.0 and read against the apiserver's
+  null-pruning (BCCE-6324):
+    - empty gatewayName or gatewayHostOrDomainName -> REJECTED. `hostnames: [""]` fails
+      the Hostname minLength/pattern; the null `name:` is pruned and then fails
+      `required: [name]`. So the decision above fails loudly, not silently.
+    - empty gatewayNamespace alone -> ADMITTED. The null is pruned, and an unset parentRef
+      namespace means the route's own namespace, so the HTTPRoute silently parents to
+      gatewayName in the INSTANCE's namespace — wrong if the Gateway lives elsewhere.
+      bwprovisioner renders the same.
+  No BCCE cluster runs Gateway API, so none of this has been applied: it is schema
+  evidence, not a measurement.
+
+  gatewayName and gatewayNamespace are bare reads, as in BW: an absent key prints as
+  <no value>, which helm strips from the output, so the field renders empty — measured
+  identical to a `default ""` (BCCE-6324 review). gatewayHostOrDomainName keeps its
+  `default ""` for a different reason: it is piped to `quote`, and quote of a missing
+  value prints nothing, so the list item would render as null (`- `). BW's values.yaml
+  declares the key as "", so BW renders `- ""`; the default reproduces that.
+*/ -}}
+{{- if $gw }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "bcce-cms.labels" (dict "context" . "extra" (dict "app.kubernetes.io/component" "cp-agent-route")) | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ $ga.gatewayName }}
+      namespace: {{ $ga.gatewayNamespace }}
+      {{- with $ga.gatewaySectionName }}
+      sectionName: {{ . }}
+      {{- end }}
+  hostnames:
+    - {{ $ga.gatewayHostOrDomainName | default "" | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $path }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: {{ $svcName }}
+          port: {{ $port }}
+{{- end }}
+{{- end -}}

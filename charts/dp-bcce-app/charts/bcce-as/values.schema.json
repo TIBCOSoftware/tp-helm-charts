@@ -1,0 +1,683 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BCCE AS Helm Chart Values",
+  "description": "Schema for validating BCCE AS (AdminServer/Frontend) Helm chart values",
+  "type": "object",
+  "required": [
+    "image",
+    "as",
+    "service",
+    "resources",
+    "secrets"
+  ],
+  "properties": {
+    "global": {
+      "type": "object",
+      "description": "Global configuration applied across all BCCE components",
+      "properties": {
+        "namespace": {
+          "type": "string",
+          "description": "Kubernetes namespace where resources will be deployed. If not set, uses the Helm release namespace.",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 63
+        },
+        "instanceName": {
+          "type": "string",
+          "description": "Optional instance identifier for multi-instance deployments. Used as a label for resource grouping. Capped at 54 to match the umbrella schema -- see its instanceName description for the derivation and for the separate, unguarded `contains` collapse.",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 54
+        },
+        "labels": {
+          "type": "object",
+          "description": "Additional labels to apply to all resources",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Additional annotations to apply to all resources",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "as": {
+      "type": "object",
+      "description": "BCCE AS (AdminServer) service configuration",
+      "required": ["host", "port"],
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Hostname for the AS service. This is used for service discovery and must match the Kubernetes service name.",
+          "minLength": 1,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "port": {
+          "type": "integer",
+          "description": "Port number on which the AS service listens for incoming connections.",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "cmsUrl": {
+          "type": "string",
+          "description": "Full URL to the BCCE CMS (Content Management Service) API endpoint. If empty, will be constructed dynamically. Example: http://bcce-cms:6070/cms/v1",
+          "pattern": "^(https?://[a-z0-9.-]+(:[0-9]+)?(/.*)?)?$"
+        },
+        "tasUrl": {
+          "type": "string",
+          "description": "Full URL to the BCCE TAS (Tenant Access Service) API endpoint. If empty, will be constructed dynamically. Example: http://bcce-tas:7070/tas",
+          "pattern": "^(https?://[a-z0-9.-]+(:[0-9]+)?(/.*)?)?$"
+        }
+      }
+    },
+    "ssl": {
+      "type": "object",
+      "description": "SSL/TLS configuration for enabling HTTPS endpoints",
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable SSL/TLS support. When true, SSL certificate and private key secrets are required."
+        },
+        "certificate": {
+          "type": "object",
+          "description": "SSL certificate configuration",
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Name of an existing Kubernetes secret containing the SSL certificate. If set, chart will not create a new secret."
+            },
+            "secretName": {
+              "type": "string",
+              "description": "Name for the SSL certificate secret to be created. Required if existingSecret is not set and ssl.enabled is true.",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            },
+            "key": {
+              "type": "string",
+              "description": "Key name within the secret that contains the certificate file. Default: certificate.pem",
+              "minLength": 1
+            },
+            "mountPath": {
+              "type": "string",
+              "description": "Filesystem path where the certificate will be mounted in the container.",
+              "pattern": "^/.*$"
+            }
+          }
+        },
+        "privateKey": {
+          "type": "object",
+          "description": "SSL private key configuration",
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Name of an existing Kubernetes secret containing the SSL private key. If set, chart will not create a new secret."
+            },
+            "secretName": {
+              "type": "string",
+              "description": "Name for the SSL private key secret to be created. Required if existingSecret is not set and ssl.enabled is true.",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            },
+            "key": {
+              "type": "string",
+              "description": "Key name within the secret that contains the private key file. Default: private_key.pem",
+              "minLength": 1
+            },
+            "mountPath": {
+              "type": "string",
+              "description": "Filesystem path where the private key will be mounted in the container.",
+              "pattern": "^/.*$"
+            },
+            "passphrase": {
+              "type": "string",
+              "description": "Passphrase for an ENCRYPTED private key. Leave empty (default) for an unencrypted key. Stored as a second data key in the private-key Secret; never rendered as a plaintext PodSpec value."
+            },
+            "passphraseKey": {
+              "type": "string",
+              "description": "Data key name for the passphrase inside the private-key Secret. Default: passphrase",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "externalHost": {
+      "type": "string",
+      "description": "CHART-LEVEL OVERRIDE for global.externalHost. If set, overrides global.externalHost for this chart only.",
+      "minLength": 0
+    },
+    "labels": {
+      "type": "object",
+      "description": "Chart-level labels, merged with global.labels by bcceCommon.objectLabels onto the metadata of every object this chart renders (never onto pod templates). Add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247).",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "annotations": {
+      "type": "object",
+      "description": "CHART-LEVEL OVERRIDE for global.annotations. Merge with global annotations (chart annotations win on collision).",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "replicaCount": {
+      "type": "integer",
+      "description": "Number of AS pod replicas to run. Ignored if autoscaling is enabled.",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "restartedAt": {
+      "type": "string",
+      "title": "Restart nonce",
+      "description": "Server-stamped RFC-3339 timestamp. Changing it changes the pod template and rolls the Deployment; it configures nothing. Written only by the BCCE webserver's applyRestart (BCCE-5717)."
+    },
+    "image": {
+      "type": "object",
+      "description": "Container image configuration for the AS application",
+      "required": ["repository"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "Container image repository URL. Example: myregistry.com/bcce-as or 10.233.7.219:443/bcce-as",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "description": "Container image tag/version. Example: 1.6.1.004. Optional: leave unset to inherit global.imageTag. BCCE-6027 moved the non-empty check to bcceCommon.imageTag, which accepts either value and fails the render if neither is set — a schema cannot see the global tier."
+        }
+      }
+    },
+
+    "serviceAccount": {
+      "type": "object",
+      "description": "Kubernetes ServiceAccount configuration for pod identity and RBAC",
+      "properties": {
+        "create": {
+          "type": "boolean",
+          "description": "Create a ServiceAccount. Set to false if using an existing ServiceAccount."
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Annotations to add to the ServiceAccount",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string",
+          "description": "Name of the ServiceAccount. If not set and create is true, a name is generated using the release name."
+        }
+      }
+    },
+    "rbac": {
+      "type": "object",
+      "description": "Role-Based Access Control (RBAC) configuration for least-privilege pod permissions",
+      "properties": {
+        "create": {
+          "type": "boolean",
+          "description": "Create RBAC resources (Role and RoleBinding). Set to false if managing RBAC externally."
+        },
+        "rules": {
+          "type": "object",
+          "description": "Enable/disable specific RBAC permission rules",
+          "properties": {
+            "configmaps": {
+              "type": "boolean",
+              "description": "Grant read access to ConfigMaps (get, list, watch)"
+            },
+            "secrets": {
+              "type": "boolean",
+              "description": "Grant read access to Secrets (get, list, watch)"
+            },
+            "pods": {
+              "type": "boolean",
+              "description": "Grant read access to Pods (get, list)"
+            },
+            "services": {
+              "type": "boolean",
+              "description": "Grant read access to Services (get, list)"
+            }
+          }
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "description": "Security context settings applied at the pod level",
+      "properties": {
+        "runAsNonRoot": {
+          "type": "boolean",
+          "description": "Require the container to run as a non-root user"
+        },
+        "runAsUser": {
+          "type": "integer",
+          "description": "User ID to run the container process as. Must be non-zero if runAsNonRoot is true.",
+          "minimum": 0
+        },
+        "runAsGroup": {
+          "type": "integer",
+          "description": "Group ID to run the container process as",
+          "minimum": 0
+        },
+        "fsGroup": {
+          "type": "integer",
+          "description": "Filesystem group ID for mounted volumes",
+          "minimum": 0
+        },
+        "seccompProfile": {
+          "type": "object",
+          "description": "Seccomp profile configuration",
+          "properties": {
+            "type": {
+              "type": "string",
+              "description": "Seccomp profile type",
+              "enum": ["RuntimeDefault", "Unconfined", "Localhost"]
+            }
+          }
+        }
+      }
+    },
+    "securityContext": {
+      "type": "object",
+      "description": "Security context settings applied at the container level",
+      "properties": {
+        "allowPrivilegeEscalation": {
+          "type": "boolean",
+          "description": "Allow the container to gain more privileges than its parent process"
+        },
+        "capabilities": {
+          "type": "object",
+          "description": "Linux capabilities to add or drop",
+          "properties": {
+            "drop": {
+              "type": "array",
+              "description": "List of capabilities to drop. Recommended: [ALL]",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "readOnlyRootFilesystem": {
+          "type": "boolean",
+          "description": "Mount the root filesystem as read-only"
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "description": "Kubernetes Service configuration for exposing the AS application",
+      "required": ["type", "port", "targetPort"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Kubernetes Service type. Blank ('') = install-mode default via bcceCommon.serviceType (cp => ClusterIP, standalone => NodePort); an explicit value wins (BCCE-5671). NodePort exposes on a cluster node port, ClusterIP is internal only, LoadBalancer requests a cloud load balancer.",
+          "enum": ["", "ClusterIP", "NodePort", "LoadBalancer"]
+        },
+        "port": {
+          "type": "integer",
+          "description": "Service port that clients connect to",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "targetPort": {
+          "type": "integer",
+          "description": "Container port that the service forwards traffic to. Must match the AS application port.",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "nodePort": {
+          "type": "integer",
+          "description": "Fixed node port for NodePort service type. If not specified, Kubernetes assigns one automatically.",
+          "minimum": 30000,
+          "maximum": 32767
+        },
+        "annotations": {
+          "type": "object",
+          "description": "Annotations to add to the Service (e.g., for cloud load balancer configuration)",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "CPU and memory resource requests and limits for the AS container",
+      "required": ["limits", "requests"],
+      "properties": {
+        "limits": {
+          "type": "object",
+          "description": "Maximum resources the container can use. Container will be throttled or killed if exceeded.",
+          "required": ["cpu", "memory"],
+          "properties": {
+            "cpu": {
+              "type": "string",
+              "description": "CPU limit. Examples: '500m' (0.5 cores), '2' (2 cores), '1000m' (1 core)",
+              "pattern": "^([0-9]+m|[0-9]+(\\.[0-9]+)?)$"
+            },
+            "memory": {
+              "type": "string",
+              "description": "Memory limit. Examples: '512Mi', '2Gi', '1024Mi'",
+              "pattern": "^[0-9]+(Mi|Gi|M|G)$"
+            }
+          }
+        },
+        "requests": {
+          "type": "object",
+          "description": "Minimum guaranteed resources for the container. Used for scheduling decisions.",
+          "required": ["cpu", "memory"],
+          "properties": {
+            "cpu": {
+              "type": "string",
+              "description": "CPU request. Should be less than or equal to limit. Examples: '500m', '1', '250m'",
+              "pattern": "^([0-9]+m|[0-9]+(\\.[0-9]+)?)$"
+            },
+            "memory": {
+              "type": "string",
+              "description": "Memory request. Should be less than or equal to limit. Examples: '512Mi', '1Gi'",
+              "pattern": "^[0-9]+(Mi|Gi|M|G)$"
+            }
+          }
+        }
+      }
+    },
+    "initContainer": {
+      "type": "object",
+      "description": "Init containers configuration for dependency checking before AS starts (deprecated - use initContainers instead)",
+      "properties": {
+        "image": {
+          "type": "object",
+          "description": "Container image for init containers (typically busybox or similar)",
+          "properties": {
+            "repository": {
+              "type": "string",
+              "description": "Init container image repository. Default: busybox"
+            },
+            "tag": {
+              "type": "string",
+              "description": "Init container image tag. Default: 1.35"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "description": "Image pull policy for init containers",
+              "enum": ["Always", "IfNotPresent", "Never"]
+            }
+          }
+        },
+        "resources": {
+          "type": "object",
+          "description": "Resource requests and limits for init containers",
+          "properties": {
+            "limits": {
+              "type": "object",
+              "properties": {
+                "cpu": {
+                  "type": "string",
+                  "pattern": "^([0-9]+m|[0-9]+(\\.[0-9]+)?)$"
+                },
+                "memory": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(Mi|Gi|M|G)$"
+                }
+              }
+            },
+            "requests": {
+              "type": "object",
+              "properties": {
+                "cpu": {
+                  "type": "string",
+                  "pattern": "^([0-9]+m|[0-9]+(\\.[0-9]+)?)$"
+                },
+                "memory": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(Mi|Gi|M|G)$"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "healthcheck": {
+      "type": "object",
+      "description": "Kubernetes health check probes for monitoring container health",
+      "properties": {
+        "startupProbe": {
+          "type": "object",
+          "description": "Startup probe checks if the application has started. Delays other probes until successful.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable startup probe"
+            },
+            "tcpSocket": {
+              "type": "object",
+              "properties": {
+                "port": {
+                  "type": "integer",
+                  "description": "Port to check for TCP connection",
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              }
+            },
+            "initialDelaySeconds": {
+              "type": "integer",
+              "description": "Seconds to wait before first probe after container start",
+              "minimum": 0
+            },
+            "periodSeconds": {
+              "type": "integer",
+              "description": "How often (in seconds) to perform the probe",
+              "minimum": 1
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "description": "Seconds after which the probe times out",
+              "minimum": 1
+            },
+            "failureThreshold": {
+              "type": "integer",
+              "description": "Number of failures before giving up",
+              "minimum": 1
+            },
+            "successThreshold": {
+              "type": "integer",
+              "description": "Number of successes before considering the probe successful",
+              "minimum": 1
+            }
+          }
+        },
+        "readinessProbe": {
+          "type": "object",
+          "description": "Readiness probe checks if the container is ready to accept traffic. Failed probes remove pod from service endpoints.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable readiness probe"
+            },
+            "tcpSocket": {
+              "type": "object",
+              "properties": {
+                "port": {
+                  "type": "integer",
+                  "description": "Port to check for TCP connection",
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              }
+            },
+            "initialDelaySeconds": {
+              "type": "integer",
+              "description": "Seconds to wait before first probe",
+              "minimum": 0
+            },
+            "periodSeconds": {
+              "type": "integer",
+              "description": "How often (in seconds) to perform the probe",
+              "minimum": 1
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "description": "Seconds after which the probe times out",
+              "minimum": 1
+            },
+            "failureThreshold": {
+              "type": "integer",
+              "description": "Number of failures before marking pod as not ready",
+              "minimum": 1
+            },
+            "successThreshold": {
+              "type": "integer",
+              "description": "Number of successes before marking pod as ready",
+              "minimum": 1
+            }
+          }
+        },
+        "livenessProbe": {
+          "type": "object",
+          "description": "Liveness probe checks if the container is still running. Failed probes restart the container.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable liveness probe"
+            },
+            "tcpSocket": {
+              "type": "object",
+              "properties": {
+                "port": {
+                  "type": "integer",
+                  "description": "Port to check for TCP connection",
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              }
+            },
+            "initialDelaySeconds": {
+              "type": "integer",
+              "description": "Seconds to wait before first probe",
+              "minimum": 0
+            },
+            "periodSeconds": {
+              "type": "integer",
+              "description": "How often (in seconds) to perform the probe",
+              "minimum": 1
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "description": "Seconds after which the probe times out",
+              "minimum": 1
+            },
+            "failureThreshold": {
+              "type": "integer",
+              "description": "Number of failures before restarting the container",
+              "minimum": 1
+            },
+            "successThreshold": {
+              "type": "integer",
+              "description": "Number of successes before considering the probe successful",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    },
+    "volumeMounts": {
+      "type": "array",
+      "description": "Additional volume mounts for the AS container, rendered ALONGSIDE the chart's own log4j mount (which renders unconditionally and is no longer part of this list's default, BCCE-4941). Before BCCE-4941 this list's sole default entry WAS the load-bearing log4j mount; an override that replaced the list to add a custom entry had to retype that entry to keep it, and that retyped `bcce-log4j` entry now collides with the chart's own (duplicate mountPath, rejected by the API server at upgrade). If your override still carries a `bcce-log4j` entry, remove it.",
+      "items": {
+        "type": "object",
+        "required": ["name", "mountPath"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Name of the volume to mount"
+          },
+          "mountPath": {
+            "type": "string",
+            "description": "Path within the container where the volume will be mounted",
+            "pattern": "^/.*$"
+          }
+        }
+      }
+    },
+    "env": {
+      "type": "array",
+      "description": "Environment variables to set in the AS container",
+      "items": {
+        "type": "object",
+        "required": ["name", "value"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Environment variable name"
+          },
+          "value": {
+            "type": "string",
+            "description": "Environment variable value"
+          }
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "description": "Kubernetes Secrets configuration for sensitive data",
+      "required": ["log4j2"],
+      "properties": {
+        "log4j2": {
+          "type": "object",
+          "description": "Log4j2 logging configuration secret",
+          "required": ["name", "key", "mountPath"],
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "description": "Name of an existing secret containing log4j2.json. If set, chart will not create a new secret."
+            },
+            "name": {
+              "type": "string",
+              "description": "Name of the secret to create for log4j2 configuration. Required if existingSecret is not set.",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            },
+            "key": {
+              "type": "string",
+              "description": "Key name in the secret that contains the log4j2.json file. Default: log4j2.json",
+              "minLength": 1
+            },
+            "mountPath": {
+              "type": "string",
+              "description": "Path where the log4j2 configuration will be mounted in the container",
+              "pattern": "^/.*$"
+            },
+            "configFile": {
+              "type": "string",
+              "description": "BCCE-4941 (R6): chart-relative path, OR (via --set-file) literal file content; \"\" = ship the bundled default asset."
+            }
+          }
+        }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "description": "BCCE-4941: per-service log-level overrides. Empty string = inherit global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over the global switch. frameworkLevel is a documented no-op on this chart (AC4) -- bcce-as has no framework loggers.",
+      "properties": {
+        "rootLevel": {
+          "type": "string",
+          "description": "The Root logger / BCCE's own code. Effective default: INFO."
+        },
+        "frameworkLevel": {
+          "type": "string",
+          "description": "No-op on bcce-as -- declared for shape consistency with the other seven services only."
+        }
+      }
+    },
+    "nodeSelector": {
+      "type": "object",
+      "description": "Node labels for pod assignment. Pods will only be scheduled on nodes with matching labels.",
+      "additionalProperties": {
+        "type": "string"
+      }
+    }
+  }
+}
