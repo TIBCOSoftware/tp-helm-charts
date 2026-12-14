@@ -1,0 +1,57 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+#
+# PMP
+# CAPABILITY VERSION 1.8.0 ONLY. Fragment schema + the per-version-duplication trade-off:
+# catalog/1.8.0/core.yaml.
+#
+# DUAL DELIVERY, and the only unit in the catalog that is both: an image volume
+# (protocolRepo bcce-protocol-pmp, via global.protocols[]) AND the bcce-pmp umbrella
+# subchart (enabled + image.tag). It surfaces in its own wizard section rather than in the
+# generic Protocols list, and requiresAnyProtocol keeps it from being selected alone.
+# Its version series (1.1.x) is independent of the BCCE product line.
+#
+# requiresBcce MEASURED from the shipped image: protocol.json minBcceVersion = "1.8.0"
+#   (bcce-protocol-pmp:1.1.1.003 -> /opt/tibco/bcce-protocol/pmp/1.1.1/protocol.json).
+# imageTag is the -IV.IN re-tag the CP catalog deploys today (IV base + the INgress /
+# base-href fix, which bcce-pmp carries the real change for); the image's own `tag` field
+# says 1.1.1.003.
+#
+id: pmp
+displayName: "Partner Management Portal"
+optional: true
+delivery: ["protocol", "subchart"]
+protocolRepo: bcce-protocol-pmp
+subchart: bcce-pmp
+versions:
+  - version: "1.2.0"
+    hotfix: 0
+    type: GA
+    default: true
+    imageTag: "1.2.0.018-CP"
+    requiresBcce: { version: "1.8.0", minHotfix: 0 }
+    requiresAnyProtocol: true
+
+  # ── WORKED EXAMPLE — A HOTFIX ON A DUAL-DELIVERY COMPONENT ────────────────────────
+  # Commented out on purpose: documentation, not an offering. MMM is a placeholder.
+  #
+  # PMP is the one unit delivered BOTH ways (`delivery: ["protocol", "subchart"]`), so a
+  # single imageTag here has to resolve in TWO repos: `bcce-pmp` for the subchart and
+  # `bcce-protocol-pmp` for the image volume. Publish the tag in both before authoring the
+  # entry — whichever path the recipe takes has to pull.
+  #
+  # It is also an INDEPENDENT SERIES (it declares `subchart:`), so naming `bcce-pmp` in
+  # core.yaml's serviceImageTags is a RENDER FAILURE for the same reason fsrest is: the
+  # product stamp loop skips it. The rebuild belongs here instead.
+  #
+  # The ordinal labels the TAG, never the payload — `version` stays the clean "1.2.0", and
+  # that clean value is what reaches the image-volume entry. As on every fragment axis,
+  # the imageTag MUST differ from the GA entry's above.
+  #
+  #   - version: "1.2.0"
+  #     hotfix: 1
+  #     type: HF
+  #     imageTag: "1.2.0.MMM-HF-001"
+  #     requiresBcce: { version: "1.8.0", minHotfix: 0 }
+  #     requiresAnyProtocol: true
