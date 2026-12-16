@@ -52,6 +52,20 @@ true
 {{- end -}}
 
 {{/*
+On the OpenShift router, serve hawk-console with a certificate issued by the OpenShift service CA
+(service.beta.openshift.io/serving-cert-secret-name) instead of the chart's self-signed one. The router
+trusts the service CA by default, so the reencrypt Route needs no destinationCACertificate and does not
+depend on the chart-generated CA.
+*/}}
+{{- define "tp-dp-hawk-console.openshiftServiceCAActive" -}}
+{{- $rr := .Values.global.cp.routeResources -}}
+{{- $en := default dict .Values.dp.routing.enabled -}}
+{{- if and .Values.enableIngress (eq $rr.ingress.ingressController "openshiftRouter") (empty $rr.gatewayapi.gatewayAPIControllerName) $en.openshiftRouter -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
     PEM-decoded CA certificate, taken from the same material as the certs Secret.
 */}}
 

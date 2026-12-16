@@ -22,9 +22,6 @@
 {{/* Namespace we're going into. */}}
 {{- define "tp-hawk-infra.consts.namespace" }}{{ .Release.Namespace }}{{ end -}}
 
-{/* Hawk DB prefix. use _ as last char */}}
-{{- define "tp-hawk-infra.consts.hawkDbPrefix" }}{{ include "tp-hawk-infra.cp-instance-id" . | replace "-" "_" }}_{{ end -}}
-
 {{- define "tp-hawk-infra.consts.jfrogImageRepo" }}tibco-platform-local-docker/hawk{{end}}
 {{- define "tp-hawk-infra.consts.ecrImageRepo" }}infra-hawk/control-tower{{end}}
 {{- define "tp-hawk-infra.consts.acrImageRepo" }}infra-hawk/control-tower{{end}}

@@ -26,6 +26,10 @@ spec:
         networking.platform.tibco.com/internet-egress: enable
         networking.platform.tibco.com/hawkInfra: enable
     spec:
+      {{- /* Run as the DP service account (as tp-msg-gateway does) so OpenShift SCC grants only need that account, not "default". Unset -> namespace default, as before. */}}
+      {{- with (.Values.dp.serviceAccount | default .Values.global.cp.resources.serviceaccount.serviceAccountName) }}
+      serviceAccountName: {{ . | quote }}
+      {{- end }}
       {{ if .Values.podSecurityContext }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
@@ -188,8 +192,25 @@ spec:
           configMap:
             name: {{ include "tp-dp-hawk-console.consts.appName" . }}-fluentbit-config
         - name: hawkcerts
+        {{- if include "tp-dp-hawk-console.openshiftServiceCAActive" . }}
+          projected:
+            sources:
+              - secret:
+                  name: {{ include "tp-dp-hawk-console.consts.appName" . }}-svc-tls
+                  items:
+                    - key: tls.crt
+                      path: tls.crt
+                    - key: tls.key
+                      path: tls.key
+              - configMap:
+                  name: {{ include "tp-dp-hawk-console.consts.appName" . }}-service-ca
+                  items:
+                    - key: service-ca.crt
+                      path: ca.crt
+        {{- else }}
           secret:
             secretName: {{ include "tp-dp-hawk-console.consts.appName" . }}-certs
+        {{- end }}
         - name: tmpfs-1
           emptyDir: {}
         - name: tmpfs-2
