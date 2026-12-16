@@ -1,0 +1,63 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- if and .Values.tibcoRoute .Values.tibcoRoute.enabled }}
+apiVersion: cloud.tibco.com/v1
+kind: TibcoRoute
+metadata:
+  name: {{ include "tibco-cp-ai-agent-ui.consts.appName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-ai-agent-ui.labels" . | nindent 4 }}
+spec:
+  endpoints:
+    - path: /cp/tessa/web-ui-content
+      internalPath: /web-ui-content
+      port: 3000
+      protocol: http
+      proxies:
+        - listener: virtual
+          config: empty
+          fqdn: "${TSC_DNS_DOMAIN}"
+          methods:
+            - GET
+          configVariables:
+            TENANT_ID: "TSC"
+            SECURE_REDIRECT_SKIP_ACCTS_CHECK: "true"
+            SECURE_REDIRECT_SKIP_EULA_CHECK: "true"
+            SECURE_REDIRECT_SKIP_ORG_CHECK: "true"
+          enableRedirects: true
+          allowClientCache: true
+          allowXFrameOptions: false
+    - path: /cp/tessa/api
+      internalPath: /api
+      port: 3000
+      protocol: http
+      proxies:
+      - listener: virtual
+        config: secure
+        fqdn: "${TSC_DNS_DOMAIN}"
+    - path: /admin/tessa/api
+      internalPath: /api
+      port: 3000
+      protocol: http
+      proxies:
+        - listener: virtual
+          config: secure
+          fqdn: "${TSC_ADMIN_DNS_DOMAIN}"
+  env:
+    - name: TSC_DNS_DOMAIN
+      valueFrom:
+        configMapKeyRef:
+          key: TSC_DNS_DOMAIN
+          name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+    - name: TSC_ADMIN_DNS_DOMAIN
+      valueFrom:
+        configMapKeyRef:
+          key: TSC_ADMIN_DNS_DOMAIN
+          name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+  serviceName: {{ include "tibco-cp-ai-agent-ui.fullname" . }}
+{{- end }}

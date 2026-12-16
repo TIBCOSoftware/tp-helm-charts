@@ -1,0 +1,596 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tibco-cp-ai-agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-ai-agent.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.replicaCount }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "tibco-cp-ai-agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tibco-cp-ai-agent.labels" . | nindent 8 }}
+        networking.platform.tibco.com/cluster-egress: enable
+        networking.platform.tibco.com/internet-egress: enable
+        networking.platform.tibco.com/database-egress: enable
+      {{- if or .Values.podAnnotations (include "tibco-cp-ai-agent.fluentbit.enabled" .) }}
+      annotations:
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if include "tibco-cp-ai-agent.fluentbit.enabled" . }}
+        checksum/fluentbit-config: {{ include (print $.Template.BasePath "/fluentbit-configmap.yaml") . | sha256sum }}
+        {{- end }}
+      {{- end }}
+    spec:
+      {{- if (include "tibco-cp-ai-agent.container-registry.secret" .) }}
+      imagePullSecrets:
+        - name: {{ include "tibco-cp-ai-agent.container-registry.secret" . }}
+      {{- end }}
+      serviceAccountName: {{ include "tibco-cp-ai-agent.service-account-name" . }}
+      # Security: no container in this
+      # pod uses the service-account token — the agent has no k8s client and
+      # does not exec kubectl/helm (its k8s access is via external MCP
+      # servers), fluentbit has no kubernetes filter, and the code-exec
+      # sidecar's seccomp openat-deny already blocks it from reading the
+      # token file. Don't mount it (defense-in-depth; makes M1 SA-token theft
+      # moot). Override to true only if a future container needs cluster API.
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken | default false }}
+      {{- if .Values.global.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
+      {{- end }}
+      {{- with .Values.hostAliases }}
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+      - name: check-sql-schema-version
+        image: {{ include "tibco-cp-ai-agent.image.registry" .}}{{"/"}}{{ include "tibco-cp-ai-agent.image.repository" .}}{{"/"}}{{ .Values.global.tibco.commonImages.cpScripts.name }}:{{ .Values.global.tibco.commonImages.cpScripts.tag }}
+        {{- if .Values.global.containerSecurityContext }}
+        securityContext:
+          {{- toYaml .Values.global.containerSecurityContext | nindent 10 }}
+        {{- end }}
+        resources:
+          {{- toYaml .Values.checkPodDependencies.resources | nindent 10 }}
+        imagePullPolicy: {{ default "IfNotPresent" .Values.global.tibco.commonImages.cpScripts.pullPolicy }}
+        env:
+        {{- if eq (include "tibco-cp-ai-agent.db.engine" .) "oracle" }}
+          {{- /* The Oracle arm, after the MCP Hub init container. It reads the
+                 per-service credential the schema Job created, and nothing more. */}}
+          - name: ORACLE_SCRIPTS_LOCATION
+            value: /opt/tibco/tsc/scripts/oracle/tibco-cp-ai-agent
+          - name: DB_PREFIX
+            value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+          - name: DB_TYPE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                key: DBType
+                optional: true
+          - name: EXPECTED_DB_TYPE
+            value: "oracle"
+          - name: ORACLE_HOST
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                key: DBHost
+          - name: ORACLE_PORT
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                key: DBPort
+          - name: MASTER_ORACLE_SERVICE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                key: DBName
+          {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+          - name: ORACLE_SERVICE_ALIAS_MODE
+            value: {{ . | quote }}
+          {{- end }}
+          - name: ORACLE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: aiagent-oracle-credential
+                key: DB_PASSWORD
+          {{- /* The TLS-mode pair compared by the preflight below, and on verify-full
+                 the mode the helper selects TCPS from. */}}
+          {{- include "tibco-cp-ai-agent.db.oracleTls.preflightEnv" . | nindent 10 }}
+          {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+          - name: DB_SSL_MODE
+            value: "verify-full"
+          {{- end }}
+        command:
+          - "/bin/bash"
+          - "-c"
+          - |
+            if [ "${DB_TYPE:-postgres}" != "$EXPECTED_DB_TYPE" ]; then
+              echo "ERROR: the control plane database engine is '${DB_TYPE:-postgres}' (DBType in ConfigMap {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}) but this chart rendered its '$EXPECTED_DB_TYPE' environment (global.external.db_type). Set both to the same engine."
+              exit 3
+            fi
+            {{- include "tibco-cp-ai-agent.db.oracleTls.preflight" (dict "phase" "install") | nindent 12 }}
+            /opt/tibco/tsc/scripts/db-helper.bash check-schema-version aiagent
+        {{- /* oracle-helper.bash check-schema-version writes a temp file (mktemp) and the root
+               filesystem is read-only, so /tmp is the pod's tmp-volume, as in the schema Job and
+               the MCP Hub init container. The postgres helper writes none. */}}
+        volumeMounts:
+          - name: tmp-volume
+            mountPath: /tmp
+          {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+          {{- include "tibco-cp-ai-agent.db.oracleTls.runnerVolumeMount" . | nindent 10 }}
+          {{- end }}
+        {{- else }}
+          - name: PSQL_SCRIPTS_LOCATION
+            value: /opt/tibco/tsc/scripts/postgres/tibco-cp-ai-agent
+          - name: DB_PREFIX
+            value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+          {{- /* db-helper.bash routes on DB_TYPE (main's router contract for charts that ship an
+                 Oracle corpus). optional: a PostgreSQL install's own ConfigMap has no DBType
+                 key, and db-helper.bash reads an absent or empty DB_TYPE as postgres. */}}
+          - name: DB_TYPE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                key: DBType
+                optional: true
+          - name: PGHOST
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                key: DBHost
+          - name: PGPORT
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                key: DBPort
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: aiagent-postgres-credential
+                key: PGPASSWORD
+        command:
+          - "/bin/bash"
+          - "-c"
+          - |
+            /opt/tibco/tsc/scripts/db-helper.bash check-schema-version aiagent
+        {{- end }}
+      containers:
+        - name: ai-agent
+          {{- if .Values.global.containerSecurityContext }}
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          {{- end }}
+          image: {{ include "tibco-cp-ai-agent.image.registry" .}}{{"/"}}{{ include "tibco-cp-ai-agent.image.repository" .}}{{"/"}}{{ .Values.image.name }}:{{ .Values.image.tag}}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+          - name: http
+            protocol: TCP
+            containerPort: 8000
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          {{- if .Values.global.tibco.enableResourceConstraints }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- end }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # TSC_DNS_DOMAIN for JWT JWKS validation
+            # Used to construct internal IDM URL for signature validation
+            - name: TSC_DNS_DOMAIN
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+                  key: TSC_DNS_DOMAIN
+            {{- if eq (include "tibco-cp-ai-agent.db.engine" .) "oracle" }}
+            {{- /* All relational storage on Oracle. The agent reads DB_URL
+                   (oracle://user@host:port/service) and the password from ORACLE_PASSWORD;
+                   the user and the secret are the ones the schema Job's oracle-helper.bash
+                   creates from aiagent/scripts/metadata.bash. The service is the database's
+                   own service (DBName), which Oracle opens on every start; a service created
+                   by the schema Job comes back stopped after a database restart. */}}
+            - name: ORACLE_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                  key: DBHost
+            - name: ORACLE_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                  key: DBPort
+            - name: ORACLE_SERVICE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                  key: DBName
+            - name: DB_URL
+              value: oracle://{{ .Values.global.tibco.controlPlaneInstanceId }}_aiagentuser@$(ORACLE_HOST):$(ORACLE_PORT)/$(ORACLE_SERVICE)
+            - name: ORACLE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: aiagent-oracle-credential
+                  key: DB_PASSWORD
+            {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+            {{- include "tibco-cp-ai-agent.db.oracleTls.appEnv" . | nindent 12 }}
+            {{- end }}
+            - name: USE_DATABASE_CONFIG
+              value: "true"
+            - name: CONVERSATION_STORAGE_MODE
+              value: "oracle"
+            {{- else }}
+            - name: PGHOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                  key: DBHost
+            - name: PGPORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+                  key: DBPort
+            - name: POSTGRES_USERNAME
+              value: {{ .Values.global.tibco.controlPlaneInstanceId }}_aiagentuser
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: aiagent-postgres-credential
+                  key: PGPASSWORD
+            - name: POSTGRES_DATABASE_NAME
+              value: {{ .Values.global.tibco.controlPlaneInstanceId }}_aiagentdb
+            - name: USE_DATABASE_CONFIG
+              value: "true"
+            - name: PGSSLMODE
+              value: {{ .Values.global.external.db_ssl_mode | quote }}
+            {{- if and .Values.global.external.db_ssl_mode (ne .Values.global.external.db_ssl_mode "disable") }}
+            {{- /* The db-ssl-cert volume mounts the whole secret here, so the
+                   file is named by its key, global.tibco.db_ssl_root_cert_filename. The
+                   default keeps an empty value rendering the old fixed name. */}}
+            - name: PGSSLROOTCERT
+              value: {{ printf "/private/tsc/certificates/%s" (default "db_ssl_root.cert" .Values.global.tibco.db_ssl_root_cert_filename) | quote }}
+            {{- end }}
+            - name: CONVERSATION_STORAGE_MODE
+              value: {{ .Values.env.conversationStorageMode | quote }}
+            {{- end }}
+            {{- if or (dig "allowAddingMcpServer" false .Values.env) (dig "enabled" false (.Values.tesk | default dict)) }}
+            - name: ALLOW_ADDING_MCP_SERVER
+              value: "true"
+            {{- end }}
+            {{- if and (dig "enabled" false (.Values.tesk | default dict)) (dig "facts" "enabled" false (.Values.tesk | default dict)) }}
+            - name: TESK_FACTS_BASE_URL
+              value: {{ printf "http://%s.%s.svc:%v" (default "tp-cp-tesk" (dig "fullnameOverride" "" (.Values.tesk | default dict))) .Release.Namespace (dig "service" "restPort" 3000 (.Values.tesk | default dict)) | quote }}
+            {{- end }}
+            - name: GLOBAL_READ_ONLY_MODE
+              value: {{ .Values.env.globalReadOnlyMode | quote }}
+            {{/* Dig, so an env map carried forward by --reuse-values
+                 that predates this key renders "false" (cost tracking on). */}}
+            - name: DISABLE_LLM_COST_TRACKING
+              value: {{ (dig "disableLlmCostTracking" false .Values.env) | quote }}
+            - name: API_DOCS_ENABLED
+              value: {{ (dig "apiDocsEnabled" false .Values.env) | quote }}
+            {{/* Dig, so an env map carried forward by --reuse-values
+                 that predates this key renders "false" (session delete stays soft). */}}
+            - name: CONVERSATION_HARD_DELETE
+              value: {{ (dig "conversationHardDelete" false .Values.env) | quote }}
+            {{- if hasKey .Values.env "actionOfferEnabled" }}
+            - name: ACTION_OFFER_ENABLED
+              value: {{ .Values.env.actionOfferEnabled | quote }}
+            {{- end }}
+            {{- if hasKey .Values.env "actionOfferInAnswer" }}
+            - name: ACTION_OFFER_IN_ANSWER
+              value: {{ .Values.env.actionOfferInAnswer | quote }}
+            {{- end }}
+            {{/* dig, not a direct lookup: --reuse-values carries forward an
+                 `env` map that predates these keys (see the pepper secret). */}}
+            - name: WRITE_CONSENT_ENABLED
+              value: {{ (dig "writeConsent" "enabled" true .Values.env) | quote }}
+            {{- if (dig "writeConsent" "enabled" true .Values.env) }}
+            - name: TOOL_CONSENT_OTP_PEPPER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ dig "writeConsent" "otpPepperSecretName" "tp-cp-ai-agent-consent-otp-pepper" .Values.env }}
+                  key: {{ dig "writeConsent" "otpPepperSecretKey" "TOOL_CONSENT_OTP_PEPPER" .Values.env }}
+            {{- end }}
+            {{/* Dig, matching the writeConsent precedent above, for
+                 an `env` map carried forward by --reuse-values that predates
+                 this key. For a top-level SCALAR a direct lookup happens to
+                 behave the same (nil | quote renders ""), so this is belt and
+                 braces rather than a fix for an observed break — checked, not
+                 assumed. Nested keys are where it genuinely matters.
+
+                 Always emitted, even when empty: an operator who sets a list
+                 needs to confirm it arrived, and an absent variable looks
+                 exactly like one that was ignored. */}}
+            - name: BLOCKED_TOOLS
+              value: {{ (dig "blockedTools" "" .Values.env) | quote }}
+            {{/* Glibc allocator tuning against main-heap fragmentation.
+                 Emitted only when non-empty so clearing a value in values.yaml
+                 restores glibc's own defaults rather than pinning an empty one
+                 (MALLOC_* variables are parsed by the C runtime before Python
+                 starts; an empty string is NOT the same as unset). dig, per the
+                 --reuse-values note above. */}}
+            {{- with (dig "mallocMmapThreshold" "" .Values.env) }}
+            - name: MALLOC_MMAP_THRESHOLD_
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (dig "mallocTrimThreshold" "" .Values.env) }}
+            - name: MALLOC_TRIM_THRESHOLD_
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (dig "mallocArenaMax" "" .Values.env) }}
+            - name: MALLOC_ARENA_MAX
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (dig "executePythonAuditTtlSeconds" "" .Values.env) }}
+            - name: EXECUTE_PYTHON_AUDIT_TTL_SECONDS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (dig "executePythonAuditMaxCodeChars" "" .Values.env) }}
+            - name: EXECUTE_PYTHON_AUDIT_MAX_CODE_CHARS
+              value: {{ . | quote }}
+            {{- end }}
+            - name: GLOBAL_LOG_LEVEL
+              value: {{ .Values.env.globalLogLevel | quote }}
+            - name: GLOBAL_SHOW_THOUGHT_PROCESS
+              value: {{ .Values.env.globalShowThoughtProcess | quote }}
+            - name: OPENAI_SERVICE_TIER
+              value: {{ .Values.env.openaiServiceTier | quote }}
+            {{- if .Values.env.agentType }}
+            - name: AGENT_TYPE
+              value: {{ .Values.env.agentType | quote }}
+            {{- end }}
+            - name: LANGSMITH_TRACING
+              value: {{ .Values.env.langsmith.tracing | quote }}
+            {{- if .Values.env.langsmith.endpoint }}
+            - name: LANGSMITH_ENDPOINT
+              value: {{ .Values.env.langsmith.endpoint | quote }}
+            {{- end }}
+            {{- if .Values.env.langsmith.apiKey }}
+            - name: LANGSMITH_API_KEY
+              value: {{ .Values.env.langsmith.apiKey | quote }}
+            {{- end }}
+            {{- if .Values.env.langsmith.project }}
+            - name: LANGSMITH_PROJECT
+              value: {{ .Values.env.langsmith.project | quote }}
+            {{- end }}
+            {{- if .Values.env.langfuse.enabled }}
+            - name: LANGFUSE_ENABLED
+              value: {{ .Values.env.langfuse.enabled | quote }}
+            {{- end }}
+            {{- if .Values.env.langfuse.secretKey }}
+            - name: LANGFUSE_SECRET_KEY
+              value: {{ .Values.env.langfuse.secretKey | quote }}
+            {{- end }}
+            {{- if .Values.env.langfuse.publicKey }}
+            - name: LANGFUSE_PUBLIC_KEY
+              value: {{ .Values.env.langfuse.publicKey | quote }}
+            {{- end }}
+            {{- if .Values.env.langfuse.host }}
+            - name: LANGFUSE_HOST
+              value: {{ .Values.env.langfuse.host | quote }}
+            {{- end }}
+            {{- if .Values.env.langfuse.promptLabel }}
+            - name: LANGFUSE_PROMPT_LABEL
+              value: {{ .Values.env.langfuse.promptLabel | quote }}
+            {{- else }}
+            - name: LANGFUSE_PROMPT_LABEL
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            - name: LANGFUSE_PROMPT_SYNC_ENABLED
+              value: {{ .Values.env.langfuse.promptSyncEnabled | quote }}
+            # Point the HuggingFace / transformers cache dirs at the
+            # writable /tmp emptyDir mount below. Bundled model + local_files_only=True
+            # means they are never actually used for downloads, but library
+            # init touches them — readOnlyRootFilesystem=true would otherwise
+            # fail on the default ~/.cache/huggingface path.
+            - name: HF_HOME
+              value: {{ .Values.env.hfHome | quote }}
+            - name: TRANSFORMERS_CACHE
+              value: {{ .Values.env.transformersCache | quote }}
+            {{- if .Values.env.tibcoKb.enabled }}
+            # TIBCO Knowledge (KB) trusted MCP plugin
+            - name: TIBCO_KB_ENABLED
+              value: {{ .Values.env.tibcoKb.enabled | quote }}
+            - name: AUTO_PROVISION_TIBCO_KB
+              value: {{ .Values.env.tibcoKb.autoProvision | quote }}
+            - name: TIBCO_KB_MCP_URL
+              value: {{ .Values.env.tibcoKb.mcpUrl | quote }}
+            - name: TIBCO_KB_ALLOWED_URLS
+              value: {{ .Values.env.tibcoKb.allowedUrls | quote }}
+            - name: SA_KEY_PATH
+              value: {{ .Values.env.tibcoKb.saKeyPath | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+            - name: data-volume
+              mountPath: /app/data
+            - name: logs-share
+              mountPath: /app/logs
+            {{- if and .Values.global.external.db_ssl_mode (ne .Values.global.external.db_ssl_mode "disable") }}
+            - name: db-ssl-cert
+              mountPath: /private/tsc/certificates
+              readOnly: true
+            {{- end }}
+            {{- if .Values.env.tibcoKb.enabled }}
+            # Mount the KB service-account key file at SA_KEY_PATH
+            - name: kb-sa
+              mountPath: {{ dir .Values.env.tibcoKb.saKeyPath }}
+              readOnly: true
+            {{- end }}
+{{- if include "tibco-cp-ai-agent.fluentbit.enabled" . }}
+        - name: fluentbit
+          image: {{ include "tibco-cp-ai-agent.image.registry" . }}{{"/"}}{{ include "tibco-cp-ai-agent.image.repository" . }}{{"/"}}{{ .Values.global.tibco.logging.fluentbit.image.name }}:{{ .Values.global.tibco.logging.fluentbit.image.tag }}
+          imagePullPolicy: {{ .Values.global.tibco.logging.fluentbit.image.pullPolicy }}
+          {{- if .Values.global.containerSecurityContext }}
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          {{- end }}
+          {{- if .Values.global.tibco.enableResourceConstraints }}
+          resources:
+            {{- toYaml .Values.global.tibco.logging.fluentbit.resources | nindent 12 }}
+          {{- end }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: CONTAINER_NAME
+              value: ai-agent
+          volumeMounts:
+            - name: logs-share
+              mountPath: /var/log/pods
+            - name: fluentbit-config
+              mountPath: /fluent-bit/etc/
+{{- end }}
+{{- if .Values.codeExecMcp.enabled }}
+        - name: code-exec-mcp
+          image: {{ include "tibco-cp-ai-agent.image.registry" . }}{{"/"}}{{ include "tibco-cp-ai-agent.image.repository" . }}{{"/"}}{{ .Values.codeExecMcp.image.name }}:{{ .Values.codeExecMcp.image.tag }}
+          imagePullPolicy: {{ .Values.codeExecMcp.image.pullPolicy }}
+          {{- if .Values.global.containerSecurityContext }}
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: mcp-exec
+              containerPort: {{ .Values.codeExecMcp.port }}
+              protocol: TCP
+          env:
+            - name: MCP_SERVER_PORT
+              value: {{ .Values.codeExecMcp.port | quote }}
+            # Bind loopback-only: the agent reaches code-exec over the shared
+            # pod netns (localhost:8050), so no external listener is needed. This
+            # closes the intra-namespace pod-IP exposure. Requires exec probes
+            # below (kubelet httpGet targets the pod IP and cannot reach a
+            # loopback-bound server).
+            - name: MCP_SERVER_HOST
+              value: "127.0.0.1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            # TSC_DNS_DOMAIN for JWT JWKS validation
+            # Code-exec validates the caller JWT against internal IDM;
+            # needs the cluster DNS domain to build the IDM JWKS URL.
+            - name: TSC_DNS_DOMAIN
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+                  key: TSC_DNS_DOMAIN
+          # Exec probes (not httpGet): the server binds 127.0.0.1, so kubelet
+          # httpGet (targets the pod IP) can't reach it. These run inside the
+          # container over loopback. The frozen binary IS the only executable
+          # (no shell/python on distroless).
+          startupProbe:
+            # DEEP: real MCP session + execute_python — proves the forkserver
+            # forks a child AND seccomp installs on this node's kernel before the
+            # pod takes traffic (the sandbox fails closed if seccomp can't load).
+            exec:
+              command: ["/app/code-exec-mcp/code-exec-mcp", "--healthcheck"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 8
+            failureThreshold: 6
+          livenessProbe:
+            # SHALLOW: loopback GET /health only. Deliberately NOT the deep check
+            # so a transient sandbox hiccup marks the pod NotReady (readiness)
+            # rather than RESTARTING it.
+            exec:
+              command: ["/app/code-exec-mcp/code-exec-mcp", "--health"]
+            initialDelaySeconds: 0
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            # DEEP: keep proving the sandbox can execute code while serving.
+            exec:
+              command: ["/app/code-exec-mcp/code-exec-mcp", "--healthcheck"]
+            initialDelaySeconds: 0
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          {{- if .Values.global.tibco.enableResourceConstraints }}
+          resources:
+            {{- toYaml .Values.codeExecMcp.resources | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: code-exec-mcp-tmp
+              mountPath: /tmp
+{{- end }}
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+        - name: data-volume
+          emptyDir: {}
+        - name: logs-share
+          emptyDir: {}
+        {{- if and .Values.global.external.db_ssl_mode (ne .Values.global.external.db_ssl_mode "disable") }}
+        - name: db-ssl-cert
+          secret:
+            secretName: {{ .Values.global.tibco.db_ssl_root_cert_secretname }}
+        {{- end }}
+        {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-ai-agent.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.env.tibcoKb.enabled }}
+        # KB service-account key secret (created empty by the chart,
+        # populated out-of-band). optional:true so the pod starts even when empty.
+        - name: kb-sa
+          secret:
+            secretName: {{ .Values.env.tibcoKb.saSecretName }}
+            optional: true
+            items:
+              - key: {{ .Values.env.tibcoKb.saSecretKey }}
+                path: {{ base .Values.env.tibcoKb.saKeyPath }}
+        {{- end }}
+{{- if include "tibco-cp-ai-agent.fluentbit.enabled" . }}
+        - name: fluentbit-config
+          configMap:
+            name: {{ include "tibco-cp-ai-agent.consts.appName" . }}-fluentbit-config
+{{- end }}
+{{- if .Values.codeExecMcp.enabled }}
+        - name: code-exec-mcp-tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- end }}
+      nodeSelector:
+        kubernetes.io/os: linux
