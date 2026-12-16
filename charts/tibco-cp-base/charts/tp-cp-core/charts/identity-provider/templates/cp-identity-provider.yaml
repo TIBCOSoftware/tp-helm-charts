@@ -3,6 +3,7 @@
   This file is subject to the license terms contained
   in the license file that is distributed with this file.
 */}}
+{{- $engine := include "tibco-cp-base.db.engine" . }}
 
 ---
 apiVersion: v1
@@ -107,6 +108,45 @@ spec:
         env:
           - name: DB_PREFIX
             value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+          {{- /* db-helper.bash picks the engine helper from DB_TYPE at RUN time, so this is
+                 projected on BOTH arms: the router defaults to postgres when it is unset or
+                 empty, which on an Oracle install would run psql against the TNS listener and
+                 hold the pod back on a gate that can never pass. It is read from the ConfigMap
+                 rather than rendered from $engine so that the helper this container runs and
+                 the engine the application beside it was told about cannot disagree -- both
+                 come from the same DBType key. */}}
+          - name: DB_TYPE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-identity-provider.consts.cp-db-configuration" . }}
+                key: DBType
+          {{- /* MASTER_ORACLE_SERVICE: the listener only answers for the per-service alias after the schema Job registers it. See global.external.db_name. */}}
+          {{- if eq $engine "oracle" }}
+          - name: ORACLE_HOST
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-identity-provider.consts.cp-db-configuration" . }}
+                key: DBHost
+          - name: ORACLE_PORT
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-identity-provider.consts.cp-db-configuration" . }}
+                key: DBPort
+          - name: ORACLE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "defaultidp") | nindent 16 }}
+          - name: MASTER_ORACLE_SERVICE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-identity-provider.consts.cp-db-configuration" . }}
+                key: DBName
+          {{- /* Emitted only when explicitly set; the runner applies the same default itself. */}}
+          {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+          - name: ORACLE_SERVICE_ALIAS_MODE
+            value: {{ . | quote }}
+          {{- end }}
+          {{- else }}
           - name: PGHOST
             valueFrom:
               configMapKeyRef:
@@ -120,13 +160,39 @@ spec:
           - name: PGPASSWORD
             valueFrom:
               secretKeyRef:
-                name: defaultidp-postgres-credential
-                key: PGPASSWORD
+                {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "defaultidp") | nindent 16 }}
+          {{- end }}
+          {{- /* Oracle verify-full only, paired with the oracle-db-ca mount below. */}}
+          {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+          {{- include "tibco-cp-base.db.oracleTls.env" . | nindent 10 }}
+          {{- end }}
         command:
           - "/bin/bash"
           - "-c"
           - |
-            /opt/tibco/tsc/scripts/postgres-helper.bash check-schema-version defaultidp
+            {{- /* One line on both arms. db-helper.bash reads DB_TYPE (projected above from the
+                   ConfigMap) and execs the engine helper, passing argv through unchanged, so
+                   `check-schema-version defaultidp` is still the contract -- only the script
+                   path in front of it moved. The router normalises no ENVIRONMENT, which is why
+                   the block above still emits one spelling per arm. */}}
+            /opt/tibco/tsc/scripts/db-helper.bash check-schema-version defaultidp
+        {{- /* A writable /tmp, on BOTH arms. The Oracle helper this router can exec calls mktemp
+               unconditionally and with no fallback on the check-schema-version path -- for the
+               SQL*Plus wrapper and for the file it captures stderr into -- while this container
+               renders readOnlyRootFilesystem from global.containerSecurityContext and mounts
+               nothing. Without this the gate dies on `Read-only file system` before it ever
+               reaches the database, which reads as a storage fault rather than a schema one.
+               Not gated on the engine: postgres-helper.bash writes no temp file today, but a
+               read-only root with nowhere to write is a trap for the next script that needs one,
+               and a mount without its volume (or the reverse) is a pod spec the API server
+               rejects. Same shape the schema-management Job already uses -- the one container
+               running the Oracle helper successfully today. */}}
+        volumeMounts:
+          - name: tmp-volume
+            mountPath: /tmp
+          {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+          {{- include "tibco-cp-base.db.oracleTls.volumeMount" . | nindent 10 }}
+          {{- end }}
       {{- if (include "cp-core-configuration.container-registry.secret" .) }}
       imagePullSecrets:
         - name: {{ include "cp-core-configuration.container-registry.secret" . }}
@@ -224,8 +290,10 @@ spec:
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: defaultidp-postgres-credential
-              key: PGPASSWORD
+              {{- /* The variable NAME is the image's, and stays put on both engines; only the
+                     Secret it is read from follows the engine, because the two schema runners
+                     write different ones. See the helper for which, and why. */}}
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "defaultidp") | nindent 14 }}
         - name: POSTGRES_DATABASE_NAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_defaultidpdb
         - name: POSTGRES_DATABASE_DRIVER
@@ -236,6 +304,62 @@ spec:
           {{- else }}
           value: /private/tsc/certificates/{{ .Values.global.tibco.db_ssl_root_cert_filename }}
           {{- end }}
+        {{- /* DB_TYPE selects the store INSIDE the IdP binary (dbstore.NewStore). Without it the
+               application container gets a wholly PostgreSQL-shaped environment and
+               environment.GetDatabaseType() falls back to "postgres", so on an Oracle install the
+               binary speaks the PostgreSQL wire protocol at the TNS listener, which drops the
+               startup packet -- surfacing as "Postgres parameters : Address = 'oracle...:1521'"
+               followed by "FATAL - cannot create IDP server: EOF", 1/2 CrashLoopBackOff.
+               Measured on a live Oracle Control Plane before and after.
+
+               Read from the same DBType key the init container above uses rather than rendered
+               from $engine, for the reason pengine, o11y and IdM all give: the engine the
+               application connects with and the engine the schema tooling ran against come from
+               one source and cannot disagree. Projected on BOTH arms -- DBType renders
+               "postgres"/"oracle" and the binary's own constants are those same two spellings
+               (DBTypePostgres/DBTypeOracle), so unlike IdM no alias is needed. */}}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{include "tp-cp-identity-provider.consts.cp-db-configuration" . }}
+              key: DBType
+{{- if eq $engine "oracle" }}
+        {{- /* GetOracleConnection() reads four ORACLE_* variables, and environment.go defaults
+               every one of them to the LOCAL TEST HARNESS (localhost:1521, user and password
+               "idp"). Projecting DB_TYPE alone therefore does NOT fix the Oracle arm -- it only
+               moves the failure from an EOF against the real listener to the pod dialling
+               itself. That is why the projection is five variables and not one.
+
+               ORACLE_ENDPOINT_URL must stay AFTER PGHOST/PGPORT above: Kubernetes expands
+               $(VAR) only against variables defined EARLIER in the same container's env list, so
+               hoisting this block renders the literal string and the binary fails with
+               `invalid oracle port in endpoint "$(PGHOST):$(PGPORT)"`. Observed on a live
+               patched Deployment. */}}
+        - name: ORACLE_ENDPOINT_URL
+          value: "$(PGHOST):$(PGPORT)"
+        {{- /* The PDB service the listener answers for (e.g. FREEPDB1) -- NOT
+               POSTGRES_DATABASE_NAME above, which is the per-service SCHEMA
+               (<cpInstanceId>_defaultidpdb). Same distinction IdM draws for its SERVICE_NAME;
+               they are not interchangeable. */}}
+        - name: ORACLE_SERVICE_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: {{include "tp-cp-identity-provider.consts.cp-db-configuration" . }}
+              key: DBName
+        - name: ORACLE_USERNAME
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_defaultidpuser
+        - name: ORACLE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              {{- /* Same engine-aware helper as POSTGRES_PASSWORD above; on this arm it
+                     resolves to the Oracle Secret the Oracle schema runner wrote. */}}
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "defaultidp") | nindent 14 }}
+{{- end }}
+        # PCP-13543: browser login lockout, tunable via tpcpidpservice.loginLockout values
+        - name: TP_CP_IDENTITY_PROVIDER_MAX_FAILED_LOGIN_ATTEMPTS
+          value: {{ .Values.tpcpidpservice.loginLockout.maxFailedAttempts | quote }}
+        - name: TP_CP_IDENTITY_PROVIDER_LOCKOUT_DURATION_MINUTES
+          value: {{ .Values.tpcpidpservice.loginLockout.durationMinutes | quote }}
         volumeMounts:
         - name: store-vol
           mountPath: /private/tsc/config
@@ -341,6 +465,14 @@ spec:
           configMap:
             name: {{ include "tp-cp-identity-provider.consts.appName" . }}-fluentbit-config
 {{- end }}
+        {{- /* Backs the /tmp mount on the schema readiness gate above -- see the note there for
+               why the Oracle helper needs one. Declared outside the logging gate because that
+               mount is unconditional. */}}
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
         - name: logs
           emptyDir: {}
 {{- if ne .Values.global.external.db_ssl_mode "disable" }}

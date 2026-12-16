@@ -169,15 +169,6 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
               key: TP_CP_ORCH_HOST
-        # PCP-24541: cp-cronjobs now owns the messaging-health Prometheus query and serves the
-        # result to every orchestrator replica, so it needs the same Prometheus the orchestrator
-        # used to query directly. Same configmap key as cp-orch.yaml, so the two cannot drift.
-        # FINOPS_PROMETHEUS_PORT is left to the code default (9090), matching the orchestrator.
-        - name: FINOPS_PROMETHEUS_HOST
-          valueFrom:
-            configMapKeyRef:
-              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
-              key: FINOPS_PROMETHEUS_HOST
         - name: TP_CP_EMAIL_SERVICE_HOST
           valueFrom:
             configMapKeyRef:
@@ -227,34 +218,6 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
               key: REGION
-        # PCP-19871 (orch-mon merge): the resource-status refresh moved out of the orchestrator
-        # into this service, so cp-cronjobs now talks to the hawk querynode and the BW6 webserver
-        # directly. These four are ADDED here, not moved: the orchestrator still reads the same
-        # variables for its homepage-metrics path, so removing them there would break it.
-        #
-        # Sourced exactly as the orchestrator sources them (see cp-orch.yaml) so the two services
-        # can never disagree about an endpoint: the querynode host from the core dns configmap,
-        # the BW6 host from the finops dns configmap (tp-cp-finops-dnsdomains, always
-        # co-installed). Ports are static and match the code defaults in environment.go.
-        #
-        # BW6 is optional. If tp-cp-finops-dnsdomains has no TP_CP_BW6_WEBSERVER_HOST the value
-        # resolves empty and GetBW6WebServerHost returns "", which makes the refresh skip the
-        # agent query rather than red every agent against an unreachable host.
-        - name: SYSTEM_INTERNAL_HAWK_QUERY_NODE_HOST
-          valueFrom:
-            configMapKeyRef:
-              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
-              key: TP_CP_QUERYNODE_HOST
-        - name: SYSTEM_INTERNAL_HAWK_QUERY_NODE_PORT
-          value: "9681"
-        - name: CP_BW6_WEBSERVER_HOST
-          valueFrom:
-            configMapKeyRef:
-              name: tp-cp-finops-dnsdomains
-              key: TP_CP_BW6_WEBSERVER_HOST
-              optional: true
-        - name: CP_BW6_WEBSERVER_SERVICE_PORT
-          value: "3000"
         - name: PGHOST
           valueFrom:
             configMapKeyRef:
@@ -288,25 +251,21 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-env-configmap" . }}
               key: {{ .Chart.Name }}.psqlConnectionMaxLifeTime
-        # PCP-24541: cp-cronjobs writes the Prometheus-derived monitoring status directly into the
-        # tscutd v3_* tables, so it needs the tscutd credentials. Previously it only ever touched
-        # the database for the CIndex audit job, which is gated to production/staging, so neither
-        # value was injected and both silently fell back to "postgres".
-        #
-        # BOTH are required, and the username is easy to miss: the connect URL is built from
-        # getPostgresUserName() (POSTGRES_USERNAME), NOT from the POSTGRES_UTD_DATABASE_USERNAME
-        # below — that one has its own getter which the URL never calls. Only POSTGRES_UTD_DATABASE_NAME
-        # feeds the URL.
-        #
-        # Same username value, secret and key user-subscriptions uses, so both services
-        # authenticate to tscutdb identically.
+        {{- /* The env NAMES below are the application's own contract and do not move with the
+               engine; only the Secret the value is read FROM does. Each schema runner writes its
+               own: <service>-postgres-credential/PGPASSWORD on PostgreSQL,
+               <service>-oracle-credential/DB_PASSWORD on Oracle. Hardcoding the PostgreSQL
+               spelling renders a clean manifest and then wedges this container in
+               CreateContainerConfigError on every Oracle Control Plane, because the Secret it
+               names is never created there and the ref is optional: false.
+               A Go-template comment rather than a "#" one: a "#" comment is emitted into the
+               rendered manifest and would add noise to every install. */}}
         - name: POSTGRES_USERNAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutuser
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: tscutd-postgres-credential
-              key: PGPASSWORD
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscutd") | nindent 14 }}
         - name: POSTGRES_DATABASE_DRIVER
           value: postgres
         - name: WRITE_POSTGRES_DATABASE_SSL_MODE
@@ -334,9 +293,12 @@ spec:
           value: {{ .Values.global.tibco.cronjobs.disableIdmCleanUpJob | quote }}
         - name: DISABLE_IDM_NOTIFY_CERTIFICATES_EXPIRY_JOB
           value: {{ .Values.global.tibco.cronjobs.disableIdmNotifyCertificatesExpiryJob  | quote }}
+        {{- /* Paired with the entries in the tscscheduler.json files under files/tsc, which
+               name these variables as their ENV_VAR_TO_DISABLE_JOB / ENV_VAR_SCHEDULING_SPEC.
+               The scheduler requires every job that file lists to resolve, so the two move
+               together. */}}
         - name: DISABLE_MV_REFRESH_JOB
           value: {{ .Values.global.tibco.cronjobs.disableMvRefreshJob | quote }}
-        # Monitoring trigger jobs (orch-mon merge phase 2) — disable flags
         - name: DISABLE_TIB_TUNNEL_REFRESH_JOB
           value: {{ .Values.global.tibco.cronjobs.disableTibTunnelRefreshJob | quote }}
         - name: DISABLE_RESOURCE_REFRESH_JOB
@@ -347,7 +309,6 @@ spec:
           value: {{ .Values.global.tibco.cronjobs.disableTriggerMetricRefreshJob | quote }}
         - name: DISABLE_DATAPLANE_STATUS_SYNC_JOB
           value: {{ .Values.global.tibco.cronjobs.disableDataplaneStatusSyncJob | quote }}
-        # Monitoring trigger jobs (orch-mon merge phase 2) — schedules (cron.v2 6-field, seconds-first)
         - name: TIBTUNNEL_SCHEDULE
           value: {{ .Values.global.tibco.cronjobs.schedules.tibTunnelRefresh | quote }}
         - name: CAPRESOURCES_SCHEDULE
@@ -358,6 +319,33 @@ spec:
           value: {{ .Values.global.tibco.cronjobs.schedules.triggerMetricRefresh | quote }}
         - name: DP_STATUS_SYNC_SCHEDULE
           value: {{ .Values.global.tibco.cronjobs.schedules.dataplaneStatusSync | quote }}
+        - name: DISABLE_LICENSE_EXPIRY_ALERT_JOB
+          value: {{ .Values.global.tibco.cronjobs.disableLicenseExpiryAlertJob | quote }}
+        - name: SCHEDULE_FREQUENCY_FOR_LICENSE_EXPIRY_ALERT_JOB
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-env-configmap" . }}
+              key: {{ .Chart.Name }}.scheduleFrequencyForLicenseExpiryAlertJob
+        - name: LICENSE_EXPIRY_ALERT_DISPATCH_INTERVAL_MS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-env-configmap" . }}
+              key: {{ .Chart.Name }}.licenseExpiryAlertDispatchIntervalMs
+        # Token-expiry alert job: disabled when the OAuth token-expiration feature flag is off
+        # (oauth_token_expiration_alert_toggle != true) or when the explicit override is set. The
+        # license expiry job is unaffected.
+        - name: DISABLE_TOKEN_EXPIRY_ALERT_JOB
+          value: {{ or (ne (.Values.global.tibco.oauth_token_expiration_alert_toggle | toString) "true") (eq (.Values.global.tibco.cronjobs.disableTokenExpiryAlertJob | toString) "true") | quote }}
+        - name: SCHEDULE_FREQUENCY_FOR_TOKEN_EXPIRY_ALERT_JOB
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-env-configmap" . }}
+              key: {{ .Chart.Name }}.scheduleFrequencyForTokenExpiryAlertJob
+        - name: TOKEN_EXPIRY_ALERT_DISPATCH_INTERVAL_MS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-env-configmap" . }}
+              key: {{ .Chart.Name }}.tokenExpiryAlertDispatchIntervalMs
         - name: ENVIRONMENT_TYPE
           value: {{ (.Values.global.external.environment | lower) }}
         - name: POSTGRES_UTD_DATABASE_NAME

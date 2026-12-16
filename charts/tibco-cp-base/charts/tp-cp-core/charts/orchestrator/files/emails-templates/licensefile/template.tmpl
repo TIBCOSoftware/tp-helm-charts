@@ -1,0 +1,179 @@
+{{/*
+  Copyright (c) 2026. Cloud Software Group, Inc. All Rights Reserved. Confidential & Proprietary.
+
+  PCP-17392 - TIBCO Platform license expiration notice. Email receivers only; the webhook and
+  o11y senders render the same alert from the raw annotations and do not read this file.
+
+  One template covers every threshold. The 90 / 30 / 7 / <7 day split lives in the rule's
+  `thresholds` metadata and the Info / Warning / Critical split in its `severity` metadata (see
+  tscutd 26-up.sql), so both reach this template as data and nothing here branches on the bucket.
+
+  It does branch three ways on how much time is left, because the wording cannot be shared:
+
+    expired   x_tibco_expired is "true". Sent once, ever (licenseExpiryThresholdKey buckets every
+              post-expiry day to the constant -1), so this has to read as a final notice.
+    today     day zero. Note this arrives with x_tibco_expired "false", not "true":
+              buildLicenseExpiryAlert derives that flag from daysRemaining < 0, and day zero is
+              the last day of the daily tail rather than the first post-expiry day. Keyed off the
+              day count for that reason - testing x_tibco_expired alone would render the expiry
+              day itself as "expires in 0 days" under an "advance reminder" lead.
+    upcoming  everything else, including each of days 7..1, which are seven separate emails
+              rather than one "final week" email - the dedup key is the day count itself there.
+
+  Data contract (cp-email-service/server/sesHandlerv2.go): this file is executed twice against the
+  same flat token map - once for "email-subjects" to build the subject, once for the root template
+  to build the body. Root tokens come from emailAlertSender.go tokenValues (.Severity, .AlertName,
+  .DataplaneName, .ImageHostURL, .category, ...); the license facts arrive as .Annotations set by
+  the cronjob's buildLicenseExpiryAlert.
+
+  Annotations consumed (cp-cronjobs/consts/consts.go):
+    x_tibco_expired               "true" once the expiration date has passed
+    x_tibco_days_remaining        whole days until expiry, used in the subject
+    x_tibco_expiration_date       formatted expiration date
+    x_tibco_license_scope         "DATAPLANE" or "SUBSCRIPTION"
+    x_tibco_affected_data_planes  comma-joined data plane names. Set for both scopes - PCP-16548
+                                  resolves them for a SUBSCRIPTION license too - but read below
+                                  only for DATAPLANE scope, where it names the one covered plane.
+  Not produced yet; both are guarded, so each appears the day its producer lands (the ConfigMap
+  wrapper records where each one should come from, and why the account name is better resolved
+  in the orchestrator as a root token than stamped here as an annotation):
+    x_tibco_account_name          account display name for the greeting
+    x_tibco_license_file_name     license file the alert was raised for
+
+  .Severity is rendered as-is and does NOT vary by threshold today: the rule carries one severity
+  string for all of its thresholds. See the wrapper's note before wiring an Info/Warning/Critical
+  ladder - it is a cronjob or schema change, not a template one.
+
+  email-header and email-footer are deliberately NOT defined here. Calling blocks we do not define
+  makes GetTemplateWithFallback merge them from the TSC base template (reports_html.tmpl), so this
+  notice inherits the same branded logo header and Cloud Software Group footer as every other
+  platform email and does not drift when that branding changes. The header also branches on
+  .category, which sesHandlerv2 pins to "AlertsNotification" for alert mail.
+
+  No value below is piped through decodeHTMLSafe. That helper returns template.HTML and so
+  bypasses auto-escaping; data plane names, account names and license file names are all
+  customer-supplied, and rendering them unescaped would let stored markup reach the recipient.
+  Plain {{index .Annotations "..."}} is escaped by html/template, which is what we want here.
+*/}}
+{{define "email-subjects"}}{{if eq (index .Annotations "x_tibco_expired") "true"}}Action Required: Your TIBCO® Platform License Has Expired{{else if eq (index .Annotations "x_tibco_days_remaining") "0"}}Action Required: Your TIBCO® Platform License Expires Today{{else}}Your TIBCO® Platform License Expires in {{index .Annotations "x_tibco_days_remaining"}} {{if eq (index .Annotations "x_tibco_days_remaining") "1"}}Day{{else}}Days{{end}}{{end}}{{end}}
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" style="font-family: 'Avenir Next'; width: 100%;">
+<head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1" />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+</head>
+<body style="font-family: 'Avenir Next'; background: #eeeeee;">
+<div class="container" style="font-family: 'Avenir Next'; width: 700px; height:auto; display: block; margin: 0 auto; background: #f1f1f1; min-height: 120px; font-style: normal; font-size: 16px;">
+    {{template "email-header" .}}
+
+    <div class="thanks-message-container" style="font-size: 16px; line-height: 1.5; letter-spacing: 0.1px; text-align: center; color: #212121; margin: 25px; margin-top: 0px; background: #ffffff; padding: 10px;">
+      <br>
+
+      {{/* Degrades to the bare "Hi," the TSC alert template uses until the account name is produced. */}}
+      <div style="padding-left: 160px; text-align: left; color: #212121;">
+        Hi{{with index .Annotations "x_tibco_account_name"}} {{.}}{{end}},
+      </div>
+
+      {{- if eq (index .Annotations "x_tibco_expired") "true"}}
+      <p style="margin:0; padding: 8px 0px 8px 8px;">
+        This is a notice that your TIBCO<sup>&reg;</sup> Platform license expired on {{index .Annotations "x_tibco_expiration_date"}}.
+      </p>
+      {{- else if eq (index .Annotations "x_tibco_days_remaining") "0"}}
+      <p style="margin:0; padding: 8px 0px 8px 8px;">
+        This is a final reminder that your TIBCO<sup>&reg;</sup> Platform license expires today, {{index .Annotations "x_tibco_expiration_date"}}.
+      </p>
+      {{- else}}
+      <p style="margin:0; padding: 8px 0px 8px 8px;">
+        This is an advance reminder that your TIBCO<sup>&reg;</sup> Platform license is scheduled to expire on {{index .Annotations "x_tibco_expiration_date"}}.
+      </p>
+      {{- end}}
+
+      <div style="padding-left: 160px; text-align: left;">
+        <p><span style="font-weight: 400;">License Details</span></p>
+        <p><span style="font-weight: 400;">
+          Expiration Date: {{index .Annotations "x_tibco_expiration_date"}}<br/>
+          Severity: {{.Severity}}<br/>
+          {{/* Row is dropped rather than rendered blank while the producer does not set it. */}}
+          {{- with index .Annotations "x_tibco_license_file_name"}}
+          License File Name: {{.}}<br/>
+          {{- end}}
+          {{/*
+            Scope and Data Plane are two views of one fact. A DATAPLANE-scoped license covers one
+            named data plane, so the row names it. A SUBSCRIPTION-scoped one covers the whole
+            subscription, and the row is omitted entirely: it used to read "Global", which is not a
+            data plane, and read as though a data plane called "Global" existed or was the only one
+            affected. Scope already carries that fact, so the row added nothing but the confusion.
+
+            Deliberately omitted rather than filled in from x_tibco_affected_data_planes, which the
+            cronjob does set for SUBSCRIPTION scope (PCP-16548 resolves the data planes actually on
+            the global license, which is not every data plane in the subscription). Listing them
+            here would make a global notice look targeted, and the list is unbounded - a large
+            subscription would render dozens of names into a two-line License Details block. The
+            annotation stays on the alert for the webhook and o11y receivers, which render the raw
+            annotations and are consumed by machines rather than read as prose.
+
+            "DATAPLANE" is the canonical stored casing - 26-up.sql compares against it exactly - and
+            this funcMap has no lower, so the comparison here is exact too.
+          */}}
+          {{- if eq (index .Annotations "x_tibco_license_scope") "DATAPLANE"}}
+          Scope: Data Plane<br/>
+          Data Plane: {{with index .Annotations "x_tibco_affected_data_planes"}}{{.}}{{else}}{{.DataplaneName}}{{end}}
+          {{- else}}
+          Scope: Global (Subscription)
+          {{- end}}
+        </span></p>
+      </div>
+
+      {{/*
+        The "Additional alert message" from the alert configuration form, shown at both scopes.
+
+        Guarded on "N/A" as well as on empty, because .AlertMessage arrives through
+        orNotAvailable: the dispatcher renders an unset message as the placeholder string rather
+        than as "", so testing truthiness alone would print a literal "N/A" to every customer who
+        left the box blank - which is what the field being optional means most of them will do.
+
+        Its own block rather than a row in License Details above: the box is free prose of up to
+        255 characters (the web UI's maxLength), which does not read as a labelled one-line fact
+        next to Expiration Date and Severity, and would wrap badly against them.
+
+        Rendered escaped, like everything else here - it is customer-supplied text arriving from a
+        form, so it must not be piped through decodeHTMLSafe. See the header note.
+      */}}
+      {{- if and .AlertMessage (ne .AlertMessage "N/A")}}
+      <div style="padding-left: 160px; text-align: left;">
+        <p style="margin: 0;"><span style="font-weight: 400;">Additional Message</span></p>
+        <p style="margin: 0;"><span style="font-weight: 400;">{{.AlertMessage}}</span></p>
+      </div>
+      {{- end}}
+
+      <br/>
+
+      <p style="margin: 0; padding: 8px 0px 8px 8px; text-align: center;">
+        To ensure uninterrupted access to your TIBCO<sup>&reg;</sup> Platform services, we recommend
+        initiating the renewal process at your earliest convenience.
+      </p>
+
+      <p style="margin: 0; padding: 8px 0px 8px 8px; text-align: center;">
+        Please contact your TIBCO Accounts Team to renew your license.<br/>
+        For any other questions, reach out to
+        <a href="https://support.tibco.com" target="_blank" style="color: inherit; text-decoration: underline;">TIBCO Support</a>.
+      </p>
+
+      <br/>
+
+      <div style="padding-left: 160px; text-align: left;">
+        <span style="font-weight: 400;">
+          Thank you,<br/>
+          <em>The TIBCO<sup>&reg;</sup> Platform Team</em>
+        </span>
+      </div>
+
+    </div>
+
+    {{template "email-footer" .}}
+
+</div>
+</body>
+</html>

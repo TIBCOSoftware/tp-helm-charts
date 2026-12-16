@@ -3,6 +3,7 @@
   This file is subject to the license terms contained
   in the license file that is distributed with this file.
 */}}
+{{- $engine := include "tibco-cp-base.db.engine" . }}
 
 ---
 apiVersion: v1
@@ -131,6 +132,65 @@ spec:
           env:
             - name: DB_PREFIX
               value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+            {{- /* db-helper.bash picks the engine helper from DB_TYPE at RUN time, so this has
+                   to be projected on BOTH arms: the router falls back to postgres when it is
+                   unset or empty, which on an Oracle install would run psql against the TNS
+                   listener. Read from the ConfigMap rather than rendered from $engine so the
+                   helper this container runs and the engine the application beside it was told
+                   about cannot disagree -- both come from the same DBType key. */}}
+            - name: DB_TYPE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+                  key: DBType
+            {{- /* The router normalises no environment at all: it execs the engine helper with
+                   argv unchanged and nothing else. Each helper reads its own client's native
+                   spelling -- postgres-helper.bash reads PGHOST / PGPORT / PGPASSWORD,
+                   oracle-helper.bash reads ORACLE_HOST / ORACLE_PORT / ORACLE_PASSWORD -- and
+                   neither reads the other's, so exactly one set is emitted, never both. The
+                   sources behind them are the same ConfigMap keys on both arms; only the env
+                   names differ. */}}
+            {{- if eq $engine "oracle" }}
+            - name: ORACLE_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+                  {{- if eq .Values.global.tibco.is_replica_region true }}
+                  key: MasterWriterHost
+                  {{- else }}
+                  key: DBHost
+                  {{- end }}
+            - name: ORACLE_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+                  key: DBPort
+            {{- /* The service's OWN password, so the readiness probe connects as the schema
+                   user rather than as the administrative account. The env var is
+                   ORACLE_PASSWORD but the key inside the secret is DB_PASSWORD -- naming the
+                   variable after the key leaves ORACLE_PASSWORD unset and the helper falls
+                   through to the master-credential path, which this pod does not have. */}}
+            - name: ORACLE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscutd") | nindent 18 }}
+            {{- /* MASTER_ORACLE_SERVICE: the listener only answers for the per-service alias after the schema Job registers it. See global.external.db_name. */}}
+            - name: MASTER_ORACLE_SERVICE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+                  key: DBName
+            {{- /* Emitted only when explicitly set, exactly as the schema-management Job does
+                   it: the runner supplies the same default itself, so an unconditional line
+                   would add an env var to the Oracle arm and nothing to the PostgreSQL arm for
+                   no behavioural gain. It has to come from the same chart value the Job reads,
+                   or an install running in `off` mode would block its own pods here on the
+                   alias-reachability check the Job was told to skip. */}}
+            {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+            - name: ORACLE_SERVICE_ALIAS_MODE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- else }}
             - name: PGHOST
               valueFrom:
                 configMapKeyRef:
@@ -148,13 +208,33 @@ spec:
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: tscutd-postgres-credential
-                  key: PGPASSWORD
+                  {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscutd") | nindent 18 }}
+            {{- end }}
+            {{- /* Oracle verify-full only, paired with the oracle-db-ca mount below. */}}
+            {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+            {{- include "tibco-cp-base.db.oracleTls.env" . | nindent 12 }}
+            {{- end }}
           command:
             - "/bin/bash"
             - "-c"
             - |
-              /opt/tibco/tsc/scripts/postgres-helper.bash check-schema-version tscutd
+              {{- /* One line on both arms. db-helper.bash reads DB_TYPE (projected above from
+                     the ConfigMap) and execs the engine helper with argv passed through
+                     unchanged, so `check-schema-version tscutd` is still the contract -- only
+                     the script path in front of it moved. */}}
+              /opt/tibco/tsc/scripts/db-helper.bash check-schema-version tscutd
+          {{- /* A writable /tmp, because the Oracle helper reaches for mktemp on every read of
+                 the schema version while this container runs with a read-only root filesystem;
+                 without it the loop dies on the filesystem rather than on the database. Mounted
+                 on both arms: it costs the PostgreSQL path nothing, and gating the mount alone
+                 would leave the two halves of the pod spec disagreeing. The schema-management
+                 Job that runs the same helper has carried this emptyDir from the start. */}}
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+            {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+            {{- include "tibco-cp-base.db.oracleTls.volumeMount" . | nindent 12 }}
+            {{- end }}
       {{- if (include "cp-core-configuration.container-registry.secret" .) }}
       imagePullSecrets:
         - name: {{ include "cp-core-configuration.container-registry.secret" . }}
@@ -271,13 +351,24 @@ spec:
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutuser
         - name: POSTGRES_DATABASE_NAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutdb
+        {{- /* Legacy spelling of DATABASE_PASSWORD below and the same value, so both resolve
+               from the one helper: the secret this service's password lives in, and the key
+               inside it, are both engine-specific and must move together. The variable NAME
+               stays POSTGRES_PASSWORD on either engine -- it is what this service's own
+               configuration reads, not a statement about the database it reads from. */}}
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: tscutd-postgres-credential
-              key: PGPASSWORD
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscutd") | nindent 14 }}
+        {{- /* Legacy spelling of DATABASE_DRIVER below, kept because this service reads
+               only this key today. Both resolve from the same ConfigMap key, so the two can
+               never disagree. On an Oracle install this reads POSTGRES_DATABASE_DRIVER:
+               oracle, which is correct -- the value is passed verbatim to sql.Open. */}}
         - name: POSTGRES_DATABASE_DRIVER
-          value: postgres
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              key: DBDriver
         - name: WRITE_POSTGRES_DATABASE_SSL_MODE
           value: {{ .Values.global.external.db_ssl_mode }}
         - name: WRITE_POSTGRES_DATABASE_SSL_CERT
@@ -294,8 +385,95 @@ spec:
           value: ""
         - name: READ_POSTGRES_DATABASE_SSL_ROOT_CERT
           value: /private/tsc/certificates/{{ .Values.global.tibco.db_ssl_root_cert_filename }}
+          
+          
+        - name: DATABASE_NAME
+          {{- /* On Oracle, DATABASE_NAME is the connection SERVICE name (the last segment of the
+                 go-ora URL), NOT the schema -- the schema owner is carried separately by
+                 DATABASE_ORACLE_SCHEMA below. Point it at the PDB service (ConfigMap DBName, the
+                 same value MASTER_ORACLE_SERVICE and the schema-management Job connect through)
+                 rather than the per-service alias <id>_tscutdb. The alias is not restart-persistent:
+                 after an Oracle stop/start (notably AWS RDS's maintenance reboot) it comes back
+                 DEFINED but STOPPED, and the app then gets ORA-12514 until the schema Job is re-run.
+                 The PDB default service is always open on PDB re-open, and because the app connects
+                 as <id>_tscutuser the schema still resolves to that user's objects. On PostgreSQL
+                 <id>_tscutdb is a real database name, so it is kept there unchanged. See PCP-28546. */}}
+          {{- if eq $engine "oracle" }}
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              key: DBName
+          {{- else }}
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutdb
+          {{- end }}
+        {{- /* In Oracle a schema IS a user, so this must equal the adjacent username.
+               One user per service: the objects are owned by, and read back from, the
+               account the runner creates. There is no separate _tscutdb schema. */}}
+        - name: DATABASE_ORACLE_SCHEMA
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutuser
+        - name: DATABASE_USERNAME
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutuser
+        - name: DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscutd") | nindent 14 }}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              key: DBType
+        - name: DATABASE_DRIVER
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              key: DBDriver
+        - name: DBHOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              {{- if eq .Values.global.tibco.is_replica_region true }}
+              key: MasterWriterHost
+              {{- else }}
+              key: DBHost
+              {{- end }}
+        - name: DBPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              key: DBPort
+        - name: READ_DBHOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              key: LocalReaderHost
+        - name: READ_DBPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-user-subscriptions.consts.cp.db.configuration" . }}
+              key: DBPort
+        - name: WRITE_DATABASE_ENDPOINT_URL
+          value: "$(DBHOST):$(DBPORT)"
+        - name: READ_DATABASE_ENDPOINT_URL
+          value: "$(READ_DBHOST):$(READ_DBPORT)"
+        - name: WRITE_DATABASE_SSL_MODE
+          value: {{ .Values.global.external.db_ssl_mode }}
+        - name: WRITE_DATABASE_SSL_CERT
+          value: ""
+        - name: WRITE_DATABASE_SSL_KEY
+          value: ""
+        - name: WRITE_DATABASE_SSL_ROOT_CERT
+          value: /private/tsc/certificates/{{ .Values.global.tibco.db_ssl_root_cert_filename }}
+        - name: READ_DATABASE_SSL_MODE
+          value: {{ .Values.global.external.db_ssl_mode }}
+        - name: READ_DATABASE_SSL_CERT
+          value: ""
+        - name: READ_DATABASE_SSL_KEY
+          value: ""
+        - name: READ_DATABASE_SSL_ROOT_CERT
+          value: /private/tsc/certificates/{{ .Values.global.tibco.db_ssl_root_cert_filename }}          
         - name: S3_CONFIGURATION_LOCATION
           value: file:///tmp/private/tsc/config/tscorch/tscorch.json
+          
         - name: DISABLE_CONFIGURATION_REFRESH
           value: "false"
         - name: DEPLOYMENT_REGION
@@ -423,6 +601,14 @@ spec:
           configMap:
             name: {{ include "tp-cp-user-subscriptions.consts.appName" . }}-fluentbit-config
 {{- end }}
+        {{- /* Backs the schema-readiness init container's /tmp. Declared outside the logging
+               gate on purpose: that mount is unconditional, so the volume behind it has to
+               exist on every install or the pod spec refers to a volume that is not there. */}}
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
         - name: logs
           emptyDir: {}
 {{- if ne .Values.global.external.db_ssl_mode "disable" }}
@@ -738,71 +924,6 @@ spec:
       allowClientCache: false
       allowXFrameOptions: false
       enableRedirects: false
-  - path: /tsc/public/v1/sharing-orgs
-    internalPath: /v1/sharing-orgs
-    port: 7832
-    protocol: http
-    proxies:
-    - listener: virtual
-      config: secure
-      fqdn: ${ALL_INTERNAL_TENANTS_DNS_DOMAINS}
-      methods:
-      - GET
-      allowClientCache: false
-      allowXFrameOptions: false
-      enableRedirects: false
-  - path: /tsc/public/v2/sharing-orgs
-    internalPath: /v2/sharing-orgs
-    port: 7832
-    protocol: http
-    proxies:
-    - listener: virtual
-      config: secure
-      fqdn: ${ALL_INTERNAL_TENANTS_DNS_DOMAINS}
-      methods:
-      - GET
-      allowClientCache: false
-      allowXFrameOptions: false
-      enableRedirects: false
-  - path: /api/v1/myaccount/tags
-    internalPath: /api/v1/myaccount/tags
-    port: 10833
-    protocol: http
-    proxies:
-      - listener: virtual
-        config: secure
-        fqdn: ${TSC_DNS_DOMAIN}
-        methods:
-          - PUT
-        allowClientCache: false
-        allowXFrameOptions: false
-        enableRedirects: false
-  - path: /api/v1/myaccount/tags/([^/]+)
-    internalPath: /api/v1/myaccount/tags/$1
-    port: 10833
-    protocol: http
-    proxies:
-      - listener: virtual
-        config: secure
-        fqdn: ${TSC_DNS_DOMAIN}
-        methods:
-          - DELETE
-        allowClientCache: false
-        allowXFrameOptions: false
-        enableRedirects: false
-  - path: /tsc/public/v3/sharing-orgs
-    internalPath: /v3/sharing-orgs
-    port: 7832
-    protocol: http
-    proxies:
-      - listener: virtual
-        config: secure
-        fqdn: ${ALL_INTERNAL_TENANTS_DNS_DOMAINS}
-        methods:
-          - GET
-        allowClientCache: false
-        allowXFrameOptions: false
-        enableRedirects: false
 
   - path: /cp-user-sub/v1/maintenance/status
     internalPath: /v1/maintenance/status

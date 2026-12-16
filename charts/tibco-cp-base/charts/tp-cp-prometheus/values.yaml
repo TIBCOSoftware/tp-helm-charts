@@ -247,12 +247,18 @@ server:
 
   ## The URL prefix at which the container can be accessed. Useful in the case the '-web.external-url' includes a slug
   ## so that the various internal URLs are still able to access as they are in the default case.
+  ## When empty (default), Prometheus serves at the root (--web.route-prefix=/) and the TibcoRoute strips
+  ## the external path prefix (taken from baseURL) before forwarding, so probes and the self-scrape stay at the root.
+  ## Set it to serve Prometheus under a prefix instead; the TibcoRoute then forwards that path unchanged.
   ## (Optional)
   prefixURL: ""
 
-  ## External URL which can access prometheus
-  ## Maybe same with Ingress host name
-  baseURL: ""
+  ## External URL under which Prometheus is reachable. Its path component is what Prometheus prepends
+  ## to generated links/redirects (e.g. the landing page redirect), so they keep the reverse-proxy prefix.
+  ## This is a Helm template string rendered via `tpl`: by default it derives
+  ## https://<adminHostPrefix>.<dnsDomain>/admin/prometheus from the CP DNS domain.
+  ## Override with a literal URL (or your own template) to force a specific value.
+  baseURL: 'https://{{ .Values.global.tibco.adminHostPrefix | default "admin" }}.{{ include "tp-cp-prometheus.dns-domain" . }}/admin/prometheus'
 
   ## Additional server container environment variables
   ##
@@ -294,7 +300,7 @@ server:
   configPath: /etc/prometheus-community/prometheus.yml
 
   ### The data directory used by prometheus to set --storage.tsdb.path
-  ### When empty server.persistentVolume.mountPath is used instead
+  ### When empty or server.persistentVolume.enabled is true, server.persistentVolume.mountPath is used instead
   storagePath: /prometheus/
 
   global:
@@ -556,8 +562,17 @@ server:
   # schedulerName:
 
   persistentVolume:
-    ## If true, Prometheus server will create/use a Persistent Volume Claim
-    ## If false, use emptyDir
+    ## If true, the TSDB is stored on a dedicated volume at mountPath instead of the shared control plane PVC.
+    ## The PVC is created from storageClass, or existingClaim is used if set.
+    ## Use ReadWriteOnce block storage; NFS-based storage (EFS, Azure Files) is not supported by Prometheus.
+    ## Set storageClass explicitly, otherwise the cluster default StorageClass is used.
+    ## Existing installs: run "kubectl delete sts prometheus-2 -n <namespace> --cascade=orphan" before the upgrade
+    ## that enables this. Metrics already stored on the shared PVC (hawk/prometheus) are not migrated.
+    ## Example:
+    ##   enabled: true
+    ##   storageClass: gp3
+    ##   size: 20Gi
+    ## and set server.retentionSize to about 80% of size, e.g. 16GB
     ##
     enabled: false
 
@@ -583,8 +598,8 @@ server:
 
     ## Prometheus server data Persistent Volume existing claim name
     ## Requires server.persistentVolume.enabled: true
-    ## If defined, PVC must be created manually before volume will be bound
-    existingClaim: control-plane-pvc
+    ## If defined, PVC must be created manually before volume will be bound. Must not be the shared control plane PVC
+    existingClaim: ""
 
     ## Prometheus server data Persistent Volume mount root path
     ##
@@ -877,10 +892,9 @@ serverFiles:
       - /etc/config/alerts
 
     scrape_configs:
-      - job_name: prometheus
-        static_configs:
-          - targets:
-            - localhost:9090
+      # NOTE: this file (serverFiles.prometheus.yml, mounted at /etc/config) is NOT the loaded
+      # config — the server runs with --config.file=/etc/prometheus-community/prometheus.yml
+      # (the prom-server-conf extraManifest). The Prometheus self-scrape is defined there.
 
       # A scrape configuration for running Prometheus on a Kubernetes cluster.
       # This uses separate scrape configs for cluster components (i.e. API server, node)
@@ -1352,6 +1366,13 @@ extraManifests:
         rule_files:
           - /prometheus/rules/*.yml
         scrape_configs:
+          - job_name: prometheus
+            # metrics_path tracks server.prefixURL: when --web.route-prefix is set, Prometheus
+            # serves its own /metrics under that prefix. Falls back to /metrics when unset.
+            metrics_path: {{ .Values.server.prefixURL }}/metrics
+            static_configs:
+              - targets:
+                - localhost:9090
           - job_name: 'redtailmetrics'
             scrape_interval: 90s
             scrape_timeout: 30s

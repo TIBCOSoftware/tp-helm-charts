@@ -63,6 +63,188 @@ logs:
             {{- end }}
 {{- end }}
 
+{{/*
+Route the logs/audit pipeline to the audit store selected by
+global.external.auditserver.mode (validated in tibco-cp-base's _audit.tpl).
+  es        no change: elasticsearch/audit stays, the config renders byte-identical.
+  quickwit  elasticsearch/audit is removed (it would crash-loop the collector without
+            CP_AUDITSERVER_URL); logs/audit exports to forward/audit-quickwit instead, and
+            a logs/audit-quickwit pipeline applies transform/audit-time and exports to
+            otlp_http/quickwit on Quickwit's OTLP/HTTP ingest (<REST base>/api/v1/otlp/v1/logs).
+            The ES-only transform/es-bodymap is dropped from logs/audit and
+            transform/audit-stamps is added after transform/audit-attrs (see below).
+            count/audit -> metrics/audit is untouched and sees the export time, as in es.
+The target index is the Quickwit OTLP default unless auditserver.quickwit.index is set.
+Any other mode fails the render here, so it can never silently fall back to es (e.g. a
+"dual" accepted upstream but not routed). Mutates the passed config dict in place.
+*/}}
+{{- define "otel-collector.applyAuditStore" -}}
+{{- $audit := dig "external" "auditserver" dict (.Values.global | default dict) -}}
+{{- $mode := $audit.mode | default "es" -}}
+{{- if not (has $mode (list "es" "quickwit")) -}}
+{{- fail (printf "global.external.auditserver.mode=%s is not routed by the otel-collector; use es or quickwit" $mode) -}}
+{{- end -}}
+{{- if eq $mode "quickwit" -}}
+{{- range list "processors" "exporters" "connectors" -}}
+{{- if not (index $.config .) -}}
+{{- $_ := set $.config . dict -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set .config.processors "transform/audit-stamps" (include "otel-collector.auditStamps" . | fromYaml) -}}
+{{- $exporters := .config.exporters -}}
+{{- $_ := unset $exporters "elasticsearch/audit" -}}
+{{- /* Options set under otel-collector.config.exporters["otlp_http/quickwit"] (e.g. tls.ca_file
+     for a private-CA HTTPS Quickwit, sending_queue.queue_size) override these defaults;
+     the endpoint and the index header always follow the auditserver contract. */ -}}
+{{- $qw := dict
+      "sending_queue" (dict "enabled" true)
+      "retry_on_failure" (dict "enabled" true "initial_interval" "5s" "max_interval" "30s" "max_elapsed_time" "300s") -}}
+{{- $qw = mergeOverwrite $qw (deepCopy (index $exporters "otlp_http/quickwit" | default dict)) -}}
+{{- $_ := set $qw "endpoint" "${env:CP_AUDITSERVER_QUICKWIT_URL}/api/v1/otlp" -}}
+{{- $_ := unset $qw "logs_endpoint" -}}{{- /* it would take precedence over endpoint */ -}}
+{{- /* HTTP header names are case-insensitive: drop every spelling of the reserved one. */ -}}
+{{- $headers := dict -}}
+{{- range $k, $v := ($qw.headers | default dict) -}}
+{{- if ne (lower $k) "qw-otel-logs-index" -}}
+{{- $_ := set $headers $k $v -}}
+{{- end -}}
+{{- end -}}
+{{- with dig "quickwit" "index" "" $audit -}}
+{{- $_ := set $headers "qw-otel-logs-index" . -}}
+{{- end -}}
+{{- if $headers -}}
+{{- $_ := set $qw "headers" $headers -}}
+{{- else -}}
+{{- $_ := unset $qw "headers" -}}
+{{- end -}}
+{{- $_ := set $exporters "otlp_http/quickwit" $qw -}}
+{{- with dig "service" "pipelines" "logs/audit" dict .config -}}
+{{- $routed := list -}}
+{{- range without (.exporters | default list) "forward/audit-quickwit" -}}
+{{- $routed = append $routed (ternary "forward/audit-quickwit" . (eq . "elasticsearch/audit")) -}}
+{{- end -}}
+{{- if not (has "forward/audit-quickwit" $routed) -}}
+{{- $routed = prepend $routed "forward/audit-quickwit" -}}
+{{- end -}}
+{{- $_ := set . "exporters" $routed -}}
+{{- $procs := list -}}
+{{- range without (.processors | default list) "transform/es-bodymap" "transform/audit-stamps" -}}
+{{- $procs = append $procs . -}}
+{{- if eq . "transform/audit-attrs" -}}
+{{- $procs = append $procs "transform/audit-stamps" -}}
+{{- end -}}
+{{- end -}}
+{{- /* Fail closed: a processors override without transform/audit-attrs must not
+     silently drop the tenant stamps, so they then run first. */ -}}
+{{- if not (has "transform/audit-stamps" $procs) -}}
+{{- $procs = prepend $procs "transform/audit-stamps" -}}
+{{- end -}}
+{{- $_ := set . "processors" $procs -}}
+{{- /* The Quickwit branch exists only alongside logs/audit (which feeds its forward
+     connector): with logs/audit disabled (config null override), a dangling forward
+     receiver would stop the whole collector from starting. */ -}}
+{{- $_ := set $.config.processors "transform/audit-time" (include "otel-collector.auditTime" $ | fromYaml) -}}
+{{- $_ := set $.config.connectors "forward/audit-quickwit" dict -}}
+{{- $_ := set $.config.service.pipelines "logs/audit-quickwit" (dict
+      "receivers" (list "forward/audit-quickwit")
+      "processors" (list "transform/audit-time")
+      "exporters" (list "otlp_http/quickwit")) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+transform/audit-stamps (quickwit mode only): promote the server-set tenant
+stamps to flat, single-valued log attributes (attributes.stamp_*). Quickwit has no nested
+type, so body.extra_props[{prop_name, prop_value}] is flattened at index time and a
+free-form prop could otherwise satisfy a tenant filter; the otel-logs attributes field is
+json + raw tokenizer, unlike body. Rules:
+  - stamp_* attributes sent by the producer are deleted first, never trusted;
+  - Scope / SubscriptionId / DataPlaneId: exact-case prop_name, scanned at extra_props
+    indices 0..3 only (where o11y's collectExtraProps puts these stamps, ahead of any
+    free-form prop), first match wins; free-form copies of these names are blocked
+    server-side by o11y-service;
+  - trans_status / service_name: the top-level body fields (not access-scope fields);
+  - a missing stamp leaves the attribute ABSENT; a stamp PRESENT with an empty value is
+    written as "__empty__" (ES still counts an empty-valued stamp as present, e.g. for
+    the reader's "no SubscriptionId stamp" rule), so the attribute is never "";
+  - values are LOWERCASED: raw is case-sensitive, ES matches these stamps through a
+    lowercase normalizer, and the reader lowercases its query values, so a negated
+    gate (e.g. Scope != SUB) cannot fail open on a mixed-case stamp.
+The CP audit body fields (o11y ExportToOtel kvlist) get the same treatment as filter fields:
+body.<key> -> attributes.audit_<key> (producer audit_* deleted first, strings only, absent
+stays absent, "" -> "__empty__", lowercased; the body keeps the original case for display).
+trans_ts / create_ts are promoted verbatim (ISO-8601 Z strings, not lowercased) so the
+display/export; the Quickwit record timestamp itself is set from trans_ts by transform/audit-time.
+trans_desp (free text) stays body-only. This is the contract the o11y-service Quickwit reader relies on.
+Narrowing stamps for the viewer's host/capability-scoped views (App Details sends
+AppId, the capability and MCP Hub tabs CapabilityInstanceId / mcp.gatewayId): AppId ->
+stamp_app_id, CapabilityInstanceId -> stamp_capability_instance_id, CapabilityName ->
+stamp_capability_name, mcp.gatewayId -> stamp_mcp_gateway_id. They are NEVER access gates (the
+reader ANDs them beside the access clause), so they follow ES's matching rather than the access
+rules: prop_name compared lowercased (ES .normalize = lowercase normalizer), any of indices
+0..39, first string match wins (ES would also match a later duplicate: fewer rows, never more).
+The window covers o11y's up-to-10 server props plus the MCP Hub audit contract's 24 free-form
+props, which o11y appends in random (Go map) order, so mcp.gatewayId can sit anywhere among them.
+Same never-trust (deleted with ^stamp_), lowercase and "__empty__" rules as above.
+*/}}
+{{- define "otel-collector.auditStamps" -}}
+{{- $auditBodyKeys := list "trans_id" "user_trans_id" "trans_status" "trans_state" "service_name" "trans_source" "trans_destination" "entry_id" "parent_id" -}}
+{{- $auditTimeKeys := list "trans_ts" "create_ts" -}}
+{{- $narrowProps := dict "appid" "app_id" "capabilityinstanceid" "capability_instance_id" "capabilityname" "capability_name" "mcp.gatewayid" "mcp_gateway_id" -}}
+error_mode: ignore
+log_statements:
+  - context: log
+    statements:
+      - delete_matching_keys(attributes, "^stamp_")
+      {{- range list "trans_status" "service_name" }}
+      - set(attributes["stamp_{{ . }}"], body["{{ . }}"]) where IsMap(body) and IsString(body["{{ . }}"])
+      {{- end }}
+      {{- range $i := until 4 }}
+      {{- range $prop, $key := dict "Scope" "scope" "SubscriptionId" "subscription_id" "DataPlaneId" "dataplane_id" }}
+      {{- $ep := printf "body[\"extra_props\"][%d]" $i }}
+      - set(attributes["stamp_{{ $key }}"], {{ $ep }}["prop_value"]) where attributes["stamp_{{ $key }}"] == nil and IsMap(body) and IsList(body["extra_props"]) and Len(body["extra_props"]) > {{ $i }} and IsMap({{ $ep }}) and {{ $ep }}["prop_name"] == "{{ $prop }}" and IsString({{ $ep }}["prop_value"])
+      {{- end }}
+      {{- end }}
+      {{- range $i := until 40 }}
+      {{- range $name, $key := $narrowProps }}
+      {{- $ep := printf "body[\"extra_props\"][%d]" $i }}
+      - set(attributes["stamp_{{ $key }}"], {{ $ep }}["prop_value"]) where attributes["stamp_{{ $key }}"] == nil and IsMap(body) and IsList(body["extra_props"]) and Len(body["extra_props"]) > {{ $i }} and IsMap({{ $ep }}) and IsString({{ $ep }}["prop_name"]) and ConvertCase({{ $ep }}["prop_name"], "lower") == "{{ $name }}" and IsString({{ $ep }}["prop_value"])
+      {{- end }}
+      {{- end }}
+      - delete_matching_keys(attributes, "^audit_")
+      {{- range concat $auditBodyKeys $auditTimeKeys }}
+      - set(attributes["audit_{{ . }}"], body["{{ . }}"]) where IsMap(body) and IsString(body["{{ . }}"])
+      {{- end }}
+      {{- $flat := list }}
+      {{- range concat (list "trans_status" "service_name" "scope" "subscription_id" "dataplane_id") (values $narrowProps | sortAlpha) }}{{ $flat = append $flat (printf "stamp_%s" .) }}{{ end }}
+      {{- range $auditBodyKeys }}{{ $flat = append $flat (printf "audit_%s" .) }}{{ end }}
+      {{- range $flat }}
+      - set(attributes["{{ . }}"], ConvertCase(attributes["{{ . }}"], "lower")) where attributes["{{ . }}"] != nil
+      {{- end }}
+      {{- range $auditTimeKeys }}{{ $flat = append $flat (printf "audit_%s" .) }}{{ end }}
+      {{- range $flat }}
+      - set(attributes["{{ . }}"], "__empty__") where attributes["{{ . }}"] == ""
+      {{- end }}
+{{- end }}
+
+{{/*
+transform/audit-time (quickwit mode, logs/audit-quickwit pipeline ONLY): the
+record timestamp becomes body.trans_ts (o11y tsLayout 2006-01-02T15:04:05.000Z, UTC) so
+Quickwit's timestamp_nanos ranges/sorts on the event, not the export; anything else keeps
+the export time (never dropped, never zeroed). It must NOT run where count/audit sees the
+records: the connector stamps the audit metric points with the record time, and Prometheus
+rejects (HTTP 400, whole batch dropped) samples older than its ingestion window, so a late
+event would lose its count. Hence the forward/audit-quickwit split in applyAuditStore.
+*/}}
+{{- define "otel-collector.auditTime" -}}
+error_mode: ignore
+log_statements:
+  - context: log
+    statements:
+      - set(time, Time(body["trans_ts"], "%Y-%m-%dT%H:%M:%S.%LZ")) where IsMap(body) and IsString(body["trans_ts"]) and IsMatch(body["trans_ts"], "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$")
+{{- end }}
+
 {{- define "otel-collector.baseConfig" -}}
 {{- if .Values.alternateConfig }}
 {{- .Values.alternateConfig | toYaml }}
@@ -87,6 +269,7 @@ logs:
 {{- if .Values.internalTelemetryViaOTLP.logs.enabled }}
 {{- $_ := set $config.service "telemetry" (mustMerge $config.service.telemetry (include "otel-collector.otelsdkotlp.logs" . | fromYaml)) }}
 {{- end }}
+{{- include "otel-collector.applyAuditStore" (dict "Values" .Values "config" $config) }}
 {{- $config | toYaml }}
 {{- end }}
 {{- end }}

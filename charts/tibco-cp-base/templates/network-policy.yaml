@@ -23,6 +23,73 @@ spec:
 
 ---
 
+{{/* PCP-26412 / PCP-27125: only while the tp-cp-o11y quickquery gate is on or a capability is
+listed in metricsProviderCapabilities, "default" is split into an egress-only "default" and this
+ingress half. Pods labelled default-ingress=disable (o11y-service, also while it serves the querynode
+gateway, PCP-28411) are excluded because
+NetworkPolicies are additive; their own chart admits them per port instead.
+Rendered before "default" so an upgrade creates it before "default" drops its ingress rules.
+With both toggles off (the default) "default" keeps its original shape (toggle off == main). */}}
+{{- if eq (include "tibco-cp-base.defaultIngressSplit" .) "true" }}
+kind: NetworkPolicy
+apiVersion: networking.k8s.io/v1
+metadata:
+  name: default-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-base.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+    - key: networking.platform.tibco.com/default-ingress
+      operator: NotIn
+      values:
+      - disable
+  policyTypes:
+  - Ingress
+  ingress:
+  {{- /* Enable ingress from all the pods within all namespaces of same control plane instance id on all ports */}}
+  {{- /* Enable ingress from all the pods in the current namespace to allow pod-to-pod communication on all ports */}}
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          platform.tibco.com/controlplane-instance-id: {{ include "tibco-cp-base.cp-instance-id" . }}
+      podSelector: {}
+  {{- /* Enable ingress from all the pods in a specifically labelled external namespace on all ports */}}
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          networking.platform.tibco.com/non-cp-ns: enable
+      podSelector: {}
+
+---
+
+kind: NetworkPolicy
+apiVersion: networking.k8s.io/v1
+metadata:
+  name: default
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-base.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  {{- /* Enable egress to all the pods within all namespaces of same control plane instance id on all ports */}}
+  {{- /* Enable egress to all the pods in the current namespace to allow pod-to-pod communication on all ports */}}
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          platform.tibco.com/controlplane-instance-id: {{ include "tibco-cp-base.cp-instance-id" . }}
+      podSelector: {}
+  {{- /* Enable egress to all the pods in a specifically labelled external namespace on all ports */}}
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          networking.platform.tibco.com/non-cp-ns: enable
+      podSelector: {}
+{{- else }}
 kind: NetworkPolicy
 apiVersion: networking.k8s.io/v1
 metadata:
@@ -63,6 +130,7 @@ spec:
         matchLabels:
           networking.platform.tibco.com/non-cp-ns: enable
       podSelector: {}
+{{- end }}
 
 ---
 
@@ -246,28 +314,7 @@ spec:
   - Egress
   - Ingress
   egress:
-  - to:
-    - namespaceSelector: {}
-      podSelector:
-        matchLabels:
-          component: kube-apiserver
-    - ipBlock:
-        cidr: {{ include "tibco-cp-base.nodeCIDR" . }}
-    - ipBlock:
-        cidr: {{ include "tibco-cp-base.serviceCIDR" . }}
-    {{- if ne (include "tibco-cp-base.nodeCIDR" . ) (include "tibco-cp-base.podCIDR" . ) }}
-    - ipBlock:
-        cidr: {{ include "tibco-cp-base.podCIDR" . }}
-    {{- end }}
-    {{- if and .Values.global.tibco.networkPolicy.kubeApiServer.CIDR .Values.global.tibco.networkPolicy.kubeApiServer.port }}
-    - ipBlock:
-        cidr: {{ .Values.global.tibco.networkPolicy.kubeApiServer.CIDR }}
-    {{- end }}
-    ports:
-    - protocol: TCP
-      port: 443
-    - protocol: TCP
-      port: {{ .Values.global.tibco.networkPolicy.kubeApiServer.port | default 6443 }}
+  {{- include "tibco-cp-base.kubernetesApiEgress" . | nindent 2 }}
   ingress:
   - from: 
     - namespaceSelector: {}

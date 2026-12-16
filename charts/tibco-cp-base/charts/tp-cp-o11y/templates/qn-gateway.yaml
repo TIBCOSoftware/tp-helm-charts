@@ -1,0 +1,69 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{/*
+PCP-27125 / PCP-28411: the querynode gateway (hybrid strangler router, PCP-27099), served by
+o11y-service itself. o11y-service is the CP's metrics query service, so it also answers querynode's
+API on :9681, in-process (O11Y_QNGW_ENABLED, deployment.yaml); there is no gateway pod of its own.
+tp-cp-core points TP_CP_QUERYNODE_HOST at the Service below, so capabilities (bw/be-webserver) and the
+CP infra services move to o11y-service with no change on their side:
+  - each quickquery is classified by capability (the DSL's table family) and by caller (source pod);
+  - the route table below decides serve (o11y-service's quickquery compiler -> CP Prometheus) or
+    relay (querynode, byte-for-byte); unknown and anything the compiler declines is relayed;
+  - every other path is relayed. DP registration and Prometheus http_sd call querynode directly
+    and never reach the gateway.
+Rendered only while global.tibco.metricsProviderCapabilities is non-empty or global.tibco.metricsProvider=o11y;
+toggle off == main. :9681/:9682 ingress lives in networkpolicy-quickquery.yaml (the o11y-service policy).
+*/}}
+{{- if eq (include "tp-cp-o11y.qnGateway.enabled" .) "true" }}
+{{- $name := include "tp-cp-o11y.qnGateway.appName" . }}
+{{- /* The route table, watched through the API by o11y-service (control-plane-sa already reads
+configmaps and pods in this namespace: no new RBAC). An edit reaches every replica in about a second;
+the optional mount in deployment.yaml is the fallback when the API is unreachable at start. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-routes
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tp-cp-o11y.qnGateway.labels.standard" . | nindent 4 }}
+data:
+  routes.yaml: |
+    {{- include "tp-cp-o11y.qnGateway.routes" . | nindent 4 }}
+---
+{{- /* Same port as querynode (clients hard-code :9681), selecting the o11y-service pods. ClusterIP,
+unlike querynode's headless Service: kube-proxy rewrites only the destination, so the client pod IP
+stays the source, which is what names the caller.
+publishNotReadyAddresses: o11y-service reports ready only after its warmup and the DB check, while
+the gateway listens from process start (before both); without it querynode's address would have no
+endpoints whenever o11y-service warms up or its DB is down. A stopping pod drains the gateway on
+SIGTERM (keep-alives off, then shutdown). */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tp-cp-o11y.qnGateway.labels.standard" . | nindent 4 }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9682"
+    prometheus.io/path: "/metrics"
+spec:
+  type: ClusterIP
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "tp-cp-o11y.shared.labels.selector" . | nindent 4 }}
+  ports:
+    - name: querynode-api
+      port: 9681
+      protocol: TCP
+      targetPort: qngw-api
+    - name: admin
+      port: 9682
+      protocol: TCP
+      targetPort: qngw-admin
+{{- end }}

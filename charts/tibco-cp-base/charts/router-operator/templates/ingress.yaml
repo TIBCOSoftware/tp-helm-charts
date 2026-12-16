@@ -6,6 +6,7 @@
 
 {{ if .Values.ingress.enabled -}}
 {{- $root := . }}
+{{- $priorityKey := "traefik.ingress.kubernetes.io/router.priority" }}
 {{- $ingresses := prepend .Values.ingress.additionalIngresses .Values.ingress }}
 {{- range $ingresses }}
 apiVersion: "networking.k8s.io/v1"
@@ -15,9 +16,17 @@ metadata:
   namespace: {{ $root.Release.Namespace }}
   labels:
     {{- include "router-operator.shared.labels.standard" $root | nindent 4 }}
-  {{- if .annotations }}
+  {{- $annotations := .annotations | default dict }}
+  {{- $priority := "" }}
+  {{- if and $root.Values.ingress.routerPriority (not (hasKey $annotations $priorityKey)) }}
+  {{- $priority = $root.Values.ingress.routerPriority | toString }}
+  {{- end }}
+  {{- if or $annotations $priority }}
   annotations:
-    {{- range $key, $value := .annotations }}
+    {{- with $priority }}
+    {{- printf "%s: %s" $priorityKey (. | quote) | nindent 4 }}
+    {{- end }}
+    {{- range $key, $value := $annotations }}
     {{- printf "%s: %s" $key (tpl $value $ | quote) | nindent 4 }}
     {{- end }}
   {{- end }}

@@ -1077,6 +1077,7 @@ deployDataPlane() {
     elevate_cmd env helm version
 
     echo "[INFO] StorageClass: $(getStorageClassName)"
+    echo "[INFO] NOTE: AWS ALB Ingress Controller is not supported in this script. This script is intended for MicroK8s (bare-metal/on-prem) setups only. ALB is supported exclusively on AWS EKS environments."
     ### interactive prompt to install the specific ingress controller based on INGRESS_CONTROLLER
     selected_ic=$(echo "${INGRESS_CONTROLLER}" | tr '[:upper:]' '[:lower:]')
     case "${selected_ic}" in
@@ -1549,6 +1550,10 @@ installIngressControllerMenu() {
     echo "  2) Traefik Ingress Controller"
     echo "  3) HAProxy Ingress Controller"
     echo "  4) Back"
+    echo ""
+    echo "  [NOTE] AWS ALB (Application Load Balancer) Ingress Controller is NOT supported in this script."
+    echo "         This script is intended for MicroK8s (bare-metal/on-prem) setups only."
+    echo "         ALB is supported exclusively on AWS EKS environments."
     read -r -p "Enter option number: " ic_opt
 
     case $ic_opt in

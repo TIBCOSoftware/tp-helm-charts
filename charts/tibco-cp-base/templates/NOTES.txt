@@ -5,3 +5,27 @@
 */}}
 
 TIBCO Control Plane Base
+{{- $capabilities := include "tibco-cp-base.metricsProviderCapabilities" . | fromJsonArray }}
+{{- $infra := eq (.Values.global.tibco.metricsProvider | default "querynode" | toString | lower) "o11y" }}
+{{- if eq (include "tibco-cp-base.qnGatewayEnabled" .) "true" }}
+{{- $served := list }}
+{{- if $infra }}{{ $served = append $served "the CP infra services (orchestrator, web-server)" }}{{ end }}
+{{- range $capabilities }}{{ $served = append $served . }}{{ end }}
+
+Querynode gateway (PCP-27125 / PCP-23735): o11y-service answers the Hawk metrics queries of {{ join ", " $served }}
+through its querynode gateway (in-process, Service qn-gateway); every other query is relayed to
+querynode. TP_CP_QUERYNODE_HOST now points at qn-gateway.{{ .Release.Namespace }}.svc.cluster.local. If this release turned the gateway on (first opt-in),
+restart the deployments that read the key at start so they pick it up:
+  kubectl -n {{ .Release.Namespace }} rollout restart deploy/tp-cp-orchestrator deploy/tp-cp-web-server \
+    deploy/tp-cp-bw-webserver deploy/tp-cp-be-webserver deploy/tp-cp-msg-webserver
+  (plus tp-cp-bc-webserver / tp-cp-bpm-webserver / tp-cp-sb-webserver; skip any that are not installed.
+  tp-cp-cronjobs does not read the key.)
+{{- if not $infra }}
+Recommended order: move the CP infra services first (global.tibco.metricsProvider=o11y); until then
+their metrics queries are relayed through the gateway to querynode (one extra hop).
+{{- end }}
+Triage: tp-cp-o11y.qnGateway.routes="default: relay" sends everything back to querynode within
+seconds, with no restart. Rollback: set global.tibco.metricsProvider=querynode and
+global.tibco.metricsProviderCapabilities back to [] and restart the same deployments at once (until
+they restart they call qn-gateway, whose Service is then gone).
+{{- end }}

@@ -45,7 +45,7 @@ hpa:
 
 image:
   name: infra-hybrid-proxy
-  tag: 201-distroless
+  tag: 212-distroless
   pullPolicy: IfNotPresent
 
 ports:
@@ -117,6 +117,16 @@ ingress:
   #   - secretName: hybrid-proxy-tls
   #     hosts:
   #       - hybrid-proxy.example.com
+  # AWS ALB example (when ingressClassName is "alb"):
+  # ingressClassName: alb
+  # annotations:
+  #   alb.ingress.kubernetes.io/scheme: internet-facing
+  #   alb.ingress.kubernetes.io/target-type: ip
+  #   alb.ingress.kubernetes.io/backend-protocol: HTTP
+  #   alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+  #   alb.ingress.kubernetes.io/ssl-redirect: "443"
+  #   alb.ingress.kubernetes.io/certificate-arn: <ACM-certificate-ARN>
+  #   alb.ingress.kubernetes.io/group.name: cp-alb-group
 
   # Additional ingresses - only created if ingress.enabled is true
   # Useful for when differently annotated ingress services are required
@@ -161,6 +171,89 @@ gatewayRoute:
 #     backendRefs:
 #     - name: hybrid-proxy
 #       port: 105
+
+  # filters applied to the primary HTTPRoute rules. These are appended to any
+  # controllerName-based default filters: when controllerName is netscalercpx the
+  # default X-Forwarded-Proto/Port RequestHeaderModifier is emitted first, followed
+  # by the filters below. See the Gateway API HTTPRouteFilter spec.
+  #
+  # IMPORTANT (controllerName: netscalercpx): Gateway API v1 allows at most one
+  # RequestHeaderModifier filter per rule. If you supply your OWN RequestHeaderModifier
+  # below, the injected X-Forwarded-Proto/Port default is skipped (to keep the rule
+  # valid), so you MUST set those headers yourself - do not miss them:
+  #   - type: RequestHeaderModifier
+  #     requestHeaderModifier:
+  #       add:
+  #       - name: X-Forwarded-Proto
+  #         value: https
+  #       - name: X-Forwarded-Port
+  #         value: "443"
+  # If you do NOT supply a RequestHeaderModifier, no change is required - the default
+  # is injected for you.
+  filters: []
+  # - type: URLRewrite
+  #   urlRewrite:
+  #     hostname: hybrid-proxy.public.example.com
+  # - type: RequestHeaderModifier
+  #   requestHeaderModifier:
+  #     set:
+  #     - name: X-Forwarded-Proto
+  #       value: https
+  #     - name: X-Forwarded-Port
+  #       value: "443"
+
+  # Additional HTTPRoutes - only created when gatewayRoute.enabled is true.
+  # Useful for routing different hostnames with their own filters (e.g. per-subscription rewrites).
+  # Each additional route needs key "name" set to something unique.
+  #
+  # Two ways to define the route's rules:
+  #   1. Shorthand (below): a single path-prefix rule to the hybrid-proxy service, with optional
+  #      per-route filters (plus the controllerName default filters). Fields: path, pathType,
+  #      port, filters. The same netscalercpx RequestHeaderModifier rule described under
+  #      "filters" above applies to these per-route filters.
+  #   2. Full control: set "rules" to a verbatim Gateway API HTTPRoute rules list. When present,
+  #      it is rendered as-is (supports multiple rules, any match type, arbitrary backendRefs,
+  #      per-backend filters, timeouts, etc.) and the shorthand fields are ignored.
+  additionalHttpRoutes: []
+  # - name: hybrid-proxy-sub                 # shorthand form
+  #   # annotations: {}
+  #   parentRefs:
+  #     - name: gateway
+  #       namespace: <gateway-namespace>
+  #   hostnames:
+  #     - sub-tunnel.private.example.com
+  #   # path: /
+  #   # pathType: PathPrefix
+  #   # port: 105
+  #   filters:
+  #     - type: URLRewrite
+  #       urlRewrite:
+  #         hostname: sub-tunnel.public.example.com
+  #     - type: RequestHeaderModifier
+  #       requestHeaderModifier:
+  #         set:
+  #         - name: X-Forwarded-Proto
+  #           value: https
+  #         - name: X-Forwarded-Port
+  #           value: "443"
+  # - name: hybrid-proxy-custom              # full-control form (verbatim rules)
+  #   parentRefs:
+  #     - name: gateway
+  #       namespace: <gateway-namespace>
+  #   hostnames:
+  #     - custom-tunnel.private.example.com
+  #   rules:
+  #     - matches:
+  #         - path:
+  #             type: PathPrefix
+  #             value: /infra/tunnel
+  #       filters:
+  #         - type: URLRewrite
+  #           urlRewrite:
+  #             hostname: custom-tunnel.public.example.com
+  #       backendRefs:
+  #         - name: some-other-service
+  #           port: 8080
 
 # no of replicas
 # replicaCount: "1"  # Commented out - HPA manages replicas dynamically

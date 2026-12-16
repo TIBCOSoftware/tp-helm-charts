@@ -4,5 +4,5 @@
   in the license file that is distributed with this file.
 */}}
 
-{{- define "cronjobs.generated.buildNumber" }}1266{{end -}}
-{{- define "cronjobs.generated.buildTimestamp" }}07-17-26_08.44.00_PM{{end -}}
+{{- define "cronjobs.generated.buildNumber" }}1363{{end -}}
+{{- define "cronjobs.generated.buildTimestamp" }}11-30-26_07.23.00_AM{{end -}}

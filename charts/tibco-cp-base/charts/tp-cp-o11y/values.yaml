@@ -59,6 +59,65 @@ service:
   port: 7820
   targetPort: 7820
 
+# PCP-26412: querynode-compatible Hawk quickquery / PromQL endpoint (PCP-26408).
+# Served on a dedicated internal-only port, never on TibcoRoute/ingress.
+hawkQuickQuery:
+  # Server-side feature gate (HAWK_QUICKQUERY_GATE): "on" | "off".
+  # "off" (default) renders nothing for the quickquery feature: no port, no env, no NetworkPolicy,
+  # and tibco-cp-base keeps its namespace-wide "default" policy unchanged (toggle off == main).
+  # "on" renders the port, the env and the NetworkPolicy below together, so 7821 never exists
+  # without its policy. RELEASE BLOCKER: verify first that the cluster CNI enforces NetworkPolicy
+  # (runbook step 1).
+  gate: "off"
+  networkPolicy:
+    # Only evaluated while the gate is on, and it must stay true: the chart refuses to render
+    # gate "on" without it (the policy is the port's only trust boundary until PCP-26427).
+    enabled: true
+    # NOTE: while the gate is on, the o11y-service pod is ingress-isolated even when
+    # global.tibco.createNetworkPolicy=false: only service.targetPort, otherPorts and the
+    # quickquery port are reachable. Add any extra pod port (e.g. a mesh sidecar) here.
+    # Pod ports besides service.targetPort (the server, also behind Service port 9820),
+    # admitted from the same sources as before.
+    otherPorts:
+      - 8000  # o11y-mcp-server sidecar
+      - 2020  # fluentbit
+    # app.kubernetes.io/name of the CP pods allowed to call the quickquery port.
+    clients:
+      - tp-cp-bw-webserver
+      - tp-cp-be-webserver
+      - tp-cp-orchestrator
+      - tp-cp-web-server
+
+# PCP-27125 / PCP-28411: querynode gateway, served in-process by o11y-service (O11Y_QNGW_ENABLED): no pod of
+# its own. Rendered only while global.tibco.metricsProviderCapabilities is non-empty or
+# global.tibco.metricsProvider=o11y (PCP-23735: then the CP infra services are served too; set both in
+# tibco-cp-base); nothing here changes the default render. It takes over TP_CP_QUERYNODE_HOST, serves the
+# listed capabilities from o11y-service and relays everything else to querynode unchanged. Capacity and
+# availability are o11y-service's own (replicaCount / autoscaling above): size it for the query load first.
+qnGateway:
+  # Advanced: a complete route table (routes.yaml, as a string) that replaces the one rendered from
+  # metricsProviderCapabilities, e.g. a per-caller canary, or "default: relay" to send everything
+  # back to querynode in seconds (triage) without removing the gateway. First match wins; unmatched
+  # -> "default". Not validated against the capability list: it can serve what the list refuses.
+  routes: ""
+  networkPolicy:
+    # app.kubernetes.io/name of the pods allowed to call :9681, same namespace only: every reader of
+    # TP_CP_QUERYNODE_HOST, so no caller that reaches querynode today loses it once the key moves.
+    # Non-opted capabilities and the CP infra services (while metricsProvider=querynode) are relayed.
+    clients:
+      - tp-cp-bw-webserver
+      - tp-cp-be-webserver
+      - tp-cp-web-server
+      - tp-cp-orchestrator
+      - msg-webserver
+      - tp-cp-bc-webserver
+      - tp-cp-bpm-webserver
+      - tp-cp-sb-webserver
+    # app.kubernetes.io/name of the pods allowed to call the admin port :9682 (/metrics, /routes,
+    # /readyz, /healthz; no auth), same namespace only. Operators use kubectl port-forward.
+    adminClients:
+      - tp-cp-prometheus
+
 probes:
   liveness:
     initialDelaySeconds: 15
@@ -79,7 +138,7 @@ probes:
 image:
   name: "o11y-service"
   pullPolicy: IfNotPresent
-  tag: 7296
+  tag: 10121
 
 tibcoRouter:
   path: /o11y
@@ -107,7 +166,7 @@ o11yservice:
 
 capabilities:
   o11y:
-    # Single o11y recipe (PCP-14995): base recipe.yaml is the full/ES variant;
+    # Single o11y recipe: base recipe.yaml is the full/ES variant;
     # customization.yaml overlays the default (non-resourced) profile.
     # if set to true then existing recipe will be overwritten by latest recipe.
     overwriteRecipe: "false"
@@ -119,14 +178,14 @@ capabilities:
     releaseNotes: "Enhancements, Bug fixes, etc."
     # helm chart and image version for o11y service, default helm chart version is latest
     o11yservice:
-      version: "1.22.29"
+      version: "1.23.33"
     # helm chart and image version for opentelemetry collector, default helm chart version is latest
     opentelemetryCollector:
-      version: "0.156.5"
+      version: "0.156.10"
     # helm chart and image version for jaeger, default helm chart version is latest
     jaeger:
       version: "4.8.5"
-    # PCP-23522: disk-buffered OTLP push for the otel-userapp-metrics collector.
+    # Disk-buffered OTLP push for the otel-userapp-metrics collector.
     # Default ON for this feature branch (GCP deployment testing) — the collector gains a
     # file_storage-backed persistent sending_queue on an OTLP push exporter (otlphttp/cp-metrics)
     # so CP-System metrics are PUSHED instead of pull-scraped (:4320), removing the
@@ -186,7 +245,7 @@ o11ymcpserver:
   enabled: false
   image:
     name: cp-o11y-mcp-server
-    tag: "847"
+    tag: "869"
   resources:
     requests:
       cpu: 100m
@@ -200,6 +259,39 @@ audittrail:
   # - This allows Audit Trail functionality to be disabled when otel-service on CP is enabled
   # - By default, Audit Trail is enabled
   enabled: true
+
+# Optional o11y-service features. The Real Time Logs viewer and dashboard sharing are ON by
+# default; the audit routes are OFF. Each value is passed to the o11y-service container as an
+# environment variable and is read once at start-up, so changing it restarts the o11y-service pod.
+features:
+  # Which viewer the "Real Time Logs" tab of an application opens (env O11Y_LOG_VIEWER_REALTIME).
+  #   universal - the log viewer, started in Live mode (default). This also enables the pod-logs
+  #               API of the o11y service.
+  #   legacy    - the application real-time log widget. The pod-logs API is unavailable (404).
+  logViewerRealtime: universal
+  # Dashboard sharing (env O11Y_FEATURE_DASHBOARD_SHARING): share a dashboard as a template with the
+  # other users of the subscription (default true). Set it to false to hide the sharing options in
+  # the UI; the shared-dashboard API is then unavailable (404).
+  dashboardSharing: true
+  # The audit routes below are closed by default (404). Turn one on only for a caller that still needs it.
+  # Raw query-DSL search of the audit store, POST /v1/auditsafe/logs (env O11Y_FEATURE_AUDIT_RAW_QUERY).
+  # The log viewer does not use it. POST /v1/transactions/logs is not affected.
+  auditRawQuery: false
+  # Structured AuditsafeLog search without a token check, POST /v1/auditsafe/ext/logs
+  # (env O11Y_FEATURE_AUDIT_EXT_QUERY). No platform component calls it.
+  auditExtQuery: false
+  # Update or delete of an audit record already written, PUT and DELETE /v1/alerts/:alertId
+  # (env O11Y_FEATURE_AUDIT_RECORD_UPDATE). When false, audit records can only be appended.
+  auditRecordUpdate: false
+  # Hawk rules prototype (env O11Y_FEATURE_HAWK_RULES): the BW5 Hawk rule builder offered by the CP
+  # Configure Alert wizard. When false (default), its API and the wizard contribution are unavailable (404).
+  hawkRulesPrototype: false
+  # Hawk alert events prototype (env O11Y_FEATURE_HAWK_ALERT_EVENT): a data plane relays Hawk alerts into the
+  # CP alert pipeline. When false (default), the relay endpoint is unavailable (404).
+  hawkAlertEventPrototype: false
+  # Hawk alert acknowledge (env O11Y_FEATURE_HAWK_ALERT_ACK): with the alert events prototype on, acknowledge a
+  # dispatched Hawk alert on the data plane when the rule opted in. When false (default), no acknowledgement is sent.
+  hawkAlertAck: false
 
 checkPermissionEngine:
   resources:

@@ -58,6 +58,11 @@ idm:
     windowSeconds: 10        # IDENTITY_MANAGEMENT_RATE_LIMIT_WINDOW_SECONDS — sliding window length
     evictionTtlSeconds: 60   # IDENTITY_MANAGEMENT_RATE_LIMIT_EVICTION_TTL_SECONDS — idle entry TTL
     maxEntries: 100000       # IDENTITY_MANAGEMENT_RATE_LIMIT_MAX_ENTRIES — max tracked keys
+    # PCP-28374: POST /v1/sa-authorize (Service Account token mint) requests allowed per minute per
+    # Service Account (hprfx + guid + gsbc), per IdM pod; over the limit answers 429 with Retry-After: 60.
+    # Sized for 3 Orchestrator pods x 3 attempts = 9. 0 switches it off. Independent of `enabled` above.
+    # Ignored by IdM images that predate PCP-28374, so it is safe to roll out ahead of the image.
+    saAuthorizeMaxRequestsPerMinPerSa: 10   # IDENTITY_MANAGEMENT_SA_AUTHORIZE_RATE_LIMIT_MAX_REQUESTS_PER_MIN_PER_SA
   # External-IdP CORS origin cache TTL (PCP-21074). Bounds how long a deleted external
   # IdP's origin stays CORS-allowed. Defaults mirror identity-management.conf bundled in
   # the core-identity-management image (Java, PCP-21070) and the Go IdM (PCP-20829).
@@ -67,6 +72,11 @@ idm:
     # a bare number is rejected and falls back to 12h. "0" (or a negative value) disables the
     # TTL, leaving refresh-on-miss only — a deleted IdP's origin then stays allowed indefinitely.
     idpRefreshInterval: "12h"
+  # JVM options for the idm container, rendered as JAVA_TOOL_OPTIONS.
+  # Default value is -XX:+HeapDumpOnOutOfMemoryError
+  # JAVA_TOOL_OPTIONS applies to every JVM started in the container. Remove any value set by hand
+  # (kubectl set env) before setting this one.
+  javaOptions: "-XX:+HeapDumpOnOutOfMemoryError"
 fluentbit:
   resources:
     requests:

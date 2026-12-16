@@ -3,6 +3,7 @@
   This file is subject to the license terms contained
   in the license file that is distributed with this file.
 */}}
+{{- $engine := include "tibco-cp-base.db.engine" . }}
 
 {{/* Cleanup resources - needed for both DB cleanup and self-signed cert cleanup jobs */}}
 {{- if or (and .Values.global.tibco.manageDbSchema (eq .Values.global.tibco.is_replica_region false)) (eq .Values.global.tibco.self_hosted_deployment true) }}
@@ -295,12 +296,38 @@ spec:
         env:
         - name: DB_PREFIX
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+        {{- /* db-helper.bash selects the engine helper from DB_TYPE at RUN time, and defaults to
+               postgres when it is unset or empty -- which on an Oracle uninstall would run psql
+               against the TNS listener. Unlike the schema-management Job this is a RENDERED
+               LITERAL rather than a read of the DBType ConfigMap key: provider-cp-database-config
+               carries no hook annotation, so Helm deletes it with the rest of the release BEFORE
+               post-delete hooks run. A configMapKeyRef here would be a CreateContainerConfigError
+               that backoffLimit: 0 above can never retry past, and the uninstall would wait on a
+               hook Job that can never start. The literal comes from the same key, resolved at
+               render time while the ConfigMap still existed. */}}
+        - name: DB_TYPE
+          value: {{ $engine | quote }}
+        {{- /* MASTER_ORACLE_SERVICE: the listener only answers for the per-service alias after the schema Job registers it. See global.external.db_name. */}}
+        {{- if eq $engine "oracle" }}
+        - name: ORACLE_HOST
+          value: {{ .Values.global.external.db_host }}
+        - name: ORACLE_PORT
+          value: {{ .Values.global.external.db_port | quote }}
+        - name: MASTER_ORACLE_SERVICE
+          value: {{ .Values.global.external.db_name }}
+        {{- /* Emitted only when explicitly set; the runner applies the same default itself. */}}
+        {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+        - name: ORACLE_SERVICE_ALIAS_MODE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- else }}
         - name: PGHOST
           value: {{ .Values.global.external.db_host }}
         - name: PGPORT
           value: {{ .Values.global.external.db_port | quote }}
         - name: MASTER_PGDATABASE
           value: {{ .Values.global.external.db_name }}
+        {{- end }}
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
@@ -309,8 +336,26 @@ spec:
           value: {{ .Values.global.tibco.region }}
         - name: DELETE_DB_ON_UNINSTALL
           value: {{ .Values.global.cp.deleteDBOnUninstall | quote }}
+        {{- /* Each helper reads its OWN variable, so emit exactly one of them: oracle-helper.bash
+               deliberately drops the PSQL_SCRIPTS_LOCATION fallback, because on an Oracle install
+               that variable points at the Postgres tree.
+               ORACLE_SCRIPTS_LOCATION is MANDATORY on this Job, not optional the way the runner's
+               other defaults are. The delete verb sets up the Oracle environment before tearing
+               it down, and that defaults the scripts location to ${VOLUME_LOCATION}/oracle/... with
+               VOLUME_LOCATION falling back to $(pwd). This pod sets TSC_VOLUME_LOCATION and mounts
+               no volume, so the default resolves to a directory that does not exist and the helper
+               hard-errors before it deletes anything.
+               Spell both paths out in full rather than interpolating the engine into one: the
+               migration corpus invariants pair a chart to its version-map by grepping the raw
+               template for a literal /opt/tibco/tsc/scripts/(postgres|oracle)/<group>, and an
+               interpolated path matches nothing. */}}
+        {{- if eq $engine "oracle" }}
+        - name: ORACLE_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/oracle/tibco-cp-base
+        {{- else }}
         - name: PSQL_SCRIPTS_LOCATION
           value: /opt/tibco/tsc/scripts/postgres/tibco-cp-base
+        {{- end }}
         - name: BASE_SCRIPTS_LOCATION
           value: /opt/tibco/base/scripts
         - name: TSC_CONFIG_LOCATION
@@ -319,12 +364,37 @@ spec:
           value: /opt/tibco/tsc/certificates
         - name: TSC_VOLUME_LOCATION
           value: /private/tsc
+{{- /* The administrative credential, in the same two shapes as before -- inline when the values
+       file carries both, otherwise a reference to the credential Secret -- crossed with the
+       engine, because only the env NAME differs. The Secret keys stay USERNAME and PASSWORD on
+       both arms: they are engine-neutral and name the admin account either helper connects as.
+       oracle-helper.bash reads none of the MASTER_PG* spellings and aborts in its own preflight
+       without these, so a PG* name surviving on the Oracle arm is a Job that cannot authenticate. */}}
 {{- if and (and .Values.global.external.db_password .Values.global.external.db_username ) .Values.global.external.db_secret_name }}
+{{- if eq $engine "oracle" }}
+        - name: MASTER_ORACLE_USER
+          value: {{ .Values.global.external.db_username | quote }}
+        - name: MASTER_ORACLE_PASSWORD
+          value: {{ .Values.global.external.db_password | quote }}
+{{- else }}
         - name: MASTER_PGUSER
           value: {{ .Values.global.external.db_username | quote }}
         - name: MASTER_PGPASSWORD
           value: {{ .Values.global.external.db_password | quote }}
+{{- end }}
 {{- else if .Values.global.external.db_secret_name }}
+{{- if eq $engine "oracle" }}
+        - name: MASTER_ORACLE_USER
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.global.external.db_secret_name }}
+              key: USERNAME
+        - name: MASTER_ORACLE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.global.external.db_secret_name }}
+              key: PASSWORD
+{{- else }}
         - name: MASTER_PGUSER
           valueFrom:
             secretKeyRef:
@@ -336,9 +406,42 @@ spec:
               name: {{ .Values.global.external.db_secret_name }}
               key: PASSWORD
 {{- end }}
+{{- end }}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.env" . | nindent 8 }}
+        {{- end }}
         command: [ "/bin/bash", "-c" ]
+        {{- /* One line on both arms. db-helper.bash reads DB_TYPE (rendered above) and execs the
+               engine helper with argv unchanged, so `delete` is still the verb and the argument
+               shape is unchanged -- only the script path in front of it moved. The router
+               normalises no ENVIRONMENT, which is why the env block above still emits one
+               spelling per arm. */}}
         args:
-        - "/opt/tibco/tsc/scripts/postgres-helper.bash delete"
+        - "/opt/tibco/tsc/scripts/db-helper.bash delete"
+        {{- /* A writable /tmp, on both arms. This container runs with a read-only root
+               filesystem and mounts nothing else, and on the Oracle arm db-helper.bash execs
+               oracle-helper.bash, which calls mktemp with no fallback before it touches the
+               database -- so without this the delete verb dies on the filesystem rather than
+               on anything it was asked to tear down. Not gated on the engine: a mount gated
+               one way and a volume gated the other is an invalid pod spec, and backoffLimit: 0
+               above gives this Job exactly one attempt, after which helm uninstall waits on a
+               hook that can never succeed. The schema-management Job carries the same emptyDir
+               for the same reason. */}}
+        volumeMounts:
+        - name: tmp-volume
+          mountPath: /tmp
+        {{- /* Oracle verify-full only: the CA the TCPS connection is verified against. The Secret
+               is the operator's, not the release's, so the uninstall does not remove it first --
+               but if it has been deleted by hand this pod cannot start, and the hook waits. */}}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volumeMount" . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
 
 {{- end }}
 {{- end }}

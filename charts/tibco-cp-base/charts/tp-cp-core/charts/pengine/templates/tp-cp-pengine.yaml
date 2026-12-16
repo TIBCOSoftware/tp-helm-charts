@@ -3,6 +3,7 @@
   This file is subject to the license terms contained
   in the license file that is distributed with this file.
 */}}
+{{- $engine := include "tibco-cp-base.db.engine" . }}
 
 ---
 apiVersion: v1
@@ -114,6 +115,42 @@ spec:
           env:
             - name: DB_PREFIX
               value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+            {{- /* db-helper.bash picks the engine helper from DB_TYPE at RUN time, so it has to
+                   be projected on BOTH arms -- the router defaults to postgres when unset or
+                   empty, which on an Oracle install would run psql at the TNS listener. Read from
+                   the ConfigMap rather than rendered from $engine so the helper this container
+                   runs and the engine the application was told about cannot disagree. */}}
+            - name: DB_TYPE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-pengine.consts.cp-db-configuration" . }}
+                  key: DBType
+            {{- if eq $engine "oracle" }}
+            - name: ORACLE_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-pengine.consts.cp-db-configuration" . }}
+                  {{- if eq .Values.global.tibco.is_replica_region true }}
+                  key: MasterWriterHost
+                  {{- else }}
+                  key: DBHost
+                  {{- end }}
+            - name: ORACLE_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-pengine.consts.cp-db-configuration" . }}
+                  key: DBPort
+            {{- /* MASTER_ORACLE_SERVICE: the listener only answers for the per-service alias after the schema Job registers it. See global.external.db_name. */}}
+            - name: MASTER_ORACLE_SERVICE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-cp-pengine.consts.cp-db-configuration" . }}
+                  key: DBName
+            {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+            - name: ORACLE_SERVICE_ALIAS_MODE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- else }}
             - name: PGHOST
               valueFrom:
                 configMapKeyRef:
@@ -128,16 +165,33 @@ spec:
                 configMapKeyRef:
                   name: {{include "tp-cp-pengine.consts.cp-db-configuration" . }}
                   key: DBPort
-            - name: PGPASSWORD
+            {{- end }}
+            - name: {{ if eq $engine "oracle" }}ORACLE_PASSWORD{{ else }}PGPASSWORD{{ end }}
               valueFrom:
                 secretKeyRef:
-                  name: pengine-postgres-credential
-                  key: PGPASSWORD
+                  {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "pengine") | nindent 18 }}
+            {{- /* Oracle verify-full only, paired with the oracle-db-ca mount below. */}}
+            {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+            {{- include "tibco-cp-base.db.oracleTls.env" . | nindent 12 }}
+            {{- end }}
           command:
             - "/bin/bash"
             - "-c"
             - |
-              /opt/tibco/tsc/scripts/postgres-helper.bash check-schema-version pengine
+              /opt/tibco/tsc/scripts/db-helper.bash check-schema-version pengine
+          {{- /* A writable /tmp. The Oracle runner reached through db-helper.bash calls
+                 mktemp with no fallback -- for the stderr file of every check-schema-version
+                 attempt and again for the SQL*Plus wrapper -- while this container runs with
+                 a read-only root filesystem, so without this it dies on a filesystem error
+                 before it ever reaches the database. Mounted on both arms: the emptyDir costs
+                 nothing on PostgreSQL, where the helper shells psql and writes no temp file,
+                 and a mount gated apart from its volume is an invalid pod spec. */}}
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+            {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+            {{- include "tibco-cp-base.db.oracleTls.volumeMount" . | nindent 12 }}
+            {{- end }}
       {{- if (include "cp-core-configuration.container-registry.secret" .) }}
       imagePullSecrets:
         - name: {{ include "cp-core-configuration.container-registry.secret" . }}
@@ -244,10 +298,33 @@ spec:
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: pengine-postgres-credential
-              key: PGPASSWORD
-        - name: POSTGRES_DATABASE_DRIVER
-          value: postgres
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "pengine") | nindent 14 }}
+        {{- /* DB_TYPE selects the policy-store backend INSIDE pengine (PCP-22530). Until this
+               existed the application container got postgres-only env, so on an Oracle install
+               pengine spoke the PostgreSQL wire protocol to the TNS listener, which drops the
+               startup packet -- surfacing only as "pgadapter.NewAdapter: EOF".
+               Read from the ConfigMap rather than rendered from $engine, for the same reason
+               the init container does: the engine the application connects with and the engine
+               the schema tooling ran against must come from one source and cannot disagree. */}}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-pengine.consts.cp-db-configuration" . }}
+              key: DBType
+        {{- if eq $engine "oracle" }}
+        {{- /* The one Oracle coordinate pengine cannot derive from the generic contract below.
+               POSTGRES_ENDPOINT_URL already resolves to the Oracle listener, and the user and
+               password are the same values, so pengine falls back to those. DBName here is the
+               PDB/service name (e.g. FREEPDB1), whereas POSTGRES_DATABASE_NAME is the
+               per-service SCHEMA (<cpInstanceId>_penginedb) -- they are not interchangeable. */}}
+        - name: ORACLE_SERVICE_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-pengine.consts.cp-db-configuration" . }}
+              key: DBName
+        {{- end }}
+        {{- /* POSTGRES_DATABASE_DRIVER removed: pengine declared the variable but never read it,
+               and PCP-22530 deletes the declaration. DB_TYPE above is the real selector. */}}
         - name: POSTGRES_ENDPOINT_URL
           value: "$(PGHOST):$(PGPORT)"
         - name: POSTGRES_DATABASE_SSL_ROOT_CERT_FILE_LOCATION
@@ -390,6 +467,15 @@ spec:
             mountPath: /fluent-bit/etc/
 {{- end }}
       volumes:
+        {{- /* Backs the writable /tmp the schema-version init container needs for the
+               Oracle runner. Declared ahead of every gate below, because that mount is
+               unconditional and a volume that came and went with logging would leave the
+               pod unschedulable whenever logging is off. */}}
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
 {{- if (include "cp-core-configuration.enableLogging" .)}}
         - name: db
           emptyDir: {}

@@ -3,6 +3,7 @@
   This file is subject to the license terms contained
   in the license file that is distributed with this file.
 */}}
+{{- $engine := include "tibco-cp-base.db.engine" . }}
 
 ---
 apiVersion: v1
@@ -117,6 +118,44 @@ spec:
         env:
           - name: DB_PREFIX
             value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+          {{- /* db-helper.bash picks the engine helper from DB_TYPE at RUN time, so this is
+                 projected on BOTH arms -- the router defaults to postgres when it is unset or
+                 empty, which on an Oracle install would run psql against the TNS listener. It
+                 comes from the ConfigMap rather than from $engine so that the helper this init
+                 container runs and the engine the application beside it was told about cannot
+                 disagree: both read the same DBType key. */}}
+          - name: DB_TYPE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-identity-management.consts.cp-db-configuration" . }}
+                key: DBType
+          {{- /* MASTER_ORACLE_SERVICE: the listener only answers for the per-service alias after the schema Job registers it. See global.external.db_name. */}}
+          {{- if eq $engine "oracle" }}
+          - name: ORACLE_HOST
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-identity-management.consts.cp-db-configuration" . }}
+                key: DBHost
+          - name: ORACLE_PORT
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-identity-management.consts.cp-db-configuration" . }}
+                key: DBPort
+          - name: MASTER_ORACLE_SERVICE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-identity-management.consts.cp-db-configuration" . }}
+                key: DBName
+          {{- /* Emitted only when explicitly set; the runner applies the same default itself. */}}
+          {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+          - name: ORACLE_SERVICE_ALIAS_MODE
+            value: {{ . | quote }}
+          {{- end }}
+          - name: ORACLE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "idm") | nindent 16 }}
+          {{- else }}
           - name: PGHOST
             valueFrom:
               configMapKeyRef:
@@ -130,16 +169,51 @@ spec:
           - name: PGPASSWORD
             valueFrom:
               secretKeyRef:
-                name: idm-postgres-credential
-                key: PGPASSWORD
+                {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "idm") | nindent 16 }}
+          {{- end }}
+          {{- /* Oracle verify-full only, paired with the oracle-db-ca mount below. */}}
+          {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+          {{- include "tibco-cp-base.db.oracleTls.env" . | nindent 10 }}
+          {{- end }}
         command:
           - "/bin/bash"
           - "-c"
           - |
-            /opt/tibco/tsc/scripts/postgres-helper.bash check-schema-version idm
-      {{- if (include "cp-core-configuration.container-registry.secret" .) }}
+            {{- /* One line on both arms. db-helper.bash reads DB_TYPE (projected above from the
+                   ConfigMap) and execs the engine helper with argv unchanged, so the verb and
+                   argument shape are still the contract both helpers are written against --
+                   `check-schema-version idm` is unchanged, only the script path in front of it
+                   moved. Spelled out in full rather than interpolating the engine into the
+                   path, the same way the scripts locations are. */}}
+            /opt/tibco/tsc/scripts/db-helper.bash check-schema-version idm
+        {{- /* A writable /tmp. The Oracle runner reached through db-helper.bash calls mktemp with
+               no fallback -- for the stderr file of every one of the 60 check-schema-version
+               attempts, and again for the SQL*Plus wrapper -- while this container runs with a
+               read-only root filesystem, so without this the init container dies on a filesystem
+               error before it ever talks to the database. Mounted on both arms: the emptyDir
+               costs nothing on PostgreSQL, where the helper shells psql and writes no temp file,
+               and a mount gated apart from its volume is an invalid pod spec. The same pairing
+               is what lets the schema-management Job run this runner today. */}}
+        volumeMounts:
+          - name: tmp-volume
+            mountPath: /tmp
+          {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+          {{- include "tibco-cp-base.db.oracleTls.volumeMount" . | nindent 10 }}
+          {{- end }}
+      {{- /* The JDBC driver image may live in a registry the CP pull secret cannot read
+             (global.tibco.jdbcDriver.image.pullSecret); its secret is appended to the CP one. */}}
+      {{- $driverPullSecret := "" }}
+      {{- if and (eq $engine "oracle") (eq (include "tp-identity-management.jdbcDriver.source" .) "image") }}
+      {{- $driverPullSecret = ((.Values.global.tibco.jdbcDriver | default dict).image | default dict).pullSecret | default "" }}
+      {{- end }}
+      {{- if or (include "cp-core-configuration.container-registry.secret" .) $driverPullSecret }}
       imagePullSecrets:
+      {{- if (include "cp-core-configuration.container-registry.secret" .) }}
         - name: {{ include "cp-core-configuration.container-registry.secret" . }}
+      {{- end }}
+      {{- if $driverPullSecret }}
+        - name: {{ $driverPullSecret }}
+      {{- end }}
       {{ end }}
       containers:
       - name: idm
@@ -226,6 +300,11 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
               key: TP_CP_EMAIL_SERVICE_HOST
+        - name: TP_CP_O11Y_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+              key: TP_CP_O11Y_HOST
         - name: TP_CP_IDM_HOST
           valueFrom:
             configMapKeyRef:
@@ -315,6 +394,8 @@ spec:
           value: http://$(TP_CP_ORCH_HOST):8833/v1/cloudops/external-idps
         - name: IDENTITY_MANAGEMENT_TSC_ORCH_GET_EXTERNAL_IDPS
           value: http://$(TP_CP_ORCH_HOST):8833/v1/external-idps
+        - name: IDENTITY_MANAGEMENT_TSC_ORCH_TOKEN_ALERT_RULE_PATH
+          value: http://$(TP_CP_ORCH_HOST):8833/v1/expiration-alerts/rules/
         - name: IDENTITY_MANAGEMENT_TSC_ORCH_EXTERNAL_IDPS_FOR_ACCOUNT
           value: http://$(TP_CP_ORCH_HOST):8833/v1/cloudops/accounts/
         - name: IDENTITY_MANAGEMENT_HOST_MAPPING_COMMON_LAST_LOGIN_URI_PATH
@@ -349,17 +430,66 @@ spec:
           value: /tmp/private/tsc/config/idm/idp/idps.conf
         - name: IDENTITY_MANAGEMENT_ADMIN_CONFIGURATION_FILE_NAME
           value: /tmp/private/tsc/config/idm/reloadable.conf
+        {{- /* IDENTITY_MANAGEMENT_DATABASE_DRIVER selects the persistence implementation INSIDE
+               IdM (PCP-22531). It was the literal "postgresql" while the init container beside it
+               already read the real engine from DBType, so on an Oracle install IdM built a
+               PostgreSQL pool and dialled the TNS listener with the PostgreSQL wire protocol --
+               the listener drops the startup packet and it dies in doAuthentication with a bare
+               java.io.EOFException. Measured on a live Oracle Control Plane before and after.
+
+               Read from the same ConfigMap key the init container uses rather than rendered from
+               $engine, for the reason pengine and o11y give: the engine the application connects
+               with and the engine the schema tooling ran against come from one source and cannot
+               disagree.
+
+               DBType renders "postgres"/"oracle" while IdM's own spelling is
+               "postgresql"/"oracle". IdM accepts the chart's spelling as an alias
+               (PersistenceFactory.DRIVER_POSTGRES_ALIAS), added in the same change for exactly
+               this wiring -- without it this line would hand "postgres" to every PostgreSQL
+               install and none of them would start. Images before 4189 do NOT have that alias. */}}
         - name: IDENTITY_MANAGEMENT_DATABASE_DRIVER
-          value: postgresql
+          valueFrom:
+            configMapKeyRef:
+              name: {{include "tp-identity-management.consts.cp-db-configuration" . }}
+              key: DBType
+{{- if eq $engine "oracle" }}
+        {{- /* The one Oracle coordinate IdM cannot derive from the generic contract. An Oracle
+               JDBC URL ends in a SERVICE name; DBName here is the PDB service (e.g. FREEPDB1),
+               whereas IDENTITY_MANAGEMENT_DATABASE_NAME below is the per-service SCHEMA
+               (<cpInstanceId>_tscidmdb). They are not interchangeable. IdM falls back to the
+               schema name when this is unset, which resolves today only because the schema job
+               registers a per-service alias -- and that alias is not restart-persistent, so
+               after a database bounce it yields ORA-12514. Projecting the PDB service avoids
+               depending on it. */}}
+        - name: IDENTITY_MANAGEMENT_DATABASE_SERVICE_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: {{include "tp-identity-management.consts.cp-db-configuration" . }}
+              key: DBName
+{{- /* Optional driver selection (global.tibco.jdbcDriver.jdbcUrl), e.g. the bare
+       DataDirect prefix jdbc:datadirect:oracle:. Oracle only, and only when set, so an
+       unset value keeps IdM on Oracle's own driver and PostgreSQL never sees it. IdM itself
+       refuses anything but a bare DataDirect prefix under verify-full. */}}
+{{- with ((.Values.global.tibco.jdbcDriver | default dict).jdbcUrl) }}
+        - name: IDENTITY_MANAGEMENT_DATABASE_JDBC_URL
+          value: {{ . | quote }}
+{{- end }}
+{{- end }}
         - name: IDENTITY_MANAGEMENT_DATABASE_NAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscidmdb
         - name: IDENTITY_MANAGEMENT_DATABASE_USERNAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscidmuser
+        {{- /* The application reads its password from the Secret the schema runner WROTE, and
+               the two engines write different Secret names and different keys. The init
+               container above resolves the same pair through the same helper, so they cannot
+               drift: converted on one side only, the init container passes on Oracle and this
+               container never starts -- CreateContainerConfigError on a Secret key that was
+               never written. The variable name here stays as it is; it is the application's
+               own spelling, not a helper input. */}}
         - name: IDENTITY_MANAGEMENT_DATABASE_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: idm-postgres-credential
-              key: PGPASSWORD
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "idm") | nindent 14 }}
         - name: IDENTITY_MANAGEMENT_DATABASE_SSL_MODE
           value: {{ .Values.global.external.db_ssl_mode }}
         - name: PGHOST
@@ -428,7 +558,47 @@ spec:
           value: {{ .Values.idm.rateLimit.evictionTtlSeconds | quote }}
         - name: IDENTITY_MANAGEMENT_RATE_LIMIT_MAX_ENTRIES
           value: {{ .Values.idm.rateLimit.maxEntries | quote }}
+        # PCP-28374: /v1/sa-authorize requests per minute per Service Account — idm.rateLimit.saAuthorizeMaxRequestsPerMinPerSa
+        - name: IDENTITY_MANAGEMENT_SA_AUTHORIZE_RATE_LIMIT_MAX_REQUESTS_PER_MIN_PER_SA
+          value: {{ .Values.idm.rateLimit.saAuthorizeMaxRequestsPerMinPerSa | quote }}
+        {{- /* PCP-29421: JVM options via idm.javaOptions, rendered only when set. */}}
+        {{- with .Values.idm.javaOptions }}
+        - name: JAVA_TOOL_OPTIONS
+          value: {{ . | quote }}
+        {{- end }}
         volumeMounts:
+        {{- if eq $engine "oracle" }}
+        {{- /* The Oracle JDBC driver, mounted straight from its own image (see the oracle-driver
+               image volume below). IdM's image ships no Oracle driver; without one it dies at
+               boot with "HikariConfig: Failed to load driver class oracle.jdbc.OracleDriver".
+
+               The image root is mounted WHOLE, with no subPath, so the driver image's /drivers
+               directory appears at /ext-driver/drivers, which IdM's ENTRYPOINT puts on the
+               classpath as /ext-driver/drivers/*. This needs a core-identity-management build
+               whose ENTRYPOINT carries that entry -- older builds start but never see the jar.
+
+               Why no subPath: on v1.35 k3s/containerd an image-volume subPath was ignored and
+               the whole image was mounted instead, so a single-file mount of ojdbc11.jar into
+               lib/ came out as a DIRECTORY. Mounting the root and fixing the depth on the
+               classpath side behaves the same whether or not the runtime honours subPath.
+               Do not mount over /usr/tropos/identity-management/lib: that hides every jar the
+               IdM image ships and the app cannot start.
+
+               source=pvc instead mounts the customer's claim (or one folder on it, pvc.subPath)
+               straight at /ext-driver/drivers, so the jars sit at the top of the volume or folder.
+               A subPath on a PVC is ordinary and honoured -- the problem above is image volumes. */}}
+        {{- include "tp-identity-management.jdbcDriver.validate" . }}
+        - name: oracle-driver
+        {{- if eq (include "tp-identity-management.jdbcDriver.source" .) "pvc" }}
+          mountPath: /ext-driver/drivers
+          {{- with ((.Values.global.tibco.jdbcDriver | default dict).pvc | default dict).subPath }}
+          subPath: {{ . | quote }}
+          {{- end }}
+        {{- else }}
+          mountPath: /ext-driver
+        {{- end }}
+          readOnly: true
+        {{- end }}
         - name: store-vol
           mountPath: /mnt/heapdumps
           subPath: tsc/idm/heapdumps
@@ -539,6 +709,28 @@ spec:
             mountPath: /fluent-bit/etc/
 {{- end }}
       volumes:
+{{- if eq $engine "oracle" }}
+        {{- /* Kubernetes image volume: the kubelet pulls the driver image and mounts its
+               filesystem read-only -- nothing in it runs, so no init container, no shell, no
+               copy step. Requires Kubernetes 1.33+ (GA in 1.36) and a container runtime that
+               supports image volumes; on older clusters the pod is rejected or never starts.
+               Pulled with the pod's imagePullSecrets like any other image.
+
+               The chart ships no driver image: name and tag come from
+               global.tibco.jdbcDriver.image (registry/repository default to the CP registry), and
+               the render fails without them. source=pvc swaps in the customer's claim instead,
+               read-only, on any Kubernetes version. */}}
+        - name: oracle-driver
+        {{- if eq (include "tp-identity-management.jdbcDriver.source" .) "pvc" }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.global.tibco.jdbcDriver.pvc.claimName | quote }}
+            readOnly: true
+        {{- else }}
+          image:
+            reference: {{ include "tp-identity-management.jdbcDriver.imageReference" . | quote }}
+            pullPolicy: {{ ((.Values.global.tibco.jdbcDriver | default dict).image | default dict).pullPolicy | default "IfNotPresent" | quote }}
+        {{- end }}
+{{- end }}
 {{- if (include "cp-core-configuration.enableLogging" .) }}
         - name: db
           emptyDir: {}
@@ -550,6 +742,15 @@ spec:
           emptyDir: {}
         - name: temp-files
           emptyDir: {}
+        {{- /* Backs the writable /tmp the schema-version init container needs for the Oracle
+               runner's mktemp. Declared outside the logging gate, because that mount is
+               unconditional and a volume that comes and goes with logging would leave the pod
+               unschedulable whenever logging is off. */}}
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
 {{- if ne .Values.global.external.db_ssl_mode "disable" }}
         - name: db-ssl-cert-vol
           secret:
@@ -672,6 +873,32 @@ spec:
       methods:
       - GET
       - DELETE
+  # Internal API to list named OAuth access tokens nearing expiry. intercom-only, like the other
+  # management/oauth2 routes above - it must NOT be exposed on the public virtual
+  # (${TSC_DNS_DOMAIN}) listener.
+  - path: /idm/v1/management/oauth2/tokens/expiring
+    internalPath: /v1/management/oauth2/tokens/expiring
+    port: 7831
+    protocol: http
+    proxies:
+    - listener: intercom
+      config: empty
+      fqdn: ""
+      methods:
+      - GET
+  # Internal API the web-server calls to set or clear a named token's expiration alert-rule reference.
+  # intercom-only, like the sibling management/oauth2 routes - it must NOT be exposed on the public
+  # virtual (${TSC_DNS_DOMAIN}) listener.
+  - path: /idm/v1/management/oauth2/tokens/alert-rule
+    internalPath: /v1/management/oauth2/tokens/alert-rule
+    port: 7831
+    protocol: http
+    proxies:
+    - listener: intercom
+      config: empty
+      fqdn: ""
+      methods:
+      - PATCH
   - path: /idm/v1/management/oauth2/clients/update-redirect-uri
     internalPath: /v1/management/oauth2/clients/update-redirect-uri
     port: 7831

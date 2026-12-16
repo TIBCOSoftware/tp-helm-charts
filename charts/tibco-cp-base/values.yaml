@@ -24,19 +24,42 @@ global:
     # Default value is false. Possible values are true, false
     createNetworkPolicy: false
 
-    # PCP-19871 / PCP-23723: create a Service named tp-cp-monitoring-service that forwards
-    # 7831 -> the orchestrator's management server on 8833.
-    #
-    # monitoring-service was merged into the orchestrator, but the hawk querynode still has the
-    # old address baked into tibco-cp-hawk's _consts.tpl. This alias means hawk needs no change,
-    # so we do not have to fork and pin another team's chart on every release.
-    #
-    # Set false if you enable the monitoring-service rollback net
-    # (tp-cp-core-finops -> monitoring-service.enabled), which creates a Service with this same
-    # name — the two would collide, and with the real service running the alias is redundant.
-    #
-    # TRANSITIONAL: remove once hawk repoints upstream to tp-cp-orchestrator:8833.
     monitoringServiceCompatAlias: true
+
+    # PCP-26412 / PCP-23735 (drop-in): who answers the CP infra services' Hawk metrics queries
+    # (cp-orchestrator: DP traffic light + FinOps; cp-web-server: Control Tower Machines). They keep
+    # main's images and send main's Hawk DSL to TP_CP_QUERYNODE_HOST; no client env is involved.
+    # "querynode" (default): renders nothing; the key stays on querynode (same as main).
+    # "o11y": o11y-service serves the querynode gateway in-process (Service qn-gateway :9681), TP_CP_QUERYNODE_HOST
+    # points at it, and its route table serves the infra families from o11y-service (rules
+    # infra-serve, hawk-domain-serve); everything else is relayed to querynode unchanged. The
+    # tp-cp-o11y hawkQuickQuery gate (:7821) is NOT needed. DP registration and Prometheus http_sd
+    # keep calling querynode directly.
+    # Every pod that reads TP_CP_QUERYNODE_HOST reads it at start: restart them after switching
+    # (tp-cp-orchestrator, tp-cp-web-server; plus, on the first switch of the gateway on or off,
+    # tp-cp-bw-webserver, tp-cp-be-webserver, tp-cp-bc-webserver, tp-cp-bpm-webserver,
+    # tp-cp-sb-webserver and msg-webserver where installed). tp-cp-cronjobs does not read the key.
+    # Rollback: set back to "querynode" and restart the same pods.
+    # Capabilities (bw/be-webserver) are listed separately: see metricsProviderCapabilities.
+    metricsProvider: querynode
+
+    # PCP-27125: capabilities whose Hawk metrics queries o11y-service answers instead of querynode,
+    # with no change to the capability's own chart or image. Valid: bw5.
+    # [] (default): nothing renders and TP_CP_QUERYNODE_HOST stays on querynode (same as main).
+    # Non-empty: o11y-service serves the querynode gateway in-process (Service qn-gateway :9681) and
+    # TP_CP_QUERYNODE_HOST points at it. The gateway serves the listed capabilities from
+    # o11y-service and relays every other query to querynode unchanged (BE, unknown callers,
+    # DP registration paths). Registration and Prometheus http_sd keep calling querynode directly.
+    # Every pod that reads TP_CP_QUERYNODE_HOST reads it at start: restart them whenever the gateway
+    # is switched on or off, i.e. after the FIRST opt-in and after emptying the list, unless
+    # metricsProvider=o11y keeps the gateway on (tp-cp-orchestrator, tp-cp-web-server,
+    # tp-cp-bw-webserver, tp-cp-be-webserver, tp-cp-bc-webserver, tp-cp-bpm-webserver,
+    # tp-cp-sb-webserver and msg-webserver where installed; tp-cp-cronjobs does not read the key).
+    # Changing a still non-empty list later only edits the gateway's route table (seconds, no
+    # restart); emptying it turns the gateway off unless metricsProvider=o11y (see Rollback).
+    # Restart-free triage: tp-cp-o11y.qnGateway.routes: "default: relay".
+    # Rollback: set back to [] and restart the readers.
+    metricsProviderCapabilities: []
 
     # Enable or disable hybrid connectivity
     hybridConnectivity:
@@ -97,6 +120,12 @@ global:
     # control plane instance Id. Ex: prod, stag, p01, s01. This is to identify multiple cp installation in same cluster.
     # lowercase alphanumeric string of max 5 chars
     controlPlaneInstanceId: ""
+    # The Secret holding the database CA certificate (PEM), and the key it is stored under.
+    # Read whenever global.external.db_ssl_mode is not disable; with db_type oracle and
+    # verify-full the name must not be empty. The subcharts declared these same defaults
+    # already; they are repeated here so the umbrella documents them.
+    db_ssl_root_cert_secretname: "db-ssl-root-cert"
+    db_ssl_root_cert_filename: "db_ssl_root.cert"
     enableResourceConstraints: true
     self_hosted_deployment: true
     # DP MCP aggregator: single-replica Deployment, :8080 MCP surface + :8081 internal callback receiver.
@@ -133,29 +162,190 @@ global:
           limits:
             cpu: 100m
             memory: 150Mi
+    # JDBC driver for services that do not ship one (today: IdM, on the oracle arm only). The chart
+    # ships NO driver and no default driver image. With global.external.db_type=oracle you must
+    # provide one -- an image or a PersistentVolumeClaim -- or the render fails. The driver lands on
+    # the service's classpath at /ext-driver/drivers/*. Ignored on PostgreSQL.
+    jdbcDriver:
+      # image | pvc
+      source: image
+      image:
+        # Kubernetes image volume (needs Kubernetes 1.33+). The image must carry the driver jars
+        # under /drivers/; resources/database in tp-identity-management has a template.
+        registry: ""        # optional, default: global.tibco.containerRegistry.url
+        repository: ""      # optional, default: global.tibco.containerRegistry.repository
+        name: ""            # REQUIRED for source=image, e.g. tp-idm-oracle-jdbc
+        tag: ""             # REQUIRED for source=image, e.g. 23.5.0.24.07
+        pullPolicy: IfNotPresent
+        # Name of an extra docker-registry Secret, for a driver image kept in a registry the CP
+        # pull secret cannot read. Added to the pod's imagePullSecrets.
+        pullSecret: ""
+      pvc:
+        # A PersistentVolumeClaim already holding the driver jars, mounted read-only. Works on
+        # any Kubernetes version. Multi-replica deployments need a ReadWriteMany/ReadOnlyMany claim.
+        claimName: ""
+        # Folder on the volume that holds the jars directly; empty = the volume root.
+        subPath: ""
+      # Optional JDBC URL for IdM, rendered as IDENTITY_MANAGEMENT_DATABASE_JDBC_URL. Oracle only:
+      # ignored (not rendered) on PostgreSQL. It selects which of the driver jars above IdM uses.
+      # Empty (default) = Oracle's own JDBC Thin driver (ojdbc17 recommended) with a
+      # jdbc:oracle:thin: URL IdM builds from the database host, port and service name.
+      # For Progress DataDirect set the BARE prefix and nothing after it:
+      #   jdbcUrl: "jdbc:datadirect:oracle:"
+      # (OEM builds: "jdbc:tibcosoftwareinc:oracle:" or "jdbc:informatica:oracle:"). IdM appends
+      # //host:port;ServiceName=<service> itself and, under global.external.db_ssl_mode
+      # verify-full, enforces TLS and server-certificate/host-name validation itself.
+      # Under db_ssl_mode verify-full ONLY a bare DataDirect prefix is accepted: IdM refuses any
+      # other value (a full URL, a prefix with options after it, another driver) at startup.
+      # Any other explicit URL is used verbatim and only with db_ssl_mode disable.
+      # Never put credentials in the URL: IdM takes the username and password separately.
+      jdbcUrl: ""
     # Common images
     commonImages:
       distrolessDebug:
-        tag: 13.7
+        tag: 13.8
       cpScripts:
-        tag: "9870"
+        tag: "10065"
       fluentbit:
-        tag: 5.1.5
+        tag: 5.2.1
     # Capability IDs stripped from every dp-type's mandatoryInfraCapabilityLists.
     # Validated against the allowlist in tp-cp-core/templates/configmaps.yaml.
     # set to [] to enable all.
     disabledInfraCapabilities: [MFTADAPTER]
 
   external:
+    # Database engine the Control Plane platform schema is created and migrated on.
+    # Possible values are postgres, oracle. Default value is postgres. Any other value
+    # fails the render.
+    #
+    # It sits here, with the rest of the external database settings, because it selects
+    # how every other db_* key on this block is interpreted -- db_name in particular.
+    #
+    # The Control Plane core is wired for oracle end to end: the tp-cp-core
+    # schema-management Job creates and migrates the schemas, and the services that gate on
+    # a schema version read it back through the same engine rather than through psql. It is
+    # still not a drop-in replacement for postgres -- read the tp-cp-o11y item below
+    # before setting this on a real installation. What holds, and what does not:
+    #   - The schema-management Job, the jobs-cleanup delete Job and seven check-schema-version
+    #     init containers in this chart run /opt/tibco/tsc/scripts/db-helper.bash, which
+    #     selects the engine helper from DB_TYPE at run time: idm, defaultidp, tscorch,
+    #     tscutd, pengine, and tasdataserver in both tp-cp-o11y and tp-cp-auditsafe. One init
+    #     container here still names postgres-helper.bash directly -- tscscheduler's -- and
+    #     that service ships no Oracle DDL, so it stays on PostgreSQL.
+    #     Outside this chart tibco-cp-hawk, tibco-cp-ai-agent and tibco-cp-mcp-hub are
+    #     PostgreSQL-only and this key does not reach them at all.
+    #   - Every converted container carries a FULL per-engine environment, not merely a
+    #     different script path. db-helper.bash routes on DB_TYPE and normalises no
+    #     environment, so the oracle arm emits ORACLE_HOST / ORACLE_PORT / ORACLE_PASSWORD
+    #     and the postgres arm emits PGHOST / PGPORT / PGPASSWORD -- exactly one spelling per
+    #     arm, because neither helper reads the other's. The oracle arm also carries
+    #     MASTER_ORACLE_SERVICE from the same DBName slot; see db_name below for why.
+    #   - The service password is read from a per-engine Secret, because the two runners
+    #     write different ones: postgres-helper.bash writes <service>-postgres-credential
+    #     under the key PGPASSWORD, oracle-helper.bash writes
+    #     <service>-oracle-credential under the single key DB_PASSWORD. Both are named for
+    #     their engine, so the templates derive the Secret name AND the key from db_type
+    #     together -- see the tibco-cp-base.db.credentialRef helper, which emits the pair.
+    #     Two services do not follow this key at all: tscscheduler and monitoringdb ship no
+    #     Oracle corpus, so their secrets stay pinned to the postgres names on both arms.
+    #   - Note the asymmetry on the oracle arm: the variable is named ORACLE_PASSWORD but the
+    #     Secret KEY is DB_PASSWORD. Spelling the variable name into the key resolves to
+    #     nothing, leaves ORACLE_PASSWORD unset, and the helper falls through to the
+    #     administrative account -- a readiness gate that passes on a connection the
+    #     application itself will never make.
+    #   - tp-cp-o11y does not reach Ready on oracle, and the cause is the APPLICATION, not
+    #     this chart. Its schema installs and its init container reads the version back
+    #     through the oracle arm like every other converted service; the o11y-service binary
+    #     then opens its own connection with a PostgreSQL-only driver and fails with
+    #     "Connection to database type 'postgres' failed". Nothing in these values changes
+    #     that -- it needs the driver work, after which the deployment comes up unchanged.
+    #     Because the chart installs tp-cp-o11y unconditionally, a `helm --wait` install
+    #     against oracle will not converge until then -- and it is not the only one, see the
+    #     pengine bullet below and orchestrator and identity-management behind it.
+    #   - pengine has the same shape of gap, for the same reason. Its Oracle baseline installs
+    #     and its init container reads the version back through the oracle arm, but the
+    #     application container below sets POSTGRES_DATABASE_DRIVER to the literal "postgres"
+    #     and reads PGHOST / POSTGRES_*, so the gate passes and the application cannot
+    #     connect. Routing the init container is still correct -- the alternative is psql
+    #     against the 1521 listener, which fails earlier and more obscurely -- but pengine is
+    #     not usable on oracle until its application gains a driver. Like tp-cp-o11y it
+    #     installs by default -- its condition: pengine.enabled names a key that exists in no
+    #     values file, and an absent condition path resolves to enabled -- so this stops a
+    #     `helm --wait` install too, and orchestrator and identity-management sit behind it.
+    #   - Oracle TLS is limited to db_ssl_mode disable or verify-full; anything else fails the
+    #     render. verify-full is walletless TCPS with ssl_server_dn_match=on: the CA PEM from
+    #     the Secret named by global.tibco.db_ssl_root_cert_secretname (key
+    #     global.tibco.db_ssl_root_cert_filename) is mounted over the system CA bundle in the
+    #     schema-management Job, the jobs-cleanup delete Job and the seven init containers
+    #     above -- the runner only, not the application containers -- and db_port must be the
+    #     TCPS listener. See db_ssl_mode below. The application containers that talk to the
+    #     platform database on this arm -- identity-management, identity-provider,
+    #     orchestrator, pengine and user-subscriptions -- do verify-full too, from the same
+    #     Secret mounted at /private/tsc/certificates, each scoping the CA to its database
+    #     connection only. The server certificate must carry db_host in its subjectAltName:
+    #     the Go clients ignore the CN.
+    #   - The per-service service aliases the applications connect through do not survive a
+    #     database restart: Oracle re-opens a PDB with only its default service started. See
+    #     oracle_service_alias_mode below and scripts/database/README.md.
+    #
+    # NOTE: do not confuse this with global.tibco.mcpHub.db.type (postgres|sqlite) in the
+    # tibco-cp-mcp-hub chart. That one picks the MCP Hub application's own backing store;
+    # this one picks the engine for the Control Plane platform schema. They are
+    # independent settings and may legitimately differ in the same installation.
+    db_type: postgres
+    # database/sql driver name. Leave empty: it is derived from db_type above, and the two
+    # supported engines register their drivers under exactly those names ("postgres",
+    # "oracle"). Set it only to select a different registered driver for the same engine.
+    db_driver: ""
+    # How the schema-management Job treats the per-service Oracle service aliases that the
+    # applications connect through (//host:port/<service>db). Defaults to "off": the
+    # applications connect through the PDB's own service (ConfigMap DBName), which a database
+    # restart does not stop, so the aliases are no longer needed. Empty means "manage".
+    #   manage  create and start them, and restart any a database restart left stopped
+    #   verify  issue no service DDL; fail if an alias is not defined and running
+    #   off     leave them entirely to the database administrator
+    # Set "verify" on a database managed by Oracle Restart or Clusterware: Oracle's own
+    # documentation says DBMS_SERVICE must not be used on such a target at all. It is also
+    # the setting that lets a replica region install, since the schema Job never runs there
+    # and so can never create the aliases itself.
+    # QUOTE THE VALUE. Bare off is a YAML 1.1 boolean and arrives as false, which the render
+    # guard rejects rather than silently treating as "manage".
+    # Ignored when db_type is postgres.
+    oracle_service_alias_mode: "off"
     db_host: ""
     db_master_writer_host: ""
     db_local_reader_host: ""
+    # The administrative connection target for the schema-management Job. Same slot, engine
+    # dependent value: with db_type postgres this is the master DATABASE (typically
+    # postgres) and the Job projects it as MASTER_PGDATABASE; with db_type oracle it
+    # must carry the SERVICE NAME / PDB instead (FREEPDB1 on the stock Oracle Free image),
+    # projected as MASTER_ORACLE_SERVICE.
+    # WITH db_type oracle THIS MUST BE SET, and is now ENFORCED AT RENDER rather than merely
+    # documented -- an Oracle install with this empty fails helm template with a guided message
+    # instead of producing a Job that starts and then cannot connect.
+    # Left empty, MASTER_ORACLE_SERVICE would be empty too and
+    # oracle-helper.bash falls back to the per-service DB_NAME from that service's
+    # metadata.bash -- the alias the applications connect through, which the listener does not
+    # answer for until the Job has created it. Measured: ORA-12514 on all 60 attempts against
+    # a schema that was present and correct.
     db_name: ""
     db_port: ""
     db_username: ""
     db_password: ""
     db_secret_name: "provider-cp-database-credentials"
     environment: "production"
+    # PostgreSQL sslmode. With db_type oracle only two values are accepted, and any other --
+    # require, verify-ca, allow, prefer, or a case variant such as Verify-Full -- fails the
+    # render, as does an explicitly empty string (set disable or verify-full):
+    #   disable      plain TCP, as before
+    #   verify-full  TCPS, the server certificate verified against the CA PEM in the Secret
+    #                named by global.tibco.db_ssl_root_cert_secretname and its host checked
+    #                against the certificate (ssl_server_dn_match=on). Point db_port at the
+    #                TCPS listener: TCPS sent to a plain TCP port fails with ORA-28864, a
+    #                db_host missing from the certificate SAN with ORA-29002, and an untrusted
+    #                CA with ORA-29024.
+    #                On Oracle this covers the schema runner and the application containers
+    #                listed in the Oracle notes under db_type above.
     db_ssl_mode: "disable"
     cpEncryptionSecretName: "cporch-encryption-secret"
     cpEncryptionSecretKey: "CP_ENCRYPTION_SECRET"
@@ -172,11 +362,23 @@ global:
       podCIDR: ""
     adminInitialPassword: ""
 
+    # Audit store, configured independently of logserver.
     auditserver:
+      # Audit sink: es | quickwit. (dual-write to both is not supported yet.)
+      mode: "es"
+      # ES/OpenSearch audit index (es mode).
       index: "audittrail"
+      # ES/OpenSearch audit endpoint + credentials (es mode). When endpoint is
+      # unset, endpoint/username/password are all inherited from logserver together.
 #     endpoint: ""
 #     username: ""
 #     password: ""
+      # Bring-your-own Quickwit audit store (quickwit mode). endpoint is REQUIRED in
+      # quickwit mode: the Quickwit REST base URL (http:// or https://).
+      quickwit:
+        endpoint: ""
+        # Quickwit audit index; empty = left to the collector/reader defaults.
+        index: ""
     storage:
       pvcName: "control-plane-pvc"
       resources:
@@ -243,6 +445,23 @@ tp-cp-auditsafe:
       cpu: 500m  # Maximum CPU allowed
       memory: 1024Mi  # Maximum memory allowed
 
+# Default values for tp-cp-prometheus
+tp-cp-prometheus:
+  server:
+    # Set enabled: true to store the Prometheus TSDB on a dedicated ReadWriteOnce volume instead of the shared control plane PVC.
+    # Use block storage (e.g. gp3, managed-csi); NFS-based storage (EFS, Azure Files) is not supported by Prometheus.
+    # Set storageClass explicitly, otherwise the cluster default StorageClass is used.
+    # To use a pre-created PVC instead, set existingClaim (must not be the shared control plane PVC).
+    # Existing installs: run "kubectl delete sts prometheus-2 -n <namespace> --cascade=orphan" before the upgrade
+    # that enables this. Metrics already stored on the shared PVC (hawk/prometheus) are not migrated.
+    persistentVolume:
+      enabled: false
+      # storageClass: gp3
+      # size: 20Gi
+      # existingClaim: ""
+    # About 80% of persistentVolume.size, e.g. 16GB
+    # retentionSize: ""
+
 # Default values for hybrid-proxy
 hybrid-proxy:
   # HPO replica count
@@ -272,6 +491,18 @@ hybrid-proxy:
   #     - secretName: hybrid-proxy-tls
   #       hosts:
   #         - hybrid-proxy.example.com
+  # AWS ALB example (when ingressClassName is "alb"):
+  # ingress:
+  #   enabled: true
+  #   ingressClassName: alb
+  #   annotations:
+  #     alb.ingress.kubernetes.io/scheme: internet-facing
+  #     alb.ingress.kubernetes.io/target-type: ip
+  #     alb.ingress.kubernetes.io/backend-protocol: HTTP
+  #     alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+  #     alb.ingress.kubernetes.io/ssl-redirect: "443"
+  #     alb.ingress.kubernetes.io/certificate-arn: <ACM-certificate-ARN>
+  #     alb.ingress.kubernetes.io/group.name: cp-alb-group
   # Gateway API HTTPRoute configuration (gateway.networking.k8s.io/v1)
   # Enable this to use Gateway API instead of traditional Ingress
   # Requires Gateway API CRDs: kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.0.0/standard-install.yaml
@@ -287,6 +518,32 @@ hybrid-proxy:
   #     - "hybrid-proxy.example.com"
   #   annotations:
   #     external-dns.kubernetes.io/hostname: "hybrid-proxy.example.com"
+  #   # filters applied to the primary HTTPRoute rule(s), appended after any
+  #   # controllerName default filters. See the subchart values.yaml for the full
+  #   # HTTPRouteFilter reference.
+  #   # IMPORTANT (controllerName: netscalercpx): Gateway API v1 allows at most one
+  #   # RequestHeaderModifier per rule. If you supply your OWN RequestHeaderModifier,
+  #   # the injected X-Forwarded-Proto/Port default is skipped, so you MUST set those
+  #   # headers yourself (add X-Forwarded-Proto: https / X-Forwarded-Port: "443").
+  #   # If you do NOT supply one, no change is required - the default is injected for you.
+  #   filters: []
+  #   # - type: URLRewrite
+  #   #   urlRewrite:
+  #   #     hostname: hybrid-proxy.public.example.com
+  #   # Additional HTTPRoutes - each entry requires a unique "name". Use the shorthand
+  #   # fields (path/pathType/port/filters) or set "rules" for a verbatim Gateway API
+  #   # rules list. See the subchart values.yaml for both forms and full examples.
+  #   additionalHttpRoutes: []
+  #   # - name: hybrid-proxy-sub
+  #   #   parentRefs:
+  #   #     - name: gateway
+  #   #       namespace: <gateway-namespace>
+  #   #   hostnames:
+  #   #     - sub.private.example.com
+  #   #   filters:
+  #   #     - type: URLRewrite
+  #   #       urlRewrite:
+  #   #         hostname: sub.public.example.com
 
 # Default values for router-operator
 router-operator:
@@ -325,6 +582,18 @@ router-operator:
   #     - secretName: router-tls
   #       hosts:
   #         - router.example.com
+  # AWS ALB example (when ingressClassName is "alb"):
+  # ingress:
+  #   enabled: true
+  #   ingressClassName: alb
+  #   annotations:
+  #     alb.ingress.kubernetes.io/scheme: internet-facing
+  #     alb.ingress.kubernetes.io/target-type: ip
+  #     alb.ingress.kubernetes.io/backend-protocol: HTTP
+  #     alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+  #     alb.ingress.kubernetes.io/ssl-redirect: "443"
+  #     alb.ingress.kubernetes.io/certificate-arn: <ACM-certificate-ARN>
+  #     alb.ingress.kubernetes.io/group.name: cp-alb-group
   # Gateway API HTTPRoute configuration (gateway.networking.k8s.io/v1)
   # Enable this to use Gateway API instead of traditional Ingress
   # Requires Gateway API CRDs: kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.0.0/standard-install.yaml
@@ -340,6 +609,32 @@ router-operator:
   #     - "router.example.com"
   #   annotations:
   #     external-dns.kubernetes.io/hostname: "router.example.com"
+  #   # filters applied to the primary HTTPRoute rule, appended after any
+  #   # controllerName default filters. See the subchart values.yaml for the full
+  #   # HTTPRouteFilter reference.
+  #   # IMPORTANT (controllerName: netscalercpx): Gateway API v1 allows at most one
+  #   # RequestHeaderModifier per rule. If you supply your OWN RequestHeaderModifier,
+  #   # the injected X-Forwarded-Proto/Port default is skipped, so you MUST set those
+  #   # headers yourself (add X-Forwarded-Proto: https / X-Forwarded-Port: "443").
+  #   # If you do NOT supply one, no change is required - the default is injected for you.
+  #   filters: []
+  #   # - type: URLRewrite
+  #   #   urlRewrite:
+  #   #     hostname: router.public.example.com
+  #   # Additional HTTPRoutes - each entry requires a unique "name". Use the shorthand
+  #   # fields (path/pathType/port/filters) or set "rules" for a verbatim Gateway API
+  #   # rules list. See the subchart values.yaml for both forms and full examples.
+  #   additionalHttpRoutes: []
+  #   # - name: router-sub
+  #   #   parentRefs:
+  #   #     - name: gateway
+  #   #       namespace: <gateway-namespace>
+  #   #   hostnames:
+  #   #     - sub.private.example.com
+  #   #   filters:
+  #   #     - type: URLRewrite
+  #   #       urlRewrite:
+  #   #         hostname: sub.public.example.com
 
 # Default values for resource-set-operator
 resource-set-operator:
@@ -374,4 +669,9 @@ otel-collector:
 
 # Default values for tp-cp-integration-common
 tp-cp-integration-common:
+  enabled: true
+
+# FinOps subchart (monitoring-service). Default true; see the condition on the dependency
+# in Chart.yaml for why an Oracle installation may need to disable it.
+tp-cp-core-finops:
   enabled: true

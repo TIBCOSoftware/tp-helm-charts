@@ -1,0 +1,61 @@
+{{/*
+  Copyright (c) 2026. Cloud Software Group, Inc. All Rights Reserved. Confidential & Proprietary.
+
+  PCP-17392 - license expiration notice for email receivers.
+
+  Why this ConfigMap exists at all: every other entry in .Values.capabilityEmailTemplates points at
+  a ConfigMap this chart does NOT create - they are supplied by the capability charts and mounted
+  `optional: true`. There is no capability chart behind LICENSEFILE, so without this the lookup
+  misses and cp-email-service falls back to the generic report template
+  (report_template.go GetTemplateWithFallback -> "Template for capability '%s' not found").
+  Mail still sends; it just does not read like a license notice.
+
+  The capability id is `licensefile`, lower case, and that is not cosmetic - the orchestrator
+  stores the field as "LICENSEFILE" (consts.CAPABILITY_ID_LICENSEFILE) but emailAlertSender.go
+  lower-cases it before lookup, while report_template.go keys the map on the mounted directory
+  name verbatim. Name this anything else and it silently falls back to the generic template.
+
+  The body lives in files/emails-templates/licensefile/template.tmpl and is injected verbatim,
+  the same way tp-cp-core ships the TSC base reports_html.tmpl. Keeping it out of templates/ is
+  what lets it be plain Go template text: inside templates/ every {{ would need escaping as
+  {{`{{`}}, which makes a file that copywriters and designers have to edit unreadable.
+
+  Three parts of the requested notice are upstream data this chart cannot supply. All three are
+  guarded rather than required, so the template ships safely ahead of them and needs no edit here
+  when they land - except the greeting, if the account name arrives as a root token as suggested:
+
+    License file name  cp-cronjobs. resolveLicenseExpiration already ranges over
+                       license.LicenseFile as `for fileName, entry` and discards fileName; the
+                       file that wins the earliest-expiry comparison is the one the alert is
+                       about. Returning it alongside the date costs no extra read. Until then
+                       x_tibco_license_file_name is unset and the row is dropped.
+    Account name       Better placed in cp-orchestrator than here: getSubscriptionURL already
+                       fetches this subscription's v2_accounts row on every alert email and
+                       selects only host_prefix, while DISPLAY_NAME sits on that same row
+                       (COLUMN_DISPLAY_NAME already exists). Resolved there it becomes a root
+                       token every capability template can use, rather than a license-only
+                       annotation. Until then the greeting reads "Hi,", matching the TSC base
+                       alert template.
+    Severity ladder    NOT just a missing field. The rule schema (26-up.sql) stores `thresholds`
+                       as an array but `severity` as a single string, and buildLicenseExpiryAlert
+                       stamps that one value on every alert, so 90-day and expired mail carry
+                       identical severity. Info/Warning/Critical per bucket needs severity
+                       derived from daysRemaining in the cronjob, or a per-threshold severity in
+                       the schema. It cannot be done here: x_tibco_days_remaining is a string and
+                       the funcMap has no atoi, so `gt` would compare lexicographically and rank
+                       "7" above "30". Splitting into one rule per threshold is not a workaround
+                       either - licenseExpiryThresholdKey treats everything at or below a rule's
+                       smallest threshold as the daily window, so thresholds [90] would send 91
+                       consecutive daily emails.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: licensefile-email-template
+  namespace: {{ include "tp-cp-orchestrator.consts.namespace" . }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    platform.tibco.com/capability: licensefile
+data:
+  template: |
+{{ .Files.Get "files/emails-templates/licensefile/template.tmpl" | indent 4 }}

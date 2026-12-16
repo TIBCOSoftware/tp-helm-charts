@@ -1,0 +1,146 @@
+{{/*
+  Copyright (c) 2026. Cloud Software Group, Inc. All Rights Reserved. Confidential & Proprietary.
+
+  OAuth named access-token expiration notice for email receivers.
+
+  The template branches on the number of days remaining before the token expires. It is only ever
+  rendered while at least one day remains (there is no expired variant). A token expiring later on the
+  same day still reports 1 day remaining, so the wording stays generic (no "tomorrow") and matches the
+  subject line:
+
+    1 day      the urgent "expires in 1 day" notice.
+    2-7 days   the standard "expires in N days" notice, which also notes that the mail repeats daily
+               until the token expires.
+
+  The template is executed twice against the same data - once for "email-subjects" to build the
+  subject line and once for the body.
+
+  Annotations consumed:
+    x_tibco_days_remaining     whole days until expiry (always >= 1); selects the variant
+    x_tibco_token_name         the named OAuth access token's name
+    x_tibco_expiration_time    formatted expiration date and time (UTC)
+    x_tibco_last_used          formatted last-used time; absent means the token was never used
+    x_tibco_region             region the token belongs to; the Control Plane fallback when the URL is absent
+    x_tibco_token_owner        the token owner's display name, used in the greeting
+    x_tibco_token_owner_email  the token owner's email address; absent on a lookup miss, then the row is omitted
+    x_tibco_token_settings_url absolute URL of the OAuth-token settings page; absent when a usable
+                               link could not be formed
+  Additional fields: .AlertName (the alert rule's name), .AlertMessage (the optional message the user
+  entered when configuring the alert, "N/A" when left blank), and .SubscriptionURL (the subscription's
+  console origin, shown as the Control Plane; it already carries the region). Every optional field is
+  guarded, so each row or link appears only when its value is present.
+
+  Customer-supplied fields (token name, alert name, alert message) are rendered with the standard
+  html/template auto-escaping. The settings URL is server-constructed and sanitized by html/template
+  in the href context.
+
+  email-header and email-footer are intentionally left undefined here so the shared branded header
+  and footer are inherited from the base template and stay consistent with other platform email.
+*/}}
+{{define "email-subjects"}}{{if eq (index .Annotations "x_tibco_days_remaining") "1"}}Urgent Action Required: Your TIBCO® Platform OAuth Token "{{index .Annotations "x_tibco_token_name"}}" Expires in 1 Day{{else}}Action Required: Your TIBCO® Platform OAuth Token "{{index .Annotations "x_tibco_token_name"}}" Expires in {{index .Annotations "x_tibco_days_remaining"}} Days{{end}}{{end}}
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" style="font-family: 'Avenir Next'; width: 100%;">
+<head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1" />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+</head>
+<body style="font-family: 'Avenir Next'; background: #eeeeee;">
+<div class="container" style="font-family: 'Avenir Next'; width: 700px; height:auto; display: block; margin: 0 auto; background: #f1f1f1; min-height: 120px; font-style: normal; font-size: 16px;">
+    {{template "email-header" .}}
+
+    <div class="thanks-message-container" style="font-size: 16px; line-height: 1.5; letter-spacing: 0.1px; text-align: center; color: #212121; margin: 25px; margin-top: 0px; background: #ffffff; padding: 10px;">
+      <br>
+
+      {{/* Falls back to a bare "Hi," when the owner's display name is not available. */}}
+      <div style="padding: 0 40px; text-align: left; color: #212121;">
+        Hi{{with index .Annotations "x_tibco_token_owner"}} {{.}}{{end}},
+      </div>
+
+      {{- if eq (index .Annotations "x_tibco_days_remaining") "1"}}
+      <p style="margin:0; padding: 8px 40px 8px 40px; text-align: left;">
+        Your TIBCO<sup>&reg;</sup> Platform OAuth access token
+        {{- with index .Annotations "x_tibco_token_name"}} "{{.}}"{{end}} expires in 1 day.
+      </p>
+      {{- else}}
+      <p style="margin:0; padding: 8px 40px 8px 40px; text-align: left;">
+        Your TIBCO<sup>&reg;</sup> Platform OAuth access token
+        {{- with index .Annotations "x_tibco_token_name"}} "{{.}}"{{end}} expires in {{index .Annotations "x_tibco_days_remaining"}} days.
+      </p>
+      {{- end}}
+
+      <table style="margin: 8px 40px; border-collapse: collapse; font-weight: 400; text-align: left;">
+        <tbody>
+          {{- with index .Annotations "x_tibco_token_name"}}
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Token Name:</td><td style="padding: 2px 0; vertical-align: top;">{{.}}</td></tr>
+          {{- end}}
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Expiration Date:</td><td style="padding: 2px 0; vertical-align: top;">{{index .Annotations "x_tibco_expiration_time"}}</td></tr>
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Days Remaining:</td><td style="padding: 2px 0; vertical-align: top;">{{index .Annotations "x_tibco_days_remaining"}}</td></tr>
+          {{/* Spec shows the literal "Never used" rather than an empty value when the token was never used. */}}
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Last Used:</td><td style="padding: 2px 0; vertical-align: top;">{{with index .Annotations "x_tibco_last_used"}}{{.}}{{else}}Never used{{end}}</td></tr>
+          {{- with index .Annotations "x_tibco_token_owner_email"}}
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Owner Email:</td><td style="padding: 2px 0; vertical-align: top;">{{.}}</td></tr>
+          {{- end}}
+          {{/* Control Plane is the subscription's console URL (.SubscriptionURL, which already carries the region); falls back to the region string if the URL could not be built. */}}
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Control Plane:</td><td style="padding: 2px 0; vertical-align: top;">{{with .SubscriptionURL}}<a href="{{.}}" target="_blank" style="color: inherit; text-decoration: underline;">{{.}}</a>{{else}}{{index $.Annotations "x_tibco_region"}}{{end}}</td></tr>
+          {{- with .AlertName}}
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Alert Name:</td><td style="padding: 2px 0; vertical-align: top;">{{.}}</td></tr>
+          {{- end}}
+          {{/*
+            Alert Message is the optional free-text the user entered when configuring the alert. It is
+            guarded on "N/A" as well as empty, because an unset message arrives as the placeholder
+            string "N/A", so the row is dropped when the user left it blank.
+          */}}
+          {{- if and .AlertMessage (ne .AlertMessage "N/A")}}
+          <tr><td style="padding: 2px 16px 2px 0; vertical-align: top;">Alert Message:</td><td style="padding: 2px 0; vertical-align: top;">{{.AlertMessage}}</td></tr>
+          {{- end}}
+        </tbody>
+      </table>
+
+      <br/>
+
+      {{/*
+        Impact + remediation, verbatim from the spec. The configure URL is appended after
+        "Settings -> OAuth Access Token:" only when x_tibco_token_settings_url is present (otherwise the
+        line ends at "OAuth Access Token"); it is server-constructed and sanitized by html/template in
+        this href context.
+      */}}
+      <div style="padding: 0 40px; text-align: left;">
+        <p style="margin: 0;"><span style="font-weight: 400;">
+          After this token expires, any scripts, integrations or CI/CD pipelines that use it to call
+          the TIBCO<sup>&reg;</sup> Platform APIs will stop working.
+        </span></p>
+        <br/>
+        <p style="margin: 0;"><span style="font-weight: 400;">To avoid disruption:</span></p>
+        <ol style="margin: 0; padding-left: 20px; font-weight: 400;">
+          <li>Sign in to your Control Plane and go to Settings &rarr; OAuth Access Token{{with index .Annotations "x_tibco_token_settings_url"}}: <a href="{{.}}" target="_blank" style="color: inherit; text-decoration: underline;">{{.}}</a>{{end}}</li>
+          <li>Generate a new token and update it everywhere the current token is used.</li>
+          <li>Owner should revoke the token. You'll stop receiving these reminders once it's revoked or expires.</li>
+        </ol>
+      </div>
+
+      <br/>
+
+      <p style="margin: 0; padding: 8px 0px 8px 8px; text-align: center;">
+        {{- if ne (index .Annotations "x_tibco_days_remaining") "1"}}You will receive this email daily until the token is revoked or expires. {{end -}}
+        For any other questions, reach out to
+        <a href="https://support.tibco.com" target="_blank" style="color: inherit; text-decoration: underline;">TIBCO Support</a>.
+      </p>
+
+      <br/>
+
+      <div style="padding: 0 40px; text-align: left;">
+        <span style="font-weight: 400;">
+          Thank you,<br/>
+          <em>The TIBCO<sup>&reg;</sup> Platform Team</em>
+        </span>
+      </div>
+
+    </div>
+
+    {{template "email-footer" .}}
+
+</div>
+</body>
+</html>

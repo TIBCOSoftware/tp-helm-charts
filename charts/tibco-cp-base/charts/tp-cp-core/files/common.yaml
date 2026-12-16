@@ -30,8 +30,6 @@ orchestrator:
   psqlMaxOpenConnections: "30"
   psqlMaxIdleConnections: "7"
   enableArn: "true"
-  # PCP-21101 (orch-mon merge): tunables for the in-process monitoring code, externalized from
-  # hardcoded constants. Defaults match the previous compiled-in values.
   appRegistrationBatchSize: "50"
   cpAgentHttpTimeout: "30"
 
@@ -59,19 +57,6 @@ web-server:
 
 user-subscriptions:
   appNameMaxLength: "63"
-  # PCP-19871 (orch-mon merge): 200 -> 300 open, 50 -> 75 idle.
-  #
-  # user-subscriptions absorbs most of the decommissioned monitoring-service's 150/35. After
-  # PCP-21101 the orchestrator's monitoring code reaches the database through UTM rather than its
-  # own pool, so every monitoring read and write — agent payloads, capability and service rows,
-  # both monitoring pages — arrives here as HTTP and is served from THIS pool. The orchestrator's
-  # own 30/7 is deliberately unchanged: it gained HTTP clients, not database connections.
-  #
-  # The remainder of monitoring's budget went to cp-cronjobs, which does its share as direct SQL
-  # (see tp-cp-cronjobs.consts.psqlMaxOpenConnections). Total after the merge is 375 against 410
-  # before it, so the merge removes a service without raising the fleet's connection ceiling.
-  #
-  # Per POD, not per service: the HPA runs minReplicas=replicaCount and maxReplicas=replicaCount+2.
   psqlMaxOpenConnections: "300"
   psqlMaxIdleConnections: "75"
   psqlConnectionMaxLifeTime: "300"
@@ -83,6 +68,19 @@ cronjobs:
   scheduleFrequencyForProvisionInfraCapabilitiesJob: "@every 1m"
   infraCapabilityProvisionTimeoutSeconds: "300"
   mvRefreshTimeoutSeconds: "60"
+  scheduleFrequencyForLicenseExpiryAlertJob: "@daily"
+  # Minimum gap between two license expiry alert dispatches, in milliseconds. The orchestrator's
+  # email alert sender draws one token per alert per email receiver from a process-wide bucket
+  # refilled at one token per second, so a backlog of due licenses would otherwise be throttled
+  # there. Set to "0" to disable pacing.
+  licenseExpiryAlertDispatchIntervalMs: "1000"
+  # How often the token expiry alert job runs (same daily cadence as the license alert job above).
+  scheduleFrequencyForTokenExpiryAlertJob: "@daily"
+  # Minimum gap between two token expiry alert dispatches, in milliseconds. Same bucket-pacing
+  # rationale as the license job above: the orchestrator's email alert sender draws one token per
+  # alert per email receiver from a process-wide bucket refilled at one token per second, so a
+  # backlog of due named tokens would otherwise be throttled there. Set to "0" to disable pacing.
+  tokenExpiryAlertDispatchIntervalMs: "1000"
 
 ##############################################################################################
 
