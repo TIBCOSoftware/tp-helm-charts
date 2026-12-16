@@ -1,7 +1,71 @@
 TIBCO Platform MCP Gateway — chart {{ .Chart.Version }}
+{{- /* PCP-28208 (D5): trust mode was retired. A leftover true at either key (the lite one, or full mode's global
+       one, e.g. replayed by --reuse-values) is ignored; say so ONCE, in both modes. toString also catches a
+       string "true" (--set-string). False or absent prints nothing, and nothing here ever fails the render.
+       Helm prints only the top-level chart's NOTES, so this reaches a direct install/upgrade of this chart. */}}
+{{- $trustLeftLite := eq (lower (toString (dig "trustCPNetwork" false (.Values.tibcoProxy | default dict)))) "true" }}
+{{- $trustLeftGlobal := eq (lower (toString (dig "tpMcpGateway" "tibcoProxy" "trustCPNetwork" false (.Values.global | default dict)))) "true" }}
+{{- if or $trustLeftLite $trustLeftGlobal }}
+
+{{ if $trustLeftLite }}tibcoProxy{{ else }}global.tpMcpGateway.tibcoProxy{{ end }}.trustCPNetwork is ignored since 1.23.0: trust mode was removed. No action needed; it disappears on an upgrade without --reuse-values or from a current Hub command.
+{{ end }}
 
 {{- if .Values.lite.enabled }}
 Mode: lite (single pod, SQLite + memory cache).
+{{- /* PCP-25915: the EFFECTIVE auth posture, resolved with lite-deployment.yaml's layering (lite.config,
+       then global.tpMcpGateway.config over it, then lite.insecureLocalDev over both) so this line cannot
+       contradict the render. deepCopy because mergeOverwrite mutates its first argument. */}}
+{{- $authCfg := mergeOverwrite (deepCopy (.Values.lite.config | default dict)) (dig "tpMcpGateway" "config" dict (.Values.global | default dict)) }}
+{{- if eq (toString .Values.lite.insecureLocalDev) "true" }}
+{{- /* PCP-28208: while the proxy fronts the pod the gateway ignores ALLOW_UNAUTHENTICATED_ADMIN (its open-auth
+       neutralisation), so the anonymous-administrator warning holds only for a pod with no proxy. */}}
+{{- if include "tp-mcp-gateway.liteProxyFronts" . }}
+
+⚠  lite.insecureLocalDev=true: authentication is relaxed, but the gateway ignores
+   ALLOW_UNAUTHENTICATED_ADMIN while the proxy fronts the pod (with the gateway image this chart pins;
+   an older lite.image does not), so a request without credentials is not given administrator
+   access. For local development only.
+{{- else }}
+
+⚠  lite.insecureLocalDev=true: authentication is OFF and a request without credentials is given
+   administrator access. For local development only — never on a gateway anything else can reach.
+{{- end }}
+{{- else if not (and (eq (toString (get $authCfg "AUTH_REQUIRED")) "true") (eq (toString (get $authCfg "MCP_REQUIRE_AUTH")) "true") (ne (toString (get $authCfg "ALLOW_UNAUTHENTICATED_ADMIN")) "true")) }}
+
+⚠  Authentication is NOT fully required: AUTH_REQUIRED={{ get $authCfg "AUTH_REQUIRED" }},
+   MCP_REQUIRE_AUTH={{ get $authCfg "MCP_REQUIRE_AUTH" }}, ALLOW_UNAUTHENTICATED_ADMIN={{ get $authCfg "ALLOW_UNAUTHENTICATED_ADMIN" }}
+   (lite.config / global.tpMcpGateway.config). A request without credentials may reach the gateway.
+{{- end }}
+{{- /* PCP-28396: the VS-open waiver, on from the named value or global.tpMcpGateway.config
+       (tp-mcp-gateway.vsOpenOverridesGlobalAuthOn). "although MCP_REQUIRE_AUTH is on" only when this render's
+       effective value says so (the $authCfg layering above, then insecureLocalDev; unset inherits AUTH_REQUIRED,
+       both default true). Lite runs a single worker, so the FULL multi-worker caveat does not apply. */}}
+{{- if eq (include "tp-mcp-gateway.vsOpenOverridesGlobalAuthOn" .Values.global) "true" }}
+{{- $vsReq := "true" }}
+{{- if eq (toString .Values.lite.insecureLocalDev) "true" }}{{- $vsReq = "false" }}
+{{- else if hasKey $authCfg "MCP_REQUIRE_AUTH" }}{{- $vsReq = toString (get $authCfg "MCP_REQUIRE_AUTH") }}
+{{- else if hasKey $authCfg "AUTH_REQUIRED" }}{{- $vsReq = toString (get $authCfg "AUTH_REQUIRED") }}
+{{- end }}
+
+⚠  MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH is on (global.tpMcpGateway.auth.vsOpenOverridesGlobalAuth or
+   global.tpMcpGateway.config): EVERY Virtual Server with require_auth off and no OAuth serves callers
+   WITHOUT a token{{ if eq (include "tp-mcp-gateway.pydanticTrue" $vsReq) "true" }}, although MCP_REQUIRE_AUTH is on{{ end }}.
+   Behind an Authorization Code upstream the user's identity is bound to an anonymous session that
+   anyone holding the session id can use.
+{{- end }}
+{{- /* Only when the sidecar is present at all (the same condition as $proxyFronts in lite-deployment.yaml):
+       without it there is no cp-internal listener to speak of. */}}
+{{- if and (not (include "tp-mcp-gateway.cpInternalRouted" .)) (or .Values.tibcoProxy.enabled .Values.discovery.enabled) }}
+
+No CP->DP route (haproxy.enabled=false): no Control Plane (cp-internal) port is published and the
+proxy is told not to listen on one (TIBCO_PROXY_CP_INTERNAL_ENABLED=false, PCP-25915). A tibco-proxy
+image that predates tp-mcp-gateway#470 ignores that and still listens on it at the pod IP.
+{{- end }}
+{{- /* PCP-28208: a routed lite listener (the only lite shape that has one) with an identity value missing.
+       Worded without the Service port, which only the FULL lines name. */}}
+{{- if and (include "tp-mcp-gateway.cpInternalRouted" .) (include "tp-mcp-gateway.liteProxyFronts" .) }}
+{{- include "tp-mcp-gateway.cpInternalIdentityWarning" . }}
+{{- end }}
 {{- if .Values.dialHome.enabled }}
 
 Dial-home is ENABLED — the gateway dials home to:
@@ -17,19 +81,20 @@ then enable dial-home (NEVER pass the token via --set):
   kubectl create secret generic <token-secret> --from-file=token=<token-file>
   helm upgrade --install {{ .Release.Name }} <chart> \
     -f values.yaml -f values-lite.yaml \
+    --set haproxy.enabled=false \
+    --set discovery.enabled=false \
     --set tibcoProxy.enabled=true \
     --set dialHome.enabled=true \
     --set dialHome.hub.url=<wss://hub-host/.../ws> \
     --set dialHome.hub.bootstrapTokenSecret.name=<token-secret> \
-    --set dialHome.image.tag=<agent-image-tag>
+    --set dialHome.image.tag=<agent-image-tag> \
+    --set dialHome.image.digest=<agent-image-digest>
 
-  ⚠ PRODUCTION: dial-home requires tibcoProxy.enabled=true. Do NOT leave
-  trustCPNetwork=true (POC/dev only — it skips CIC token validation);
-  wire CP_DOMAIN + cp-proxy/IdM and set it false for a hardened trust posture.
-  Mind WHICH key (PCP-23986): lite reads tibcoProxy.trustCPNetwork, full mode reads
-  global.tpMcpGateway.tibcoProxy.trustCPNetwork — the sub-chart cannot see a top-level
-  value. Setting the wrong one in full mode is a silent no-op; the chart now refuses
-  that render rather than letting you believe trust is off when it is not.
+  dial-home requires tibcoProxy.enabled=true and haproxy.enabled=false; the cp-internal port is
+  neither published nor listened on, and it always verifies tokens.
+  Set the agent's tag and digest TOGETHER, from one build (or omit both to run the build this
+  chart pins). A tag set alone runs that tag unpinned; this chart's own tag beside another
+  build's digest is refused.
 {{- end }}
 
 Egress posture (outbound-only — PCP-20287/B4):
@@ -40,10 +105,12 @@ Egress posture (outbound-only — PCP-20287/B4):
     tp-mcp-gateway-proxy → CP, and backend MCP targets are DENIED unless added to
     dialHome.egress.extraEgress. extraEgress is raw passthrough (NOT validated) — an
     entry with an empty/omitted `to:` is allow-all and defeats the posture; use
-    constrained ipBlock/selectors. On a TIBCO DP also set
-    global.networkPolicy.internetAll=disable for a true lock-down (NPs are additive).
+    constrained ipBlock/selectors. On a TIBCO DP this NP is ADDITIVE to the platform's
+    namespace policies and cannot remove what they admit (e.g. egress to other pods in the
+    same DP); global.networkPolicy.internetAll=disable only drops the platform's PUBLIC-
+    INTERNET egress for the pod — it is NOT a full lock-down.
 {{- else }}
-  The gateway makes ONE outbound WSS:443 to the Hub and needs ZERO inbound. To enforce
+  The gateway makes ONE outbound WSS:443 to the Hub and needs no inbound route. To enforce
   this on a bare cluster, supply the Hub's IP CIDR(s) and enable the opt-in egress NP:
     --set dialHome.egress.enabled=true \
     --set dialHome.egress.hubCIDRs[0]=<hub-ip>/32
@@ -141,6 +208,74 @@ Storage posture (PCP-24264):
   created, so neither is retroactive to a PVC that already exists.
 {{- else }}
 Mode: full (mcp-stack: PostgreSQL + Redis).
+{{- /* PCP-28396: the VS-open waiver (see the lite branch). The MCP_REQUIRE_AUTH clause uses the FULL pod's resolved
+       value (tp-mcp-gateway.fullGatewayEnvValue: unset inherits AUTH_REQUIRED, both default true; an unresolvable
+       value is not claimed). FULL adds the multi-worker caveat. */}}
+{{- if eq (include "tp-mcp-gateway.vsOpenOverridesGlobalAuthOn" .Values.global) "true" }}
+{{- $vsMs := index .Values "mcp-stack" | default dict }}
+{{- $vsReq := include "tp-mcp-gateway.fullGatewayEnvValue" (dict "global" .Values.global "ms" $vsMs "key" "MCP_REQUIRE_AUTH") }}
+{{- if eq $vsReq "<unset>" }}{{- $vsReq = include "tp-mcp-gateway.fullGatewayEnvValue" (dict "global" .Values.global "ms" $vsMs "key" "AUTH_REQUIRED") }}{{- end }}
+{{- if eq $vsReq "<unset>" }}{{- $vsReq = "true" }}{{- end }}
+
+⚠  MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH is on (global.tpMcpGateway.auth.vsOpenOverridesGlobalAuth or
+   global.tpMcpGateway.config): EVERY Virtual Server with require_auth off and no OAuth serves callers
+   WITHOUT a token{{ if eq (include "tp-mcp-gateway.pydanticTrue" $vsReq) "true" }}, although MCP_REQUIRE_AUTH is on{{ end }}.
+   Behind an Authorization Code upstream the user's identity is bound to an anonymous session that
+   anyone holding the session id can use.
+   With more than one gateway worker, a request forwarded to another worker is still refused (a
+   gateway defect), so the waiver is unreliable on this FULL gateway.
+{{- end }}
+{{- /* PCP-26327: the FULL cp-internal posture. The lite-branch advisory above never reaches a FULL install.
+       The listener exists only when the proxy fronts the gateway: the same condition as $proxyFronts in
+       charts/mcp-stack/templates/deployment-mcpgateway.yaml (KEEP IN SYNC). */}}
+{{- $fullG := .Values.global | default dict }}
+{{- /* PCP-28208: trust mode was retired, so the port either is not rendered or verifies; the NETWORK TRUST arm is
+       gone (a leftover key prints only the one "ignored" line at the top). */}}
+{{- if not (or (dig "tpMcpGateway" "tibcoProxy" "enabled" false $fullG) (dig "tpMcpGateway" "discovery" "enabled" true $fullG)) }}
+  Control Plane port (Service port 81): not rendered (tibcoProxy and discovery are both off).
+{{- else }}
+  Control Plane port (Service port 81): verifies Control Plane tokens. It
+  needs the Data Plane's CP Proxy capability and global.cp.dataplaneId/subscriptionId;
+  without them that port answers 503 (the external port and the probes are unaffected).
+{{- include "tp-mcp-gateway.cpInternalIdentityWarning" . }}
+{{- /* PCP-28208 (plan §4.6 (f), R20): a mesh sidecar that forwards inbound traffic to 127.0.0.1 makes every caller
+       look in-pod. The only pod metadata this chart lets an operator set is FULL mode's
+       mcp-stack.mcpContextForge.extraPodLabels (neither mode has a podAnnotations hook), and Istio honours the
+       sidecar.istio.io/inject LABEL, so that is what is read here. Only the Istio label is a real injection
+       request detectable at render time: Linkerd injects from the linkerd.io/inject ANNOTATION (pod or namespace),
+       which no hook here can set or see, so the linkerd.io/inject label arm is best-effort (it catches an operator
+       who wrote the annotation as a label, which injects nothing). Namespace-level injection of either mesh is
+       invisible to a render: README names the kubectl check, the only real Linkerd guard. Inside the
+       proxy-fronts arm, so a pod with tibcoProxy and discovery off prints nothing. */}}
+{{- $podLabels := dig "mcpContextForge" "extraPodLabels" dict (index .Values "mcp-stack" | default dict) | default dict }}
+{{- if or (eq (lower (toString (get $podLabels "sidecar.istio.io/inject"))) "true") (has (lower (toString (get $podLabels "linkerd.io/inject"))) (list "enabled" "ingress")) }}
+
+⚠  A service-mesh sidecar is requested on a pod whose gateway trusts loopback callers; a mesh that forwards inbound traffic to 127.0.0.1 makes every caller look in-pod. Do not inject a mesh sidecar into this pod.
+{{- end }}
+{{- end }}
+{{- /* PCP-25915: the route-less gating is LITE ONLY (the mcp-stack sub-chart cannot read haproxy.enabled). */}}
+{{- if and (not .Values.haproxy.enabled) (or (dig "tpMcpGateway" "tibcoProxy" "enabled" false $fullG) (dig "tpMcpGateway" "discovery" "enabled" true $fullG)) }}
+  No CP->DP route (haproxy.enabled=false), but FULL mode still publishes the Control Plane port
+  and runs its listener: removing it without a route is lite-only (PCP-25915).
+{{- end }}
+{{- /* PCP-27711: an UPGRADE whose FULL gateway will run OBSERVABILITY_ENABLED "false" from the sub-chart's map
+       while otel is on. Before this change the pod ran "true" here whatever that map said, and a
+       --reuse-values upgrade replays the old chart default "false" into it, so in-DB recording stops. The
+       template cannot tell that replayed default from an operator's choice, so this only names it. Silent when
+       the shared map sets the key (it is mounted last and wins). A null shared value is UNSET, the same rule as
+       the shared gateway-cfg map and lite. The per-mode map is read with get, not dig: dig fails on a null map. */}}
+{{- $obsShared := dig "tpMcpGateway" "config" dict $fullG | default dict }}
+{{- $obsPerMode := get (get (get (index .Values "mcp-stack" | default dict) "mcpContextForge" | default dict) "config" | default dict) "OBSERVABILITY_ENABLED" }}
+{{- $obsSharedSet := and (hasKey $obsShared "OBSERVABILITY_ENABLED") (not (kindIs "invalid" (get $obsShared "OBSERVABILITY_ENABLED"))) }}
+{{- if and .Release.IsUpgrade (dig "otel" "enabled" false $fullG) (not $obsSharedSet) (eq (lower (trim (toString $obsPerMode))) "false") }}
+
+⚠  PCP-27711: in-DB recording (OBSERVABILITY_ENABLED, the Hub Dashboard and Traces data) is OFF
+   after this upgrade: mcp-stack.mcpContextForge.config.OBSERVABILITY_ENABLED is "false", which an
+   upgrade with --reuse-values replays from the old chart default. Earlier charts recorded anyway
+   while global.otel.enabled was true. To keep recording, upgrade again with
+     --set-string global.tpMcpGateway.config.OBSERVABILITY_ENABLED=auto
+   ("auto" follows global.otel.enabled; "true" forces it on). Ignore this if "false" is intended.
+{{- end }}
 {{- /* PCP-24264: the storage-posture block above is lite-only, which left FULL-mode operators
        told nothing about the volumes this chart still provisions for them. On the SHIPPED full
        default (postgres.external.enabled=true) there is no PostgreSQL PVC, but the bundled Redis
@@ -185,13 +320,13 @@ Mode: full (mcp-stack: PostgreSQL + Redis).
    interruption, and the gateway pods need a restart too so they pick up the new value:
      kubectl -n {{ .Release.Namespace }} rollout restart deployment {{ .Release.Name }}-mcp-stack-mcpgateway
 {{- else if not $redisCurrentPw }}
-{{- if not (dig "redis" "auth" "existingSecret" "" $msRedis) }}
+{{- if not (or (dig "redis" "auth" "existingSecret" "" $msRedis) (dig "redis" "auth" "password" "" $msRedis)) }}
 
-⚠  no existing password found (first install, or a client-side render such as ArgoCD/Flux
-   that cannot look one up): a new Redis password is generated on every render. Expected and
-   harmless on a one-time live install; if this is a GitOps tool re-rendering on every sync,
-   set redis.auth.existingSecret to stop it minting (and restarting Redis + the gateway)
-   every time.
+⚠  no stored Redis password was found, so this install generated one. It is kept
+   (helm.sh/resource-policy: keep) and every later upgrade reuses it. A render that cannot see
+   the cluster (helm template, a client-side --dry-run, a GitOps tool that renders with helm
+   template) refuses to generate one instead (PCP-27135): for such a flow set
+   redis.auth.existingSecret to a Secret of your own.
 {{- end }}
 {{- end }}
 {{- end }}
@@ -232,6 +367,83 @@ Mode: full (mcp-stack: PostgreSQL + Redis).
      • a CP DBCONFIG resource (global.cp.resources.dbconfig.*), or
      • postgres.external.existingSecret=<secret holding the user/password>, or
      • explicit mcp-stack.postgres.external.user + mcp-stack.postgres.external.password
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* PCP-25655: the private CP->DP route shares (or may share) its proxy with the public edge. Reporting
+       only (the combination is legal); the same verdict is on the objects as
+       platform.tibco.com/private-route-exposure. Ingress-family and Gateway API are independent selectors,
+       so either may be the shared one. "not-detected" prints nothing here and is NOT proof of isolation. */}}
+{{- $exIng := include "tp-mcp-gateway.privateRouteExposure" (dict "ctx" $ "selector" "ingress") }}
+{{- $exGw := include "tp-mcp-gateway.privateRouteExposure" (dict "ctx" $ "selector" "gwapi") }}
+{{- if and .Values.haproxy.enabled (or (has $exIng (list "shared" "possible")) (has $exGw (list "shared" "possible"))) }}
+
+⚠  PCP-25655: the PRIVATE CP->DP route {{ if or (eq $exIng "shared") (eq $exGw "shared") }}shares{{ else }}may share (one ingressClassName is empty, so it takes the cluster default){{ end }} its proxy with the PUBLIC edge.
+   The private route carries the whole gateway surface (the Control Plane's admin and sync calls use
+   it) on the cp-internal port. The proxy picks a route by the Host header, so a client that can reach
+   the public edge and sends the private route's Host gets that surface. Measured once on a
+   haproxytech controller: /servers, /tools and /admin/servers answered 200 without credentials.
+   A source-IP allow-list on the private route is NOT a fix (NodePort/LB SNAT, a spoofable
+   X-Real-IP, and a CP->DP hop whose pod IP changes). Fix: put global.cp.routeResources on a proxy
+   that is not externally reachable — its own ingress class served by its own controller (a second
+   class on the same controller is not separation), a separate OpenShift router shard, or a
+   separate Gateway. Find affected Data Planes with:
+     kubectl get ingress -A -l 'platform.tibco.com/private-route-exposure in (shared,possible)'
+   (also query httproute / route where the Gateway API or OpenShift is installed).
+{{- end }}
+{{- /* PCP-27732: a FULL gateway behind the OpenShift router. Says whether the public MCP endpoint is on and, when it
+       is off, which of the gate inputs turned it off, using the very templates the Route and the proxy
+       listener are gated on (so this cannot report a state the render did not produce). */}}
+{{- $osG := .Values.global | default dict }}
+{{- if and (not .Values.lite.enabled) (eq (include "tp-mcp-gateway.canonicalIngressController" (dig "cp" "resources" "ingress" "ingressController" "" $osG)) "openshiftRouter") }}
+{{- $osPP := include "tp-mcp-gateway.pathPrefix" . }}
+
+Public MCP endpoint behind the OpenShift router (PCP-27732):
+{{- if eq (include "tp-mcp-gateway.openshiftFullServersRoute" .) "true" }}
+  ON  https://{{ dig "cp" "resources" "ingress" "fqdn" "" $osG }}{{ $osPP }}/servers/<server-id>/mcp   (legacy SSE: .../sse, .../message)
+  The {{ $osPP }}/servers Route targets the tp-mcp-gateway-proxy's ext-public listener (Service port 82), which
+  refuses every other path under /servers: the server registry and REST API stay on the private CP->DP route.
+  Needs a tp-mcp-gateway-proxy image that has the ext-public listener (TIBCO_PROXY_EXT_PUBLIC_PORT; this chart
+  runs {{ dig "tpMcpGateway" "tibcoProxy" "image" "tag" "" $osG }}). An older
+  proxy image never opens it, and {{ $osPP }}/servers answers 503 (fail closed) until the image is moved forward.
+  The prefix reaches the proxy from the fixed-name ConfigMap {{ .Release.Name }}-proxy-ext-public (like
+  {{ .Release.Name }}-oauth), so after a publicApi.pathPrefix change restart the pods:
+    kubectl -n {{ .Release.Namespace }} rollout restart deployment {{ .Release.Name }}-mcp-stack-mcpgateway
+{{- else }}
+  OFF  a FULL gateway has no public MCP endpoint here (the OAuth and discovery Routes are published). Why:
+{{- if not (or (dig "tpMcpGateway" "tibcoProxy" "enabled" false $osG) (dig "tpMcpGateway" "discovery" "enabled" true $osG)) }}
+    no tp-mcp-gateway-proxy fronts the gateway (global.tpMcpGateway.tibcoProxy.enabled and
+    global.tpMcpGateway.discovery.enabled are both false), so a Route would reach the raw gateway with no filter.
+{{- else if eq (include "tp-mcp-gateway.extAllowlist" $osG) "off" }}
+    global.tpMcpGateway.tibcoProxy.extAllowlist is "off" (the PCP-26950 posture). Set it to "auto" to publish
+    the MCP transports through the proxy's filtered ext-public listener.
+{{- else }}
+{{- $osArgs := dict "global" $osG "ms" (index .Values "mcp-stack" | default dict) }}
+{{- $osOpaque := eq (include "tp-mcp-gateway.fullGatewayExtraEnvFromOpaque" $osArgs) "true" }}
+{{- if $osOpaque }}
+    mcp-stack.mcpContextForge.extraEnvFrom is not the chart's own list ({{ .Release.Name }}-oauth, then
+    {{ .Release.Name }}-gateway-cfg-<sha8>), and a render cannot read what the ConfigMaps/Secrets it names hold. So the
+    gateway's auth posture and APP_ROOT_PATH are unresolvable here and count as open / drifted. Set MCP_REQUIRE_AUTH
+    "true", AUTH_REQUIRED "true", ALLOW_UNAUTHENTICATED_ADMIN "false" and APP_ROOT_PATH {{ $osPP | quote }} as literal
+    mcp-stack.mcpContextForge.extraEnv entries (they outrank every envFrom source), or restore the chart's list.
+{{- end }}
+{{- if eq (include "tp-mcp-gateway.openshiftFullServersAuthOpen" $osArgs) "true" }}
+    the gateway's effective auth posture lets a caller without a Bearer token reach the MCP transports, or cannot be
+    resolved at render time (MCP_REQUIRE_AUTH={{ include "tp-mcp-gateway.fullGatewayEnvValue" (merge (dict "key" "MCP_REQUIRE_AUTH") $osArgs) | quote }}, AUTH_REQUIRED={{ include "tp-mcp-gateway.fullGatewayEnvValue" (merge (dict "key" "AUTH_REQUIRED") $osArgs) | quote }}, ALLOW_UNAUTHENTICATED_ADMIN={{ include "tp-mcp-gateway.fullGatewayEnvValue" (merge (dict "key" "ALLOW_UNAUTHENTICATED_ADMIN") $osArgs) | quote }}),
+    so it is not published to the internet, and the proxy does not open its ext-public listener either (a pod
+    started under this posture is never an endpoint of the Route). A release upgraded with --reuse-values keeps the
+    1.22 FULL "false"/"false"/"true"; set global.tpMcpGateway.config MCP_REQUIRE_AUTH "true", AUTH_REQUIRED "true" and
+    ALLOW_UNAUTHENTICATED_ADMIN "false" (and no mcp-stack.mcpContextForge.extraEnv override of them; an extraEnv
+    valueFrom cannot be read by a render).
+{{- end }}
+{{- if eq (include "tp-mcp-gateway.openshiftFullServersAppRootDrift" .) "true" }}
+    the gateway's effective APP_ROOT_PATH ({{ include "tp-mcp-gateway.fullGatewayAppRootPath" . | quote }}) outranks publicApi.pathPrefix
+    ({{ $osPP | quote }}), so the gateway serves /servers under a path the Route and the proxy allowlist do not name
+    ("<unresolvable>": an mcp-stack.mcpContextForge.extraEnv valueFrom, or the extraEnvFrom list above). Remove the
+    override (global.tpMcpGateway.config.APP_ROOT_PATH, or an extraEnv entry, which outranks it) or make the two
+    equal. (Unless the auth posture above closed it too, the ext-public listener stays open; it is simply not
+    published.)
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

@@ -40,7 +40,12 @@ global:
   imagePullSecrets: []
   # See "Network policy labels" comment block above for the contract.
   networkPolicy:
-    internetAll: enable        # "enable" allows outbound internet (e.g. external SOAP/REST/WSDL); "disable" blocks it
+    # "enable" labels the gateway pod so the DP namespace policy admits egress to PUBLIC
+    # internet CIDRs (e.g. external SOAP/REST/WSDL); "disable" withholds that label, so the
+    # pod gets NO public-internet egress from the platform policy. It does NOT isolate the
+    # pod: the DP namespace default policy still admits egress to same-DP namespaces/pods,
+    # and any NetworkPolicy you add (e.g. dialHome.egress) only ADDS allowed egress.
+    internetAll: enable
   # =====================================================================
   # Full-mode sidecar toggles
   # =====================================================================
@@ -84,9 +89,13 @@ global:
     # WHAT DOES **NOT** BELONG HERE — anything whose correct value differs by mode.
     # Putting one of these here silently changes a mode's behaviour:
     #   CACHE_TYPE                   lite "memory"  vs full "redis"   (architectural)
-    #   AUTH_REQUIRED                lite "true"    vs full "false"
-    #   MCP_REQUIRE_AUTH             lite "true"    vs full "false"
-    #   ALLOW_UNAUTHENTICATED_ADMIN  lite "false"   vs full "true"
+    #   AUTH_REQUIRED · MCP_REQUIRE_AUTH · ALLOW_UNAUTHENTICATED_ADMIN
+    #                                (PCP-27654: BOTH modes now default to the safe "true" / "true" /
+    #                                 "false", yet each keeps its own block. A chart default here would
+    #                                 override `lite.config`, the mode's own block (values-standalone.yaml
+    #                                 states lite's closed posture there, PCP-25915). MCP Hub's recipe pins
+    #                                 the safe pair here for the gateways IT installs, because its upgrades
+    #                                 reuse values.)
     #   DATABASE_URL                 lite sqlite    vs full postgres  (would break full)
     #   HOST · GUNICORN_WORKERS · DB_SQLITE_BUSY_TIMEOUT · PLUGINS_CONFIG_FILE ·
     #   MCP_CLIENT_AUTH_ENABLED      (lite-only — lite-runtime specific, or dynamically
@@ -99,6 +108,44 @@ global:
     #   APP_ROOT_PATH · MCPGATEWAY_SESSION_AFFINITY_ENABLED  (full-only)
     #   MCPGATEWAY_FEDERATION_SERVER_REQUESTS_ENABLED  (set per mode, PCP-25546)
     # Those stay in `lite.config` / `mcp-stack.mcpContextForge.config` respectively.
+    #
+    # ⛔ NEVER the gateway's five generated keys (PCP-27135): JWT_SECRET_KEY, AUTH_ENCRYPTION_SECRET,
+    # PLATFORM_ADMIN_PASSWORD, BASIC_AUTH_PASSWORD, DEFAULT_USER_PASSWORD. The gateway reads each of them
+    # through one explicit env entry, from the chart's own Secret or from the Secret named in
+    # lite.existingSecret / mcp-stack.mcpContextForge.existingSecret, so this map does not override them,
+    # and a render that finds one here refuses (one in lite.config or mcp-stack.mcpContextForge.config
+    # too). Set them under lite.secret / mcp-stack.mcpContextForge.secret, or in that Secret.
+    #
+    # ⚠️ APP_ROOT_PATH IS THE ONE EXCEPTION SINCE PCP-25555, and an operator needs to be told.
+    # In FULL mode templates/oauth-configmap.yaml now writes APP_ROOT_PATH UNCONDITIONALLY from
+    # publicApi.pathPrefix (including "") whenever <release>-oauth renders, and that ConfigMap is
+    # mounted AFTER mcp-stack.mcpContextForge.config in envFrom — so a value set THERE is now
+    # silently outranked. The override is not removed, it MOVES: set
+    # `global.tpMcpGateway.config.APP_ROOT_PATH` HERE instead. It renders into the
+    # content-addressed <release>-gateway-cfg-<sha8>, which is mounted LAST and therefore still
+    # wins, and whose changing name also rolls the pods. Lite ignores it (it is in the "has NO
+    # effect" list below, owned by publicApi.pathPrefix), so setting it here cannot leak into lite.
+    #
+    # PCP-27711 — OBSERVABILITY_ENABLED (the gateway's in-DB recording of per-call traces and
+    # metrics, which feeds the Hub Dashboard and Traces views) is settable here, in lite.config or in
+    # mcp-stack.mcpContextForge.config; whichever map names it decides, this one over both. "true" /
+    # "false" are taken as written. "auto" or "" (any case, trimmed; the vendored sub-chart's default is
+    # "") and unset everywhere all mean "follow global.otel.enabled": each mode then renders "true" /
+    # "false" from it, which is what it ran before the fix, when both deployment templates hard-coded
+    # "true" under global.otel.enabled. The sentinel is resolved in every render path (lite env, the
+    # sub-chart's ConfigMap and the gateway-cfg map here), so the gateway never receives ""/"auto".
+    # It has NO chart default here on purpose: one would mask the per-mode maps and change every
+    # gateway-cfg hash. global.otel.enabled now controls only the OTLP export. MCP Hub's recipe pins
+    # "auto" here (Hub gateways follow otel, and the resolved value masks a --reuse-values "false"),
+    # and its deploy wizard's switch writes an explicit value here after it.
+    # ⚠️ A per-mode-only change does NOT roll FULL pods: mcp-stack.mcpContextForge.config renders a
+    # fixed-name ConfigMap with no checksum on the pod. Set it here (content-addressed, rolls the pods)
+    # or restart the gateway after changing it there.
+    # ⚠️ `helm upgrade --reuse-values` of a FULL install (not deployed by MCP Hub): the replayed values
+    # carry the vendored sub-chart's old default "false", so recording stops after the upgrade even
+    # with otel on (NOTES.txt warns). Set the key here ("auto" or "true") on that upgrade to keep it on.
+    # Lite is unaffected (lite.config never carried the key). Any explicit value already in an override
+    # file (lite.config, mcp-stack.mcpContextForge.config, here) now takes effect; it was ignored before.
     #
     # Operators (and MCP Hub's deploy wizard) override shared gateway settings here — it is the
     # one path that reaches both modes and outranks the chart defaults.
@@ -131,6 +178,13 @@ global:
       # the plugin catalog + governance). Both sides already defaulted to exactly these values.
       MCPGATEWAY_UI_ENABLED: "false"
       MCPGATEWAY_ADMIN_API_ENABLED: "true"
+      # PCP-26460 (parity rule P5): the LLM chat proxy (/llmchat, /llm, /v1 LLM routes, /admin/llm)
+      # is a NON-SUPPORTED surface — it hands no field to any policy — so it is pinned OFF in EVERY
+      # mode. The gateway code default is TRUE (config.py llmchat_enabled), so a mode that does not
+      # render this key silently serves the proxy: full mode only got "false" from the mcp-stack
+      # sub-chart defaults, while lite/CP/standalone rendered nothing. Pinned here so it reaches both.
+      # Guard: dev/mcp-gateway-render-tests/llmchat-disabled-assert.sh.
+      LLMCHAT_ENABLED: "false"
       # PCP-20564: SSRF_ALLOW_PRIVATE_NETWORKS stays "true" on purpose — it is a FUNCTIONAL
       # requirement for TP (MCP servers run on private cluster / on-prem IPs; federation +
       # register-by-URL need RFC-1918 reachability). Its hardening (an egress NetworkPolicy
@@ -175,6 +229,18 @@ global:
       # (checks.inbound_oauth_authz_enforced). Note resources and prompts are not covered by
       # the Permission plugin at all, so neither setting constrains them.
       MCP_INBOUND_OAUTH_REQUIRE_PERMISSION_PLUGIN: "false"
+      # PCP-27716: machine identities for client-credentials (agent) tokens on inbound-OAuth virtual servers.
+      # Empty (default) = OFF: a token with no email-shaped claim gets 401 "OAuth token missing valid email
+      # claim", as before. Set an ordered claim list to admit a RECOGNISED client-credentials token (no email,
+      # no sid, no administrator binding, and a positive client-token signal: sub == azp/client_id; Okta
+      # sub == cid; Entra idtyp=app or sub == oid without scp) as principal:client:<issuer>#<client>, the
+      # identity the Permission plugin, the rate limiter (by_user) and UnifiedPDP then see. Entries: azp,
+      # client_id, appid (Entra issuers only), cid (Okta issuers only), sub, and "keycloak" (also recognise a
+      # Keycloak service account, preferred_username service-account-<azp>). Example: "azp,client_id,appid".
+      # Admitted only while MCP_INBOUND_OAUTH_ALLOW_UNPROVISIONED is "true". Bind a Permission plugin per
+      # virtual server and set MCP_INBOUND_OAUTH_REQUIRE_PERMISSION_PLUGIN "true" when enabling this; the
+      # gateway reports a security warning otherwise. An unknown entry fails the gateway's start.
+      MCP_INBOUND_OAUTH_MACHINE_IDENTITY_CLAIMS: ""
       # PCP-25488: cross-worker RPC forward timeout for the session-affinity broker
       # (tp-mcp-gateway mcpgateway/services/session_affinity.py + config.py). On a multi-replica
       # gateway, a request that lands on a worker which does NOT own the target MCP session is
@@ -207,6 +273,41 @@ global:
       #   RATE_LIMIT_MEDIUM_RPM: "100"         # /servers /tools /gateways /mcp per minute
       #   RATE_LIMIT_LOCKOUT_THRESHOLD: "5"    # violations before lockout
       RATE_LIMITING_ENABLED: "false"
+    # PCP-28396: the gateway's opt-in waiver MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH, as a named value. Default
+    # false: with MCP_REQUIRE_AUTH=true every MCP call needs a token, open Virtual Servers included.
+    # true adds MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH="true" to the shared map above (both modes), and the gateway then
+    # lets a Virtual Server with require_auth=false and no OAuth serve callers WITHOUT a token, while
+    # MCP_REQUIRE_AUTH stays in force for everything else. true or false only (a string "true"/"false" is read
+    # the same; anything else refuses to render).
+    # ⚠️ What it opens:
+    #   * EVERY Virtual Server not explicitly locked down (require_auth=false and no OAuth), not one chosen
+    #     server: an existing open-by-default VS becomes reachable without a token the moment this is on.
+    #   * With an Authorization Code (user-delegated OAuth) upstream behind such a VS, the user's upstream
+    #     identity is bound to an ANONYMOUS MCP session: anyone holding that session id acts as that user.
+    #   * FULL mode with more than one gateway worker: a request forwarded to another worker is still refused
+    #     (gateway defect PCP-25653), so the waiver is unreliable there. LITE runs one worker and is not affected.
+    # How it reaches the pod: LITE renders it into the container env (a flip changes the pod template). FULL
+    # renders it into the DATA of <release>-gateway-cfg-<sha8>, whose NAME still hashes only the raw map above
+    # (a --reuse-values upgrade replays the old chart's extraEnvFrom expression, which computes exactly that),
+    # and a flip rolls the pods through the checksum/vs-open-waiver annotation on the gateway pod template.
+    # MCP Hub does not set this value: its Redeploy toggle writes the raw key
+    # global.tpMcpGateway.config.MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH, which passes through unchanged. true here
+    # while that raw key (any letter case) holds a value that is not a true (true/1/yes/on/t/y) refuses to
+    # render. NOTES.txt warns while the waiver is on from this value or global.tpMcpGateway.config. Deliberately
+    # NOT a key of the config map above: a default there would change every FULL gateway-cfg hash and roll every pod.
+    auth:
+      vsOpenOverridesGlobalAuth: false
+    # PCP-27135, PCP-27253: the gateway's keys record, in both modes, ON by default since PCP-27253: a
+    # ConfigMap <release>-mcp-gateway-secret-keys-record naming the Secret the gateway reads its five
+    # generated keys from. It carries that knowledge across a release with no gateway Deployment (a
+    # reinstall, an uninstall that kept the Secrets), so a reinstall keeps the keys its data is written
+    # with. Across a helm rollback after a lite/full switch the chart Secrets' keys-generation stamps
+    # decide which values are newer (PCP-27253). false turns the record off: the charts then neither read
+    # nor write it, an upgrade keeps the values the gateway's pods read (from the live Deployment), else
+    # the chart's own Secrets' (lite's, or full's), and a reinstall that drops lite.existingSecret cannot
+    # tell that the chart's older Secret is stale (a known limit with it off). true or false only; the name
+    # keeps "experimental" so a value set while it was off still applies.
+    experimentalKeysRecord: true
     discovery:
       enabled: true       # full-mode discovery sidecar (default ON)
       # Image for the full-mode discovery sidecar. The vendored mcp-stack subchart only sees
@@ -222,12 +323,8 @@ global:
       # stale mirror the one drift nothing catches. Do NOT quote and do NOT re-qualify.
       image:
         repository: tp-mcp-discovery
-        # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the discovery image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-        # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-        # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-        # it names the same image under both tags (re-resolved in the registry).
-        tag: "1.22.4"
-        digest: "sha256:61999ded08c9adef0094ce5569a1b72d3662971a47f16a9e738605922df4483e"
+        tag: "1.23.0"
+        digest: "sha256:c3afaa8d8b6edab4302538670d60dd04d8ce279c2e0299e59395118cb97aea5d"
     tibcoProxy:
       enabled: false      # full-mode tp-mcp-gateway-proxy sidecar + gateway auth-rewire (default OFF)
       # Image for the full-mode tp-mcp-gateway-proxy sidecar. Same rationale as discovery.image above:
@@ -237,12 +334,8 @@ global:
       # PCP-23125: BARE NAME, same rules as global.tpMcpGateway.discovery.image above.
       image:
         repository: tp-mcp-gateway-proxy
-        # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the proxy image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-        # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-        # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-        # it names the same image under both tags (re-resolved in the registry).
-        tag: "1.22.4"
-        digest: "sha256:9c4ee0b38b2a99cd4ae05e05123d35b2a2e2c12f6d73eac2534c1cd370ab5452"
+        tag: "1.23.0"
+        digest: "sha256:64cb593357410d65eb30fa45f974ca30c95e4462e78370eaaf8a3002d4eb3140"
       # PCP-23986 — the proxy's two listen ports. THE single authoritative path: the
       # mcp-stack sub-chart can only see global.*, and the parent reads .Values.global
       # freely, so one home serves both lite and full. There is deliberately NO top-level
@@ -257,14 +350,58 @@ global:
       # cluster it fails outright and takes the whole capability down — that was PCP-23986.
       # 8880/8881 and not 8080: the discovery sidecar already holds 8080 in this netns.
       # The Service still publishes 80/81; only targetPort follows these.
+      #
+      # PCP-27732 — externalPublic: the FULL-mode proxy's THIRD listener, `ext-public`, opened only while
+      # extAllowlist (below) publishes a FULL gateway's MCP transports behind an OpenShift router. Must differ
+      # from the two above, the gateway, 8080 and 2020 (the render fails otherwise). Read by full mode only.
       ports:
         external: 8880
         cpInternal: 8881
-      # PCP-23986 — skip CIC token validation and trust the HAProxy network path.
-      # Mirrors the top-level tibcoProxy.trustCPNetwork, which the sub-chart cannot read;
-      # full mode hardcoded "true" before this. Default is UNCHANGED (true) — setting it
-      # false requires CP_DOMAIN + cp-proxy + IdM to be wired.
-      trustCPNetwork: true
+        externalPublic: 8882
+      # PCP-27732 — "auto" (default) | "off". FULL mode, global.cp.resources.ingress.ingressController
+      # openshiftRouter, and a proxy in front of the gateway (tibcoProxy.enabled above OR discovery.enabled):
+      #   auto  the proxy opens `ext-public` (ports.externalPublic), which refuses every path but
+      #         <publicApi.pathPrefix>/servers/<id>/(mcp|sse|message), and a `<pathPrefix>/servers` Route
+      #         targets that port alone: MCP clients reach the gateway at https://<fqdn><pathPrefix>/servers/<id>/mcp
+      #         while the registry/REST paths under /servers stay unpublished (PCP-26950).
+      #   off   no such listener and no FULL `<pathPrefix>/servers` Route (the PCP-26950 posture: a FULL
+      #         gateway has no public MCP endpoint behind the OpenShift router).
+      # auto also requires the gateway's EFFECTIVE auth posture to demand a token (MCP_REQUIRE_AUTH/AUTH_REQUIRED
+      # true, ALLOW_UNAUTHENTICATED_ADMIN false, from whichever source the pod's env applies). If it does not, or
+      # a render cannot read it (an operator-replaced mcp-stack.mcpContextForge.extraEnvFrom, an extraEnv
+      # valueFrom), neither the listener nor the Route renders; literal mcp-stack.mcpContextForge.extraEnv
+      # entries outrank every envFrom source and resolve it. NOTES.txt names the reason.
+      # Needs a tp-mcp-gateway-proxy image that has the ext-public listener; an older image never binds the
+      # port and `<pathPrefix>/servers` answers 503 (fail closed). No effect on any other controller, or in
+      # lite. Absent (an older release's values under --reuse-values) reads as auto; anything but auto/off
+      # fails the render by name.
+      extAllowlist: "auto"
+      # trustCPNetwork was removed in 1.23 (PCP-26261/PCP-28208): the cp-internal port (Service port 81) always
+      # verifies Control Plane tokens, or answers 503. A leftover value is ignored; NOTES prints one line.
+      # PCP-26713 — FULL-MODE mirror of the top-level tibcoProxy.trustedProxies / .trustedHops
+      # (read the explanation there). The sub-chart cannot read the top-level keys, so in full mode
+      # THESE are the ones that render TIBCO_PROXY_TRUSTED_PROXIES / TIBCO_PROXY_TRUSTED_HOPS; setting
+      # only the top-level one in full mode fails the render with a pointer here. "*" or a /0 CIDR
+      # fails the render.
+      trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+      trustedHops: 1
+    # PCP-26713 — TRUSTED_PROXIES and FORWARDED_ALLOW_IPS on the GATEWAY container when NO
+    # tp-mcp-gateway-proxy sidecar fronts it (tibcoProxy off AND discovery off), in BOTH modes.
+    # These say whose X-Forwarded-For the gateway believes for the client IP that a token's
+    # ip_restrictions are checked against (TRUSTED_PROXIES: the app; FORWARDED_ALLOW_IPS:
+    # gunicorn --forwarded-allow-ips). While the sidecar fronts the pod (the default — discovery is
+    # on) this key is NOT read: both render "127.0.0.1,::1", because the sidecar is the only peer
+    # and sends exactly one, already-decided client IP.
+    #
+    # The default, loopback, means "believe no forwarded header": an IP-restricted token is checked
+    # against the ingress controller's pod IP and is refused — fail CLOSED, never spoofable. To
+    # honour client IPs on an unfronted gateway, set the ingress controller's pod range here (every
+    # peer in it can then assert a client IP — keep it as narrow as you can). "*", a /0 CIDR and ""
+    # (which the gateway reads as "*") all fail the render; the gateway itself also refuses every
+    # IP-restricted token while either variable contains "*". Do NOT set TRUSTED_PROXIES /
+    # FORWARDED_ALLOW_IPS in lite.config, config below, mcp-stack.mcpContextForge.config or
+    # .extraEnv — the chart renders both itself and refuses a second copy.
+    gatewayTrustedProxies: "127.0.0.1,::1"
     # PCP-24264 — DECLARED storage posture for the volumes this chart provisions. Read by
     # templates/storage-posture-validate.yaml, which is a render-time guard and emits no manifest.
     #
@@ -294,13 +431,82 @@ global:
       # out of the DP's own values — silenced the guard entirely while changing nothing about
       # where PGDATA lands. Unused unless classKind="shared" AND the PVC is pinned, so the shipped
       # default keeps every existing render byte-identical.
+      # PCP-25060: the pin must NAME A CLASS, and "non-blank" is not the same thing. A pin that
+      # YAML-decodes to NOTHING is refused even with pgClassKind="block" — the `-` sentinel, `""`,
+      # `''`, `!!str`, a block-scalar indicator (`>`, `|`) all decode to the empty string, which
+      # DISABLES dynamic provisioning and binds a class-less pre-provisioned PV; a YAML null
+      # (`null`/`Null`/`NULL`/`~`/`!!null`, or a comment-only pin) is read by the API server as an
+      # ABSENT field (per the Kubernetes API contract), so the default-StorageClass admission controller
+      # is expected to land PGDATA on the CLUSTER DEFAULT, i.e. the very share you just declared. Neither moves PGDATA anywhere, so neither
+      # can spend this escape hatch. The guard decides it by YAML-decoding the pin, not by a list
+      # of spellings, so there is nothing here to keep in sync.
       pgClassKind: ""
   # OpenTelemetry — reads collector endpoints from DP o11y-service ConfigMap.
   # Same pattern as bwprovisioner. Degrades gracefully when o11y not deployed.
   # Uses global: so it flows into the mcp-stack subchart automatically.
+  # PCP-27711: `enabled` controls the OTLP export (OTEL_* entries) only. The gateway's in-DB recording
+  # (OBSERVABILITY_ENABLED) is configured in global.tpMcpGateway.config (see there) and follows this
+  # value only when nothing sets it or it is set to "auto" / "".
   otel:
     enabled: true
     serviceName: "mcp-gateway"
+    # ─ Tool-invocation RED metrics (PCP-27259, gateway side PCP-27258) ─
+    # Request / error / duration per virtual server, MCP server and tool, recorded by the gateway's
+    # OTel metrics SDK. Independent of `enabled` above (traces): metrics stay on while traces are off.
+    #
+    # DATA PLANE PLACEMENT ONLY. Nothing below renders unless the orchestrator injected
+    # global.cp.dataplaneId: a standalone or CP-platform gateway has no DP o11y collector to send to.
+    #
+    # ⚠️ The chart NEVER sets OTEL_RESOURCE_ATTRIBUTES for metrics. The gateway pins the metric
+    # resource to service.name / service.version / service.instance.id, and the DP collector stamps
+    # dataplane_id and capability_instance_id (red-metrics design §3.3 rule 3).
+    #
+    # Every template reads these keys with a default, so a `helm upgrade --reuse-values` (the Hub's
+    # upgrade path, which replays the old release's values without this block) still gets push on.
+    # KEEP IN SYNC: templates/lite-deployment.yaml, charts/mcp-stack/templates/deployment-mcpgateway.yaml,
+    # templates/red-metrics-scrape-service.yaml, and the twin helpers tp-mcp-gateway.redMetrics / mcp-stack.redMetrics.
+    # ⚠️ DORMANT until the gateway image carries tp-mcp-gateway #598 (PCP-27258): an older image ignores this env.
+    metrics:
+      # OTLP/gRPC push to the DP collector (OTEL_METRICS_EXPORTER=otlp). The primary path.
+      enabled: true
+      # "" (default) = otel-userapp-metrics in this release's namespace, with the name and port read from the
+      # DP o11y-service ConfigMap, the same way traces are. Set a full URL (http://host:4317) to override;
+      # an https:// URL switches the exporter to TLS.
+      endpoint: ""
+      # OTEL_METRIC_EXPORT_INTERVAL, in milliseconds (the gateway's floor is 1000).
+      exportIntervalMs: 60000
+      # TOOL_RED_HISTOGRAM_TOOL_ID_ENABLED: add tool_id to the tool duration histogram. It multiplies that
+      # histogram's series by the tool count, so keep it for small estates.
+      histogramToolId: false
+      clientLabel:
+        # TOOL_RED_CLIENT_LABEL_ENABLED: add the allow-listed MCP client name (clientInfo.name) as a
+        # `client` label on the invocation counter; any other client is "other".
+        enabled: false
+        # TOOL_RED_CLIENT_ALLOWLIST, "label=prefix|prefix,...". "" keeps the gateway's default
+        # (ao=ao|agent-orchestrator|tibco-agent-orchestrator,claude=claude,copilot=copilot|github-copilot|visual-studio-code).
+        allowlist: ""
+      # FALLBACK for a DP whose collector cannot take OTLP: a SEPARATE, UNAUTHENTICATED listener that
+      # serves ONLY the RED metrics in Prometheus text format at /metrics (TOOL_RED_METRICS_SCRAPE_PORT).
+      # The gateway's own /metrics stays auth-gated and unchanged. Renders the containerPort and a DEDICATED
+      # ClusterIP Service <release>-mcp-gateway-red-metrics (port `monitor-metrics`, prometheus.io/* annotations),
+      # never a port on the gateway Service, whose type may be LoadBalancer/NodePort.
+      # Push and scrape may both be on: the gateway then serves the same series to two readers, so the
+      # collector must take only ONE of the two paths or every series is ingested twice.
+      # ⚠️ No NetworkPolicy is rendered for this port, on purpose. On a TIBCO DP the namespace's `default`
+      # policy (dp-configure-namespace) already admits ingress from every pod of the same DP on every port,
+      # and policies only add allows, so a "collector only" rule could not narrow that. Where those platform
+      # policies are absent, an Ingress policy selecting this pod would isolate it and cut off :80/:81.
+      # So any pod in the same DP can read these metrics; they carry ids and outcomes only (no user, token,
+      # IP or session label).
+      # ⚠️ Turning this on does not by itself bring series to CP: the shipped otel-userapp-metrics recipe
+      # has no scrape job that selects the gateway yet. A collector job must scrape PER POD (kubernetes_sd
+      # role: endpoints or pod), never role: service, which would hit one pod at random per scrape.
+      # ⛔ LITE MODE ONLY in 1.23: enabling it in full mode FAILS the render. The gateway starts the listener
+      # only with a single worker (otherwise one worker's counts would masquerade as the pod's), and full mode
+      # runs several workers per pod. Lite is single-worker by construction (templates/mode-validate.yaml).
+      scrape:
+        enabled: false
+        port: 9464
   # ─ TIBCO Platform application-log forwarding (PCP-22768) ─
   # When enabled, a fluentbit sidecar tails the gateway's JSON application-log file and
   # ships it to the DP observability Log server (otel-userapp-logs). MCP Hub sets `enabled`
@@ -322,10 +528,7 @@ global:
           # mcp-stack twin).
           repository: common-fluentbit
           # PCP-25107: 5.1.0 -> 5.1.2 (CVE-remediated build).
-          # PCP-25657: 5.1.2 -> 5.1.3, the BASE chart's pin (tibco-cp-base commonImages.fluentbit on releases/1.22).
-          # PCP-25657: 5.1.3 -> 5.1.5, the BASE chart's pin (tibco-cp-base commonImages.fluentbit on releases/1.22,
-          # 1.22.0-alpha.137). common-fluentbit:5.1.5 verified present in -dev (sha256:2740f387f6e68fab66d28e4fa6a853387b9cab6ffb4cb78958f69bba4eb0e7b4).
-          tag: "5.1.5"
+          tag: "5.2.1"
           pullPolicy: IfNotPresent
         otel:
           host: otel-userapp-logs
@@ -337,11 +540,29 @@ global:
           limits:
             cpu: 100m
             memory: 150Mi
+    # ─ Trusted CA for outbound TLS (PCP-26131) ─
+    # PEM CA certificate(s) the gateway ADDS to its system trust (TLS_EXTRA_CA_CERTS, both
+    # modes) for every outbound client that takes its TLS policy: MCP server registration,
+    # health checks, tools/resources/prompts, tool calls (SSE and streamable HTTP), OAuth,
+    # SMTP, SOAP. It is the MCP Hub umbrella's ONE value (tibco-cp-mcp-hub reads the same key
+    # for the Hub and passes it to Data-Plane gateways through its recipe), hence this path.
+    # The discovery sidecar of the same pod also trusts the bundle, in both modes, for the
+    # in-cluster HTTPS applications it probes (PCP-27121). In lite, an explicit
+    # discovery.config.NODE_EXTRA_CA_CERTS takes precedence.
+    # A value with no PEM certificate, or with a private key, fails the render; the gateway
+    # refuses to start on a bundle it cannot parse. Empty (default): nothing is rendered.
+    mcpHub:
+      trustedCA:
+        certificates: ""
   cp:
     # Auto-injected by the orchestrator/recipe at deploy time.
     # Consumed by tp-mcp-gateway.selectorLabels for the platform.tibco.com/* spec labels.
     dataplaneId: ""
     instanceId: ""
+    # Auto-injected by the orchestrator at deploy time, with dataplaneId (PCP-27103). Both are passed
+    # to the tp-mcp-gateway-proxy sidecar as this gateway's own data plane and subscription
+    # (TIBCO_PROXY_DATAPLANE_ID, TIBCO_PROXY_SUBSCRIPTION_ID).
+    subscriptionId: ""
     # routeResources controls the internal control-plane -> data-plane route (via dp-proxy) for this component.
     # PCP-18809: the routing path is split into a configurable prefix + a fixed /integration/mcp-gateway tail,
     # and the route may be served by an ingress controller other than the bundled HAProxy.
@@ -397,8 +618,9 @@ global:
         fqdn: ""
         ingressClassName: ""
         # traefik | nginx | haProxy | openshiftRouter select the PUBLIC edge template, matched
-        # case-insensitively ("OpenshiftRouter" works). kong (offered by the Control Plane) is accepted
-        # but has no public edge yet (PCP-26720); any other non-empty value fails the render (PCP-26618).
+        # case-insensitively ("OpenshiftRouter" works). kong (offered by the Control Plane) and alb (AWS
+        # Load Balancer Controller) are accepted but have no public edge yet (PCP-26720, PCP-28255); any
+        # other non-empty value fails the render (PCP-26618).
         # openshiftRouter renders one Route per allowlisted path (templates/route-openshift-public.yaml)
         # and REQUIRES a lowercase, non-wildcard fqdn.
         ingressController: ""
@@ -433,6 +655,25 @@ haproxy:
 # Public Ingress — optional path prefix for shared-FQDN deployments
 # When set, the gateway is served under this sub-path and APP_ROOT_PATH
 # is configured automatically. When empty, the gateway is served at /.
+#
+# PCP-25555 — that promise now holds in BOTH modes. Until this version it held
+# only in lite, and full mode silently kept an unrelated literal. The mechanism
+# and the precondition differ per mode:
+#   lite  templates/lite-deployment.yaml (the APP_ROOT_PATH env) emits APP_ROOT_PATH ONLY when
+#         this prefix is non-empty (the key is in the $selfManaged exclusion set
+#         at :228, so a lite.config entry for it is dropped). Empty prefix => no
+#         env var at all => the app's own default "" => served at /.
+#   full  templates/oauth-configmap.yaml derives it from this key and writes it
+#         UNCONDITIONALLY, INCLUDING "", whenever <release>-oauth renders — i.e.
+#         whenever a public ORIGIN resolves (publicApi.appDomain, the DP ingress
+#         fqdn, or the Gateway API host) or this prefix is set. Writing "" is the
+#         whole point: an ABSENT key is not neutral in full mode, it lets the
+#         parent pin at mcp-stack.mcpContextForge.config.APP_ROOT_PATH win by
+#         envFrom last-wins, and the gateway then ADVERTISES an RFC 9728 resource
+#         under a path no public edge routes.
+#         Still latent in the one profile with NO public origin AND no prefix:
+#         <release>-oauth is not rendered there at all, so the parent pin
+#         survives — but that profile has no public edge to advertise on either.
 # =====================================================================
 publicApi:
   pathPrefix: ""
@@ -591,8 +832,22 @@ publicApi:
   # both axes, which is an ordinary single-ingress Data Plane. HAProxy selects a route by the Host
   # header, not by which address the packet arrived on, so a request to the public edge carrying the
   # PRIVATE route's Host reaches the private route and its full surface, whatever this setting is.
-  # Pre-existing and unchanged here; the fix is to keep the private route off the public edge
-  # (separate ingress class / listener, or a source-scoped guard on it).
+  # PCP-25655 measured it once, on a haproxytech controller: through the controller's NodePort, the
+  # private Host got 200 with real data on /servers, /tools and /admin/servers, with no credentials
+  # (the private route lands on the cp-internal port). The fix is to keep the private route off any
+  # externally reachable proxy: its own ingress class served by its OWN controller (a second class on
+  # the same controller is not separation), a separate OpenShift router shard, or a separate Gateway.
+  # A source-IP allow-list on the private route is NOT a fix, also measured: NodePort/LoadBalancer
+  # SNAT presents external traffic with an in-cluster source address, the route's own
+  # haproxy.org/src-ip-header lets a forged X-Real-IP choose the address the allow-list checks, and
+  # the real CP->DP hop is a pod IP that changes on restart. The chart labels every private routing
+  # object platform.tibco.com/private-route-exposure = "shared" | "possible" | "not-detected" and
+  # warns in NOTES, so
+  #   kubectl get ingress -A -l 'platform.tibco.com/private-route-exposure in (shared,possible)'
+  # lists the Data Planes where the chart DETECTED sharing with this chart's own public edge.
+  # "not-detected" is not proof of isolation: the chart compares values and cannot see one controller
+  # serving two classes, or another capability's public Ingress on the private route's class.
+  # dev/verify-private-route-exposure-live.sh is the proof. See dev/plan/PCP-25655-plan.md.
   #
   # Requires a haproxytech/kubernetes-ingress controller new enough to know both annotations --
   # v1.11.0 (2024-03) or later, which every controller version this repo ships or pins satisfies.
@@ -727,8 +982,8 @@ plugins:
         # unbound plugin is left OFF (the floor never force-enables it).
         # OPERATOR NOTE: to restore the GLOBAL always-on floor instead, set mode "enforce" with
         # conditions: [] — that + the PCP-20184 floor = blocking and non-downgradable on every
-        # VS. To soften a global floor, use "permissive", or turn off a broad detector (e.g.
-        # base64_24) under config.enabled below.
+        # VS. To soften a global floor, use "permissive", or turn off a detector under
+        # config.enabled below.
         hooks: ["prompt_pre_fetch", "tool_pre_invoke", "tool_post_invoke", "resource_post_fetch"]
         tags: ["security", "secrets", "dlp"]
         mode: "disabled"
@@ -742,8 +997,14 @@ plugins:
             slack_token: true
             private_key_block: true
             jwt_like: true
-            hex_secret_32: true
-            base64_24: true
+            # PCP-21372 / PCP-26082: the two broad intrinsic-shape heuristics stay opt-in (off), as
+            # in the gateway's own plugins/config.yaml. They match benign identifiers (bare UUIDs,
+            # cluster IDs, git SHAs, image digests) as readily as real secrets and blocked
+            # legitimate tool responses. A Hub binding deep-merges over this base, so a binding
+            # that does not name these keys inherits these values. Guarded against drift from the
+            # gateway by dev/mcp-gateway-render-tests/plugin-config-gateway-diff-assert.sh.
+            hex_secret_32: false
+            base64_24: false
           redact: false
           redaction_text: "***REDACTED***"
           block_on_detection: true
@@ -791,13 +1052,24 @@ plugins:
           # form still offers the key, and a per-VS binding can still set it.
 
       # Output Length Guard — truncate oversized tool outputs
+      #
+      # PCP-28566: per-VS OPT-IN, like SecretsDetection and SessionWriteGate above. It used to
+      # ship "enforce" with conditions [], which cut EVERY tool result on EVERY Hub-deployed
+      # gateway to 15,000 characters + "..." with isError false, on a Virtual Server with no
+      # plugin bound and nothing in the Hub to show it. That value came from a lite-deploy demo
+      # that switched six plugins on to prove they load (gateway PCP-17882), not from a product
+      # or security decision; the gateway's own plugins/config.yaml ships this plugin
+      # "disabled". A Hub binding still activates it per VS (its mode wins over this one) and
+      # inherits the config below, so max_chars 15000 remains the default limit of a VS that
+      # binds the guard with an empty config (the Hub's "platform" VS does). Guarded by
+      # dev/mcp-gateway-render-tests/output-length-guard-optin-assert.sh.
       - name: "OutputLengthGuardPlugin"
         kind: "plugins.output_length_guard.output_length_guard.OutputLengthGuardPlugin"
         description: "Guards tool outputs by enforcing max length"
         version: "0.1.0"
         hooks: ["tool_post_invoke"]
         tags: ["guard", "length", "outputs", "truncate"]
-        mode: "enforce"
+        mode: "disabled"
         priority: 160
         conditions: []
         config:
@@ -1225,6 +1497,7 @@ plugins:
         - prompt_post_fetch
         - tool_pre_invoke
         - tool_post_invoke
+        - resource_post_fetch
         tags:
         - security
         - pii
@@ -1752,12 +2025,8 @@ discovery:
   # "same rules as discovery.image above".
   image:
     repository: tp-mcp-discovery
-    # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the discovery image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-    # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-    # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-    # it names the same image under both tags (re-resolved in the registry).
-    tag: "1.22.4"
-    digest: "sha256:61999ded08c9adef0094ce5569a1b72d3662971a47f16a9e738605922df4483e"
+    tag: "1.23.0"
+    digest: "sha256:c3afaa8d8b6edab4302538670d60dd04d8ce279c2e0299e59395118cb97aea5d"
     pullPolicy: IfNotPresent
   config:
     DISCOVERY_ANNOTATION_KEY: "platform.tibco.com/connectors"
@@ -1790,25 +2059,35 @@ tibcoProxy:
   # PCP-23125: BARE NAME, resolver-prefixed. Same rules as discovery.image above.
   image:
     repository: tp-mcp-gateway-proxy
-    # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the proxy image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-    # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-    # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-    # it names the same image under both tags (re-resolved in the registry).
-    tag: "1.22.4"
-    digest: "sha256:9c4ee0b38b2a99cd4ae05e05123d35b2a2e2c12f6d73eac2534c1cd370ab5452"
+    tag: "1.23.0"
+    digest: "sha256:64cb593357410d65eb30fa45f974ca30c95e4462e78370eaaf8a3002d4eb3140"
     pullPolicy: IfNotPresent
-  # trustCPNetwork: skip CIC token validation and trust the HAProxy network path.
-  # Set true for POC/dev (cp-proxy IdM exchange not yet wired).
-  # Set false for production (requires CP_DOMAIN and cp-proxy + IdM).
-  #
-  # ⚠️ THIS KEY IS READ BY LITE MODE ONLY. The mcp-stack sub-chart cannot see a top-level
-  # value, so in FULL mode `--set tibcoProxy.trustCPNetwork=false` is a SILENT NO-OP and the
-  # rendered env stays true. For full mode set
-  #     global.tpMcpGateway.tibcoProxy.trustCPNetwork
-  # instead (PCP-23986 added it; before that, full mode hardcoded "true" and the setting was
-  # not reachable at all). Same split as tibcoProxy.enabled <-> global.tpMcpGateway.
-  # tibcoProxy.enabled, documented at the top of this file.
-  trustCPNetwork: true
+  # trustCPNetwork was removed in 1.23 (PCP-26261/PCP-28208): the cp-internal port (Service port 81) always
+  # verifies Control Plane tokens, or answers 503. A leftover value is ignored; NOTES prints one line.
+  # Verification needs CP_DOMAIN (from global.cp.resources.serviceaccount.namespace) with the Data Plane's
+  # cp-proxy + IdM, and the orchestrator-injected global.cp.dataplaneId + global.cp.subscriptionId (PCP-27103).
+  # A LITE install with no CP->DP route (haproxy.enabled=false: values-standalone.yaml, values-cp-platform.yaml,
+  # the tibco-cp-mcp-hub platform gateway) publishes no cp-internal port and switches that listener off
+  # (PCP-25915, TIBCO_PROXY_CP_INTERNAL_ENABLED=false; honoured by tibco-proxy images that include
+  # tp-mcp-gateway#470).
+  # PCP-26713 — the client IP the gateway checks a token's ip_restrictions against is decided by
+  # THIS sidecar, which forwards exactly one client IP to the gateway (the gateway itself trusts
+  # only loopback when the sidecar fronts it — see global.tpMcpGateway.gatewayTrustedProxies):
+  #   trustedProxies (TIBCO_PROXY_TRUSTED_PROXIES): comma-separated IPs/CIDRs of the proxies in
+  #     front of the sidecar (normally the ingress controller / HAProxy) whose X-Forwarded-For it
+  #     believes. Any other peer IS the client IP and its X-Forwarded-For is ignored. Default = the
+  #     private ranges (the sidecar's own default). "" = trust nothing (always the transport peer).
+  #     "*" or a /0 CIDR fails the render (the sidecar would refuse to start).
+  #   trustedHops (TIBCO_PROXY_TRUSTED_HOPS): how many trusted hops back it walks X-Forwarded-For,
+  #     0..64. Default 1 (one ingress hop). 0 = never honour X-Forwarded-For.
+  # ⚠️ RESIDUAL with the private-range default: any pod or node inside those ranges that can reach
+  # the sidecar directly (bypassing the ingress) can still assert a client IP. Narrow trustedProxies
+  # to the ingress controller's pod range, or add a NetworkPolicy so only the ingress reaches the pod.
+  # ⚠️ LITE MODE ONLY, like tibcoProxy.enabled: in full mode set
+  #     global.tpMcpGateway.tibcoProxy.trustedProxies / .trustedHops
+  # (setting only these in full mode fails the render with that pointer).
+  trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+  trustedHops: 1
   platformAdminEmail: "mcp-hub-admin@platform.local"
   resources:
     requests:
@@ -1842,13 +2121,11 @@ dialHome:
     repository: tp-mcp-gateway-dialhome-agent
     # Default tag is pinned here by release-alpha to the immutable build-image.yml tag
     # (<branch-slug>-<sha>). An ENABLED render with an EMPTY tag still fails fast
-    # (templates/dialhome-validate.yaml) — never a silent :latest.
-    # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the dialhome image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-    # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-    # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-    # it names the same image under both tags (re-resolved in the registry).
-    tag: "1.22.4"
-    digest: "sha256:ea867437979d5a67d547962d108e4310f315fe7bf7c6eb9a8f9fb96fe11e4790"
+    # (templates/dialhome-validate.yaml) — never a silent :latest. So dial-home cannot run
+    # digest-only: to pin another build, set its tag AND its digest together (PCP-28528). A tag
+    # set alone runs that tag unpinned; this chart's tag beside another build's digest is refused.
+    tag: "1.23.0"
+    digest: "sha256:a0bb0bfbce00339382a97f08265885c4b239d044a92c11839635383ef7b50068"
     pullPolicy: IfNotPresent
   hub:
     # The WSS endpoint THIS AGENT dials. For the standalone placement that is the Hub's
@@ -1927,8 +2204,15 @@ dialHome:
   #     - tp-mcp-gateway-proxy (tibcoProxy.enabled) → the Control Plane (cp-proxy / IdM);
   #     - any backend MCP / SOAP / REST / WSDL servers the gateway proxies to.
   # ⚠ ADDITIVE: on a bare standalone cluster this IS your egress posture (authoritative);
-  #   on a TIBCO DP it UNIONS with the platform policy — also set
-  #   global.networkPolicy.internetAll=disable for a true lock-down.
+  #   on a TIBCO DP it UNIONS with the platform's namespace policies, so it cannot remove
+  #   egress they already admit (same-DP namespaces/pods). Also setting
+  #   global.networkPolicy.internetAll=disable drops only the platform's PUBLIC-INTERNET
+  #   egress for the pod — it is NOT a full lock-down.
+  # The policy selects the gateway pod in BOTH modes (lite: `<rel>-mcp-gateway`; full:
+  # `<rel>-mcp-stack-mcpgateway`; PCP-26007).
+  # ⚠ The lite pod also carries cluster-egress (PCP-25519): where that platform policy exists it
+  #   already admits node+service+pod CIDR on ALL ports, so enabling this restricts nothing
+  #   in-cluster there; the lock-down only bites on a bare cluster or without that label.
   egress:
     enabled: false
     # REQUIRED when enabled — the Hub's external IP/CIDR(s). Empty => render FAILS
@@ -1938,6 +2222,14 @@ dialHome:
     # Allow DNS (UDP+TCP :53 to any destination). Keep true — a non-empty egress policy
     # is default-deny, so the agent needs DNS to resolve the Hub hostname.
     allowDNS: true
+    # FULL mode only (PCP-26007): the gateway needs its datastores, and this policy is default-deny.
+    # In-cluster Redis / Postgres are admitted automatically (by pod label). For an EXTERNAL one
+    # (mcp-stack.redis.external.enabled / mcp-stack.postgres.external.enabled) list its CIDRs here —
+    # render FAILS if neither the CIDRs nor datastoresCoveredByExtraEgress is given (fail-closed).
+    redisCIDRs: []
+    postgresCIDRs: []
+    # Set true ONLY if extraEgress below already admits the external datastore(s); unverified.
+    datastoresCoveredByExtraEgress: false
     # Raw NetworkPolicyEgressRule[] passed through verbatim (NOT validated — an empty
     # `to:` is allow-all; supply constrained ipBlock/selectors). Add the in-cluster /
     # backend targets the pod-scoped policy would otherwise deny, e.g.:
@@ -1954,13 +2246,30 @@ dialHome:
 # =====================================================================
 # Lite mode — single pod, SQLite, memory cache
 # =====================================================================
-# ⚠ PCP-23089 — TAG AND DIGEST MUST MOVE TOGETHER. release-alpha.sh always writes both from
-# ONE build, but a HAND override does not: `helm upgrade --reuse-values --set ...image.tag=X`
-# keeps the PREVIOUS digest, and the pair then deploys the OLD content under the NEW version
-# string — the pod reports X while running what X replaced. Nothing detects it: the reference
-# is well-formed, the digest resolves, and the runtime correctly obeys the digest. If you set
-# a tag by hand, set the matching digest in the SAME command, or clear it (`--set
-# ...image.digest=`) to fall back to tag-only. Same caveat for every image block in this file
+# ⚠ PCP-23089 / PCP-28528 — TAG AND DIGEST MUST MOVE TOGETHER. release-alpha.sh always writes both
+# from ONE build, but a HAND override may not: Helm merges values key by key, so `--set
+# <x>.image.tag=X` alone keeps the chart's (or, with --reuse-values, the previous release's)
+# digest, and the runtime obeys the digest. For the four first-party images the image helpers now
+# CHECK the pair against the one this chart ships (templates/_image-pins.tpl, generated from this
+# file by dev/gen-mcp-gateway-image-pins.sh and held equal to it by check-mcp-version-sync.sh
+# CHECK 10):
+#   - a SHIPPED digest beside another tag was inherited: it is dropped and X runs tag-only
+#     (the build X names, but unpinned);
+#   - this chart's OWN tag beside a digest it does not ship (a stored value replayed from an older
+#     release, a mirror's digest) is REFUSED at render time, naming the remedy.
+# What is still NOT detected: an explicit OLDER pair replayed (`-f` of stored values, or a true
+# --reuse-values hop) plus a third tag — that pair's digest is not one this chart ships. So: set
+# a tag by hand only with its matching digest in the SAME command (or `tag: ""` for digest-only,
+# not for dialHome), and never replay stored tag overrides without their digests. In full mode the
+# app (mcp-stack.mcpContextForge.image) and the migration Job (mcp-stack.migration.image) are
+# separate blocks of the same image: move BOTH, or the migration Job keeps the shipped build (an
+# app-only tag override runs the migrations on the shipped build and the app on the new one, and
+# nothing fails at render time).
+# Also NOT detected: (a) the refusal covers only images this chart version ships WITH a digest; a
+# version whose values ship an image tag-only renders that image's own tag beside any digest as
+# given. (b) Images are matched by the repository's LAST path segment, so a mirror that renames the
+# image (mirror/tp-gw-renamed) is rendered as given; a mirror that keeps the name is checked.
+# Same caveat for every image block in this file
 # that declares a `digest` key. The mirrored third-party images now differ (PCP-23215): fluentbit
 # here still declares none, mcp-stack redis.image declares a singular `digest` (one container, one
 # tag), and mcp-stack postgres.image declares `digests` — a map KEYED BY MAJOR, because that one
@@ -1985,12 +2294,8 @@ lite:
     #   3. mcp-stack.migration.image.tag       (DB migration Job uses the same image)
     #   4. charts/tibco-cp-mcp-hub/charts/mcp-hub-recipes/values.yaml mcpGateway.image.tag
     #   5. charts/tibco-cp-mcp-hub/values.yaml mcpGateway.image.tag (parent override)
-    # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the gateway image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-    # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-    # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-    # it names the same image under both tags (re-resolved in the registry).
-    tag: "1.22.4"
-    digest: "sha256:e995b0a8ce9a2cbb77d2674f44360a2bc7a34393b1e28d146ccd52e75bf23294"
+    tag: "1.23.0"
+    digest: "sha256:50c8f565204b20fd27141f63f657dafb9d585ff0ec2f43ef4b74c39bc834296e"
     pullPolicy: IfNotPresent
   replicas: 1
   storage:
@@ -2058,6 +2363,26 @@ lite:
     # k8s defaults this to 1s; during migration the proxy front holds the connection rather than
     # answering, so 1s would fail every tick for the wrong reason.
     timeoutSeconds: 5
+  # PCP-28559: steady-state probe knobs, shown with the template's defaults. They are COMMENTED
+  # ON PURPOSE -- do not uncomment them to "match" startupProbe above. An uncommented entry is
+  # frozen into a release's coalesced values, so every later `helm upgrade --reuse-values` would
+  # replay it and a future change to the template default would never reach that install; the
+  # template reads these with `dig` and falls back to the defaults when the keys are absent.
+  # Why 10s timeouts (k8s default 1s): the gateway is one event loop, and a /health answer can wait
+  # behind a SQLite commit holding busy_timeout (DB_SQLITE_BUSY_TIMEOUT 5000ms) under concurrent
+  # tool calls. Readiness is no stricter than liveness (6 x 10s ~ 60s of consecutive failures
+  # before NotReady), because in single-replica lite NotReady IS the outage (Traefik 503).
+  # Set an override only if needed, e.g. --set lite.readinessProbe.timeoutSeconds=15.
+  # If you raise lite.config.DB_SQLITE_BUSY_TIMEOUT past ~8000ms, raise both timeoutSeconds with
+  # it: they are not derived from it, and the probe must outlast one full busy wait.
+  # readinessProbe:
+  #   periodSeconds: 10
+  #   timeoutSeconds: 10
+  #   failureThreshold: 6
+  # livenessProbe:
+  #   periodSeconds: 30
+  #   timeoutSeconds: 10
+  #   failureThreshold: 3
   # Must exceed the startupProbe budget, or `kubectl rollout status` / `helm --wait` declare
   # ProgressDeadlineExceeded on a pod that is still legitimately starting. (The production DP
   # path does not wait, but operator and CI paths do.)
@@ -2067,11 +2392,16 @@ lite:
   # posture (re-opens MCP_REQUIRE_AUTH / AUTH_REQUIRED / ALLOW_UNAUTHENTICATED_ADMIN /
   # ALLOWED_ORIGINS). Do NOT enable outside genuine local dev — real deployments are fronted
   # (CP->DP proxy chain) and inherit the secure defaults. (SSRF is unaffected; see its note below.)
+  # PCP-28208: while the tp-mcp-gateway-proxy sidecar fronts the pod (tibcoProxy or discovery on, the
+  # default), the gateway ignores ALLOW_UNAUTHENTICATED_ADMIN, so a request without credentials is NOT
+  # given administrator access even here. Only a pod with neither gives anonymous administrator access.
   insecureLocalDev: false
   # LITE-ONLY gateway settings. Anything shared with full mode now lives ONCE in
   # global.tpMcpGateway.config, which is merged OVER this map at render time — see
   # that section for the list and for why these particular keys stayed behind
   # (they are lite-runtime specific, or their correct value differs by mode).
+  # Never one of the five generated keys (PCP-27135; see global.tpMcpGateway): the render refuses
+  # it here. Set them under `secret:` below, or in the Secret named in lite.existingSecret.
   config:
     HOST: "0.0.0.0"
     DATABASE_URL: "sqlite:////data/mcp.db"
@@ -2200,6 +2530,36 @@ lite:
     # a fixed, well-known "MCP Hub System" team (ensure_mcphub_system_team in
     # bootstrap_db.py) that Hub pins all tools + plugin bindings to. This replaced
     # the per-DP team-id handshake (Hub no longer generates or injects an id).
+  # PCP-27135: the five values under `secret:` that are empty by default (JWT_SECRET_KEY,
+  # AUTH_ENCRYPTION_SECRET, PLATFORM_ADMIN_PASSWORD, BASIC_AUTH_PASSWORD, DEFAULT_USER_PASSWORD) are
+  # generated on the first install and reused on every upgrade, which needs a render that can see the
+  # cluster (helm install, helm upgrade, --dry-run=server). A render that cannot (helm template, a
+  # client-side --dry-run, a GitOps tool that renders with helm template) FAILS rather than generate
+  # new ones: AUTH_ENCRYPTION_SECRET protects what the gateway stores in its database, and a new value
+  # applied over a running gateway makes that data unreadable. For such a workflow, create a Secret
+  # holding those five keys (for an installed release, copy the current values into it first) and
+  # name it here; the chart then neither generates nor renders them, and the lite gateway reads them
+  # from that Secret. Never name the Secret the chart generates (<release>-mcp-gateway-secret, or full
+  # mode's <release>-mcp-stack-gateway-secret): the render refuses it. Setting each of the five inline
+  # under `secret:` also works, but not together with this option for any of the five. Full mode has its
+  # own option: mcp-stack.mcpContextForge.existingSecret. An upgrade keeps the values the gateway's pods
+  # read now, and the chart never copies an operator's values: to stop naming the Secret later, first
+  # copy all five keys from it into <release>-mcp-gateway-secret (each at least 32 characters; set a
+  # shorter one under `secret:` instead), or the render refuses. Naming a Secret that holds other values
+  # than the pods read refuses too. See the chart README, "Where the gateway's keys come from".
+  # A server-side render (for example `helm install --dry-run=server` or `helm template --dry-run=server`) checks the cluster and namespace it runs against. Apply its output only to that same cluster and namespace. For any render-then-apply flow (GitOps, CI templating, applying to another cluster), set `lite.existingSecret`.
+  existingSecret: ""
+  # PCP-25586: true (default) = the lite credential Secret carries helm.sh/resource-policy: keep, so a
+  # helm uninstall leaves it (PCP-22913: an external database outlives the release and AUTH_ENCRYPTION_SECRET
+  # must not be lost). false = it is removed with the release. The Hub recipe sets false: a Hub-deployed lite
+  # gateway keeps its data on the PVC the uninstall deletes, and every deploy gets a new release name, so a
+  # kept Secret is never reused, only orphaned. Never a key of `secret:` below (that map is rendered as data).
+  # PCP-27135: the release's keys record (ConfigMap <release>-mcp-gateway-secret-keys-record) follows it in lite
+  # mode: false drops its keep policy too, so an uninstall leaves neither behind. false removes the keys and
+  # the keys record with the release: keep the default if the gateway's data can outlive the release (for
+  # example a volume whose storage class has a Retain reclaim policy), since data encrypted under keys that
+  # are gone cannot be read. The chart cannot see a reclaim policy, so nothing refuses this.
+  secretRetainOnUninstall: true
   secret:
     # PCP-20165 SA-16: no weak static secrets. Empty values are STRONG-secret-generated
     # by templates/lite-secret.yaml (idempotent: reuse-if-strong-else-mint). An operator
@@ -2258,17 +2618,16 @@ mcp-stack:
     # The DB migration Job must run the SAME private TIBCO gateway image as the app (the
     # sub-chart defaults it to the public IBM image). Keep the tag in sync with
     # mcpContextForge.image above.
+    # PCP-28528: an override must move BOTH blocks, tag and digest. Setting only
+    # mcpContextForge.image.tag now takes effect for the app (its inherited digest is dropped),
+    # but this Job keeps the build the chart ships until migration.image.tag moves too.
     # PCP-23125: BARE NAME — charts/mcp-stack/templates/job-migration.yaml composes
     # <mcp-stack.image.registry>/<mcp-stack.image.repository>/<this> and passes it to the
     # mcp-stack.image helper.
     image:
       repository: tp-mcp-gateway
-      # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the gateway image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-      # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-      # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-      # it names the same image under both tags (re-resolved in the registry).
-      tag: "1.22.4"
-      digest: "sha256:e995b0a8ce9a2cbb77d2674f44360a2bc7a34393b1e28d146ccd52e75bf23294"
+      tag: "1.23.0"
+      digest: "sha256:50c8f565204b20fd27141f63f657dafb9d585ff0ec2f43ef4b74c39bc834296e"
       pullPolicy: IfNotPresent
 
   mcpContextForge:
@@ -2281,12 +2640,8 @@ mcp-stack:
     # mcp-stack.image helper.
     image:
       repository: tp-mcp-gateway
-      # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the gateway image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-      # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-      # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-      # it names the same image under both tags (re-resolved in the registry).
-      tag: "1.22.4"
-      digest: "sha256:e995b0a8ce9a2cbb77d2674f44360a2bc7a34393b1e28d146ccd52e75bf23294"
+      tag: "1.23.0"
+      digest: "sha256:50c8f565204b20fd27141f63f657dafb9d585ff0ec2f43ef4b74c39bc834296e"
       pullPolicy: IfNotPresent
     secret:
       # Clamp JWT validity to the upstream cap: mcp-context-forge rejects token_expiry > 1440
@@ -2306,19 +2661,45 @@ mcp-stack:
     # mcpContextForge.extraEnvFrom (mounted LAST, so it outranks both this ConfigMap
     # and the sub-chart's own) — see that section for the list and the rationale.
     config:
+      # ⚠️ PCP-25555 — THIS IS A MOUNT ON NEITHER LEG, and it is the parent's own pin, not the
+      # vendored sub-chart's (charts/mcp-stack/values.yaml defaults APP_ROOT_PATH to ""). It is the
+      # same literal as haproxy.pathPrefix above — the PRIVATE CP->DP HAProxy base — and the private
+      # route STRIPS it before the pod sees it (templates/haproxy-ingress.yaml path-rewrite), while
+      # every PUBLIC edge routes ROOT-anchored paths. Leaving it here made full mode advertise an
+      # RFC 9728 resource under /tibco/agent/integration/mcp-gateway that nothing routes.
+      # It is RETAINED only for the no-public-origin render: whenever <release>-oauth renders
+      # (templates/oauth-configmap.yaml) that ConfigMap is mounted AFTER this one in envFrom and
+      # writes the derived public prefix — including "" — so this value is outranked and inert.
+      # Do NOT "fix" it by emptying or deleting it here: that moves the pure-default render and
+      # reds the base-parity legs of dev/mcp-gateway-render-tests/redis-{external,tls}-assert.sh,
+      # and it is INERT under `helm upgrade --reuse-values` (the old coalesced map carries forward),
+      # which is the exact upgrade shape the only affected population uses. Deleting it is a
+      # standalone hygiene follow-up whose parity cost should be the only thing on its PR.
       APP_ROOT_PATH: "/tibco/agent/integration/mcp-gateway"
-      AUTH_REQUIRED: "false"
-      # MCP_REQUIRE_AUTH stays false in the DEFAULT full-mode render — the tp-mcp-gateway-proxy
-      # sidecar is OPT-IN (default OFF, gated on global.tpMcpGateway.tibcoProxy.enabled), so
-      # by default there is no Path A handler injecting X-Authenticated-User on CP→DP traffic.
-      # TIBCO-PROXY: when you set global.tpMcpGateway.tibcoProxy.enabled=true,
-      # mirror lite and flip this to "true" — the sidecar terminates auth on Path A and Bearer
-      # tokens flow on Path B, so the gateway should reject unauthenticated MCP requests. You must
-      # ALSO set MCP_CLIENT_AUTH_ENABLED: "false" manually — it is NOT auto-flipped by any template.
-      # Only the loopback/proxy-trust env + flipped probe ports are auto-applied by the gated
-      # LOCAL TIBCO MOD block in the sub-chart's deployment template.
-      MCP_REQUIRE_AUTH: "false"
-      ALLOW_UNAUTHENTICATED_ADMIN: "true"
+      # PCP-27654: the SAFE authentication and administrator posture, the same three values the
+      # vendored sub-chart ships (charts/mcp-stack/values.yaml, mcpContextForge.secret) and lite runs
+      # (lite.config): the gateway requires authentication, on its MCP endpoints too, and never treats
+      # an unauthenticated caller as an administrator. This block used to set "false" / "false" /
+      # "true", and because this ConfigMap is mounted after the sub-chart's Secret it beat the
+      # sub-chart's safe defaults. dev/mcp-gateway-render-tests/full-secure-auth-assert.sh [B] keeps
+      # these equal to the sub-chart's, and the sub-chart's safe.
+      # UPGRADES: `helm upgrade --reuse-values` keeps the values a release was installed with, so an
+      # existing FULL gateway keeps the old pair until the keys are set explicitly (MCP Hub's recipe
+      # does that for the gateways it installs), and the pods read a new value only when they restart.
+      # See the chart README ("Authentication in the Full mode") for both, and for the opt-out, which is
+      # not recommended.
+      # TIBCO-PROXY: the tp-mcp-gateway-proxy sidecar fronts the pod whenever discovery or tibcoProxy is
+      # on (the default). It authenticates CP->DP calls and passes them on as the platform administrator
+      # (mcp-hub-admin@platform.local), which the gateway accepts only with MCP_CLIENT_AUTH_ENABLED "false"
+      # and PLATFORM_ADMIN_EMAIL "mcp-hub-admin@platform.local". No template sets either for full mode:
+      # MCP Hub's recipe sets both for the gateways it installs (global.tpMcpGateway.config and this
+      # block); anything else calling the private route needs the same two, set in this block (a
+      # FULL-only home: the shared map would also reach lite), or the gateway answers 401.
+      # Only the loopback/proxy-trust env + flipped probe ports are auto-applied by the gated LOCAL
+      # TIBCO MOD block in the sub-chart's deployment template.
+      AUTH_REQUIRED: "true"
+      MCP_REQUIRE_AUTH: "true"
+      ALLOW_UNAUTHENTICATED_ADMIN: "false"
       # PCP-20592: enable Redis pub/sub session-affinity so Streamable-HTTP sessions survive cross-replica/cross-worker round-robin (-32600). Hard-requires USE_STATEFUL_SESSIONS=true (now set once in global.tpMcpGateway.config) + CACHE_TYPE=redis (below). Needs the gateway image with the in-process affinity dispatch + per-worker WORKER_ID fix (tp-mcp-gateway #101).
       MCPGATEWAY_SESSION_AFFINITY_ENABLED: "true"
       # PCP-20592: pin explicitly (was only inherited from the mcp-stack subchart default) so the session-affinity hard-requirement cannot silently drift.
@@ -2329,7 +2710,30 @@ mcp-stack:
     ingress:
       enabled: false
     metrics:
+      # PCP-27712: Prometheus scraping of the gateway's /metrics/prometheus (the pull path; RED tool
+      # metrics are OTLP push, global.otel.metrics, and are unaffected).
+      #   serviceMonitor   — opt-in (needs the Prometheus Operator CRDs). Targets the Service port clients
+      #                      use, never the cp-internal port:
+      #                        · sidecar fronts the pod (default: discovery or tibcoProxy on) -> `external`
+      #                          (:80, the tp-mcp-gateway-proxy's authenticated path; the gateway itself binds
+      #                          loopback, so :4444 is not reachable);
+      #                        · no sidecar (both off) -> `http`, the only Service port; the gateway binds
+      #                          0.0.0.0 and authenticates the scrape itself, so nothing is bypassed.
+      #                      Scrapers (ServiceMonitor or hand-written jobs) use Service :80 with a token. Do
+      #                      NOT scrape the cp-internal port (:81): it accepts only Control Plane tokens, never
+      #                      a gateway API token (cp-internal always verifies, or answers 503; PCP-28208).
+      #   metricsToken     — {secretName, key} of a Secret holding a gateway API token for the scrape, sent as
+      #                      a Bearer token on whichever port is targeted. Needed when AUTH_REQUIRED is true
+      #                      (the full-mode default); set it even when auth is off so turning auth on later
+      #                      needs no ServiceMonitor change.
+      #   multiprocess     — one scrape reports every gunicorn worker in the pod (default on).
+      #   scrapeAnnotations — opt-in prometheus.io/* pod annotations instead of a ServiceMonitor.
       serviceMonitor:
+        enabled: false
+      metricsToken: {}
+      multiprocess:
+        enabled: true
+      scrapeAnnotations:
         enabled: false
     pluginConfig:
       enabled: true
@@ -2351,6 +2755,21 @@ mcp-stack:
     # The generic re-vendor-safe hooks below (extraContainers / extraPodLabels /
     # service.extraPorts) remain declared but EMPTY — they are the ticket's requested generic
     # extension point and are additive to the gated block above.
+    # ⚠️ PCP-28208 (breaking): extraContainers FAILS the render while the tp-mcp-gateway-proxy sidecar or
+    # discovery fronts the pod, which is the default (discovery is on). A container in the pod shares
+    # loopback, and the gateway trusts its loopback callers as the proxy, so it could act as any user.
+    # The hook works only with global.tpMcpGateway.tibcoProxy.enabled and .discovery.enabled both false, and it
+    # also fails while TRUST_PROXY_AUTH or TRUST_PROXY_AUTH_DANGEROUSLY is on (any key case; true, 1, t, y, yes or
+    # on, any case) in mcp-stack.mcpContextForge.config, mcp-stack.mcpContextForge.secret,
+    # global.tpMcpGateway.config or mcp-stack.mcpContextForge.extraEnv (an extraEnv entry using valueFrom counts as
+    # on). extraEnvFrom is NOT checked (the chart cannot see those objects): never carry either key there next to an
+    # extra container. Overriding the fluent-bit, discovery or dial-home image while the proxy fronts the pod gives
+    # that image the proxy's identity on loopback in the same way. So does a sidecar a mutating webhook (a service
+    # mesh: Istio, Linkerd) injects into the gateway pod: do not enable mesh injection for the gateway's namespace
+    # or pod while the proxy or discovery fronts it. The chart only warns (NOTES) on a sidecar.istio.io/inject:
+    # "true" extraPodLabels entry and cannot see namespace-level injection; check the running pod (README).
+    # Replacing the extraEnvFrom list below (a --set on extraEnvFrom[0] replaces the whole default list) is the
+    # likely way an unchecked TRUST_PROXY_AUTH reaches the gateway next to an extra container.
     extraContainers: []
     extraPodLabels: {}
     service:
@@ -2380,6 +2799,9 @@ mcp-stack:
       # ConfigMap and its Secret — which is what makes it a usable override point for an
       # operator and for MCP Hub's deploy wizard. optional: true so a deployment that
       # clears the shared map still starts.
+      # The exception is the gateway's five generated keys (PCP-27135): the gateway reads them
+      # through explicit env entries, which win over every envFrom source, and a render refuses
+      # one set in the shared map. See global.tpMcpGateway above.
       # ⚠️ CHARACTER-IDENTICAL to the name in templates/gateway-config-configmap.yaml. This string is
       # tpl-rendered by the sub-chart, so it computes the same content hash; that is what makes a
       # config change alter the pod template and roll the pods. A drift between the two expressions

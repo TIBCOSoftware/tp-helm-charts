@@ -1,23 +1,72 @@
 {{- if .Values.tls.enabled }}
+{{- /* LOCAL TIBCO MOD (PCP-27135): the key guard first: a render that cannot see the cluster
+       refuses rather than generate a new certificate (tls.certificate.existingSecret is the
+       operator path), and an existingSecret naming this Secret is refused. */}}
+{{- include "mcp-stack.keyGuard" . }}
 {{- $fullName := include "mcp-stack.fullname" . -}}
 {{- $gatewayService := printf "%s-mcpgateway" $fullName -}}
 {{- $gatewayPort := .Values.mcpContextForge.service.port -}}
-{{- $tlsSecretName := .Values.tls.certificate.existingSecret | default (printf "%s-nginx-tls-cert" $fullName) -}}
+{{- $tlsSecretName := include "mcp-stack.nginxTlsOperatorSecret" . | default (printf "%s-nginx-tls-cert" $fullName) -}}
+{{- /* The generated certificate (base64), declared here so the nginx Deployment below can stamp its
+       checksum; "" when the chart does not generate it (tls.certificate.existingSecret, selfSigned off). */ -}}
+{{- $crt := "" -}}
 
-{{- if and (not .Values.tls.certificate.existingSecret) .Values.tls.certificate.selfSigned.enabled }}
-{{- $cert := genSelfSignedCert .Values.tls.certificate.selfSigned.commonName .Values.tls.certificate.selfSigned.ipAddresses .Values.tls.certificate.selfSigned.dnsNames (.Values.tls.certificate.selfSigned.durationDays | int) -}}
+{{- if eq (include "mcp-stack.nginxTlsGenerates" .) "true" }}
+{{- /* LOCAL TIBCO MOD (PCP-27135): generate once and reuse while the certificate stays valid and its
+       settings are unchanged. Before, genSelfSignedCert ran on every render, so every helm upgrade
+       replaced the certificate. A render that can see the cluster now keeps the stored tls.crt/tls.key
+       while both stamps on the Secret hold: the settings it was generated from (selfSigned.commonName,
+       ipAddresses, dnsNames, durationDays) still match, and more than half of its lifetime is left
+       (its not-after date is more than durationDays/2 away). Otherwise it generates a new one, and the
+       nginx Deployment's checksum/nginx-tls-cert annotation changes with it, so nginx restarts on the
+       new certificate. A Secret from an older chart carries no stamp and is regenerated once. The
+       half-lifetime rule means any upgrade leaves the certificate at least half its lifetime, where
+       renewing only in the last 30 days let a release upgraded less often store an expired one
+       (cross-review round 2). The Secret carries helm.sh/resource-policy: keep. To rotate it at any
+       time, delete the Secret, then upgrade. Note: `type:` below sits under metadata, so the Secret is
+       created Opaque; a Secret's type is immutable, so it is left as it is (correcting it would break
+       the upgrade of an existing install). */}}
+{{- $certKey := .Values.tls.certificate.certKey -}}
+{{- $keyKey := .Values.tls.certificate.privateKeyKey -}}
+{{- $ss := .Values.tls.certificate.selfSigned -}}
+{{- $days := $ss.durationDays | int -}}
+{{- $inputs := toJson (list $ss.commonName $ss.ipAddresses $ss.dnsNames $days) | sha256sum -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $tlsSecretName -}}
+{{- $stamps := dig "metadata" "annotations" dict $existing -}}
+{{- $notAfter := index $stamps "mcp-stack.tibco.com/not-after" | default "" | toString -}}
+{{- $fresh := false -}}
+{{- if and $notAfter (eq (index $stamps "mcp-stack.tibco.com/selfsigned-inputs" | default "" | toString) $inputs) -}}
+{{- $fresh = gt ((toDate "2006-01-02T15:04:05Z07:00" $notAfter).Unix) ((now | dateModify (printf "+%dh" (div (mul $days 24) 2))).Unix) -}}
+{{- end -}}
+{{- $key := "" -}}
+{{- if and $fresh $existing.data (index $existing.data $certKey) (index $existing.data $keyKey) }}
+{{- $crt = index $existing.data $certKey -}}
+{{- $key = index $existing.data $keyKey -}}
+{{- else }}
+{{- $cert := genSelfSignedCert $ss.commonName $ss.ipAddresses $ss.dnsNames $days -}}
+{{- $crt = $cert.Cert | b64enc -}}
+{{- $key = $cert.Key | b64enc -}}
+{{- $notAfter = dateInZone "2006-01-02T15:04:05Z07:00" (now | dateModify (printf "+%dh" (mul $days 24))) "UTC" -}}
+{{- end }}
 ---
 apiVersion: v1
 kind: Secret
 metadata:
   name: {{ $tlsSecretName }}
+  annotations:
+    # PCP-27135: survive helm uninstall / GitOps prune, like the Redis certificate.
+    helm.sh/resource-policy: keep
+    # PCP-27135: the settings the certificate was generated from, and its not-after date; a render
+    # that can see the cluster renews it when either no longer holds (less than half its lifetime left).
+    mcp-stack.tibco.com/selfsigned-inputs: {{ $inputs | quote }}
+    mcp-stack.tibco.com/not-after: {{ $notAfter | quote }}
   labels:
     {{- include "mcp-stack.labels" . | nindent 4 }}
     app: {{ $fullName }}-nginx-tls
   type: kubernetes.io/tls
 data:
-  {{ .Values.tls.certificate.certKey }}: {{ $cert.Cert | b64enc }}
-  {{ .Values.tls.certificate.privateKeyKey }}: {{ $cert.Key | b64enc }}
+  {{ $certKey }}: {{ $crt }}
+  {{ $keyKey }}: {{ $key }}
 {{- end }}
 ---
 apiVersion: v1
@@ -144,6 +193,12 @@ spec:
     metadata:
       labels:
         app: {{ $fullName }}-nginx-tls
+      {{- with $crt }}
+      annotations:
+        # PCP-27135: nginx reads its certificate only at start, so a renewed self-signed certificate
+        # changes this checksum and rolls nginx; a reused one leaves it unchanged.
+        checksum/nginx-tls-cert: {{ . | sha256sum }}
+      {{- end }}
     spec:
       {{- if .Values.global.imagePullSecrets }}
       imagePullSecrets:

@@ -1,0 +1,30 @@
+{{- /*
+PCP-27732: the <pathPrefix> the tp-mcp-gateway-proxy's filtered `ext-public` listener anchors its allowlist on,
+TIBCO_PROXY_EXT_PUBLIC_PATH_PREFIX. The listener admits ONLY ^<pp>/servers/<id>/(mcp/?|sse|message)$ (a
+canonical-encoding gate first), so the FULL `<pp>/servers` OpenShift Route (route-openshift-public.yaml) can
+publish the MCP transports without the gateway's registry paths (PCP-26950).
+
+Rendered here because the mcp-stack sub-chart cannot read publicApi.pathPrefix; the proxy container pulls it in
+by envFrom, optional: false. KEEP IN SYNC: that reference's name in
+charts/mcp-stack/templates/deployment-mcpgateway.yaml.
+
+Gated on the ENFORCEMENT gate (tp-mcp-gateway.openshiftFullServersEdge), deliberately NOT the Route gate
+(tp-mcp-gateway.openshiftFullServersRoute): the proxy opens the listener under the former, and a listener with no
+prefix ConfigMap would leave the pod unable to start. With APP_ROOT_PATH drift the listener and this ConfigMap
+stay and only the Route is withheld; with an open (or unresolvable) auth posture the edge gate itself is off, so
+neither the listener nor this ConfigMap renders.
+
+`| quote` is load-bearing: "" (no pathPrefix) is a legitimate prefix, and a bare `KEY:` is a NULL ConfigMap value
+the API server rejects (the same reason as APP_ROOT_PATH in oauth-configmap.yaml).
+*/ -}}
+{{- $ms := index .Values "mcp-stack" | default dict -}}
+{{- if and (not .Values.lite.enabled) (dig "enabled" false $ms) (eq (include "tp-mcp-gateway.openshiftFullServersEdge" (dict "global" (.Values.global | default dict) "ms" $ms)) "true") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-proxy-ext-public
+  labels:
+    {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+data:
+  TIBCO_PROXY_EXT_PUBLIC_PATH_PREFIX: {{ include "tp-mcp-gateway.pathPrefix" . | quote }}
+{{- end }}

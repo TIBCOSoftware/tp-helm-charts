@@ -285,8 +285,51 @@ spec:
   wildcardPolicy: None
 {{- end }}
 
-{{- /* gatewayapi */ -}}
+{{- /* alb (AWS Load Balancer Controller): ALB cannot rewrite paths, so the prefix is stripped by a url-rewrite transform.
+The route resource annotations (shared group.name, certificate, ...) are merged over the defaults below, so they can override them. */ -}}
+{{- if eq .Values.global.cp.routeResources.ingress.ingressController "alb" }}
+{{- $albAnnotations := dict
+  "alb.ingress.kubernetes.io/scheme" "internet-facing"
+  "alb.ingress.kubernetes.io/target-type" "ip"
+  "alb.ingress.kubernetes.io/backend-protocol" "HTTP"
+  "alb.ingress.kubernetes.io/listen-ports" "[{\"HTTP\": 80}, {\"HTTPS\": 443}]"
+  "alb.ingress.kubernetes.io/ssl-redirect" "443"
+  "alb.ingress.kubernetes.io/healthcheck-path" "/v1/healthz"
+  (printf "alb.ingress.kubernetes.io/transforms.%s" $fullName) (printf "[{\"type\": \"url-rewrite\", \"urlRewriteConfig\": {\"rewrites\": [{\"regex\": \"^%s/integration/%s/artifactmanager/(.*)$\", \"replace\": \"/$1\"}]}}]" .Values.global.cp.routeResources.pathPrefix .Values.global.cp.instanceId) }}
+{{- with .Values.global.cp.routeResources.ingress.annotations }}
+{{- $albAnnotations = merge (fromYaml (tpl (. | toYaml) $)) $albAnnotations }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: alb-{{ $fullName }}
+  labels:
+    app.kubernetes.io/component: load-balancer
+    {{- include "artifactmanager.labels" . | nindent 4 }}
+  annotations:
+    meta.helm.sh/release-namespace: {{ .Values.global.cp.resources.serviceaccount.namespace }}
+    meta.helm.sh/release-name: {{ $fullName }}
+    {{- toYaml $albAnnotations | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.global.cp.routeResources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.routeResources.ingress.fqdn | quote }}
+    http:
+      paths:
+      - pathType: Prefix
+        path: {{ .Values.global.cp.routeResources.pathPrefix }}/integration/{{ .Values.global.cp.instanceId }}/artifactmanager/
+        backend:
+          service:
+            name: {{ $fullName }}
+            port:
+              number: {{ .Values.service.port }}
+{{- end }}
+
+{{- /* gatewayapi. The leading --- is needed: this block is gated independently of the ingressController
+blocks above, so an ingressController and a gatewayAPIControllerName can both be set. Without the separator
+the Ingress and the HTTPRoute merge into one YAML document and the Ingress is silently lost. */ -}}
 {{- if not (empty .Values.global.cp.routeResources.gatewayapi.gatewayAPIControllerName) }}
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:

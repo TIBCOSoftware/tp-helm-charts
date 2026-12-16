@@ -1,0 +1,75 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+{{ if .Values.ingress.enabled -}}
+{{- if eq .Values.ingress.controllerName "alb" -}}
+{{- $dot := . }}
+{{- include "dp-flogo-app.albShapeCheck" . -}}
+{{- range $i, $rule := .Values.ingress.rules -}}
+{{- include "dp-flogo-app.albHostCheck" (dict "host" $rule.host "key" (printf "ingress.rules[%d].host" $i)) -}}
+{{- range $j, $path := $rule.paths }}
+{{- $albPath := include "dp-flogo-app.albPath" (dict "path" $path.path "key" (printf "ingress.rules[%d].paths[%d].path" $i $j)) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    platform.tibco.com/controller-name: {{ $.Values.ingress.controllerName | quote }}
+    platform.tibco.com/resource-instance-name: {{ $.Values.ingress.resourceInstanceName | quote }}
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/healthcheck-port: "7777"
+    alb.ingress.kubernetes.io/healthcheck-path: /ping
+    {{- if eq $albPath "/" }}
+    {{- /* ALB evaluates rules by group.order, not longest prefix, so a root path goes last to avoid shadowing other apps */}}
+    alb.ingress.kubernetes.io/group.order: "1000"
+    {{- else }}
+    {{- /* the provisioner builds this regex with regexp.QuoteMeta and json.Marshal; '' is a quote inside this single-quoted value */}}
+    alb.ingress.kubernetes.io/transforms.{{ include "dp-flogo-app.fullname" $dot }}: '[{"type": "url-rewrite", "urlRewriteConfig": {"rewrites": [{"regex": {{ printf "^%s/?(.*)$" (regexQuoteMeta $albPath) | toJson | replace "'" "''" }}, "replace": "/$1"}]}}]'
+    {{- end }}
+    {{- if $path.serviceDiscoverable }}
+    platform.tibco.com/service-description: {{ $path.serviceDescription | squote }}
+    {{- end }}
+    {{- with $.Values.ingress.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+  labels:
+    {{- include "dp-flogo-app.labels" $dot | nindent 4 }}
+    platform.tibco.com/service-discoverable: {{ $path.serviceDiscoverable | quote }}
+  name: {{ include "dp-flogo-app.fullname" $dot }}-{{ $path.port }}
+spec:
+  ingressClassName: {{ $.Values.ingress.className }}
+  {{- if $.Values.ingress.tls }}
+  tls:
+    {{- range $.Values.ingress.tls }}
+    - hosts:
+        {{- range .hosts }}
+        - {{ . | quote }}
+        {{- end }}
+      secretName: {{ .secretName }}
+    {{- end }}
+  {{- end }}
+  rules:
+  - host: {{ $rule.host | quote }}
+    http:
+      paths:
+      - backend:
+          service:
+            name: {{ include "dp-flogo-app.fullname" $dot }}
+            port:
+              number: {{ $path.port }}
+        {{- if eq $albPath "/" }}
+        path: {{ $albPath }}
+        {{- else }}
+        path: {{ $albPath }}/
+        {{- end }}
+        pathType: Prefix
+
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

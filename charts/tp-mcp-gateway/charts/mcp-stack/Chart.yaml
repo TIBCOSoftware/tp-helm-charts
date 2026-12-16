@@ -34,7 +34,89 @@ type: application
 # PCP-20275). Not independently tag-published (consumed only via the parent's file://
 # dependency), so no skip_existing collision risk here; bumped per the same "any chart
 # change" rule. The parent's dependencies: pin moves in the same commit (below).
-version: 1.0.0-RC-39
+#
+# PCP-26131: RC-41 (RC-40 is claimed by open #11418). templates/deployment-mcpgateway.yaml wires the
+# trusted-CA bundle (global.tibco.mcpHub.trustedCA.certificates -> the parent's
+# <release>-mcp-gateway-trusted-ca ConfigMap -> TLS_EXTRA_CA_CERTS) into the full-mode gateway
+# container; _helpers.tpl gains mcp-stack.trustedCaCertificates. Nothing renders while the value is
+# unset. Same "any chart change" rule; the parent's dependencies: pin moves in the same commit.
+#
+# PCP-27103: RC-45 (RC-44 is claimed by open #11512). templates/deployment-mcpgateway.yaml passes this
+# gateway's own data plane and subscription (global.cp.dataplaneId / global.cp.subscriptionId) to the
+# full-mode tp-mcp-gateway-proxy sidecar, at parity with lite. Same "any chart change" rule; the parent's
+# dependencies: pin moves in the same commit.
+#
+# PCP-27135: RC-46, PROVISIONAL (open PRs claim up to RC-44, #11512). A render that cannot see the cluster no
+# longer generates the gateway's keys, the bundled Redis password, the bundled Redis server certificate or the
+# nginx certificate (mcp-stack.keyGuard; mcpContextForge.existingSecret is new), and the nginx certificate is
+# generated once and kept (CHANGELOG). Same "any chart change" rule; the parent's dependencies: pin moves in the
+# same commit.
+#
+# PCP-27121: RC-48, re-picked under LANE-RULES 78 after merging main 3690787a53 (#11525 took RC-46; RC-47 is claimed by open
+# #11551). templates/deployment-mcpgateway.yaml gives the discovery sidecar the trusted-CA bundle when the trusted-CA value is
+# set. Nothing renders while it is unset. Same "any chart change" rule; the parent's dependencies: pin moves in the same commit.
+#
+# PCP-27259: RC-49. templates/deployment-mcpgateway.yaml emits the tool RED metrics env (global.otel.metrics, Data Plane only)
+# and the optional monitor-metrics containerPort; _helpers.tpl gains mcp-stack.redMetrics. Same "any chart change" rule; the
+# parent's dependencies: pin moves in the same commit.
+#
+# PCP-27159: RC-50. templates/deployment-mcpgateway.yaml renders the live replica count while the HPA is on (an upgrade no
+# longer resets the HPA's scale); _helpers.tpl mcp-stack.redisAuthEffectivePassword mints the bundled Redis password once per
+# render, so a first install's checksum/redis-secret matches the Secret and the first upgrade replaces no pod. Same "any chart
+# change" rule; the parent's dependencies: pin moves in the same commit.
+#
+# PCP-26713: RC-51. templates/deployment-mcpgateway.yaml renders TRUSTED_PROXIES / FORWARDED_ALLOW_IPS on the gateway container
+# (loopback while the tp-mcp-gateway-proxy sidecar fronts the pod, else global.tpMcpGateway.gatewayTrustedProxies) and
+# TIBCO_PROXY_TRUSTED_PROXIES / TIBCO_PROXY_TRUSTED_HOPS on the sidecar (global.tpMcpGateway.tibcoProxy.*); values.schema.json
+# declares the three keys. Same "any chart change" rule; the parent's dependencies: pin moves in the same commit.
+#
+# PCP-27253: RC-52. The keys record on by default (values.yaml, values.schema.json); secret-gateway.yaml stamps
+# platform.tibco.com/keys-generation; mcp-stack.keyGuard gains rule A (rollback), D (kept chart Secrets with the option) and the
+# widened pre-* migration hook rule. Same "any chart change" rule; the parent's dependencies: pin moves in the same commit.
+#
+# PCP-27712: RC-53. templates/deployment-mcpgateway.yaml renders PROMETHEUS_MULTIPROC_DIR on the gateway container with a dedicated
+# `prometheus-multiproc` emptyDir (metrics.multiprocess, default on) and opt-in prometheus.io/* pod annotations
+# (metrics.scrapeAnnotations); servicemonitor-mcpgateway.yaml targets the `external` port when the sidecar fronts the pod;
+# values.yaml + values.schema.json declare the keys. Same "any chart change" rule; the parent's dependencies: pin moves in the same commit.
+# PCP-26327: RC-55 (#11777 claims RC-54). templates/deployment-mcpgateway.yaml's TIBCO_PROXY_TRUST_CP_NETWORK fallback is false (verified), matching the
+# parent's new FULL default, so values without the key no longer render network trust. Same "any chart change" rule; the
+# parent's dependencies: pin moves in the same commit.
+#
+# PCP-27732: RC-56 (re-picked at the 2026-11-03 resync: RC-53 #11774 and RC-55 #11772 are on main; RC-54 was this PR's earlier pick). templates/deployment-mcpgateway.yaml gives the tp-mcp-gateway-proxy sidecar its
+# optional ext-public listener (containerPort, TIBCO_PROXY_EXT_PUBLIC_PORT, envFrom <release>-proxy-ext-public) and service-mcp.yaml the
+# ext-public Service port, both under mcp-stack.openshiftFullServersEdge (_helpers.tpl), which includes the parent's gate and is "false"
+# standalone; global.tpMcpGateway.tibcoProxy.ports.externalPublic is accepted and checked for collisions; values.schema.json declares
+# extAllowlist. Nothing renders off an OpenShift router. The gate also requires the gateway's effective auth posture (a pod rendered while
+# it was open never declares the port), and the pod template carries checksum/public-servers-edge while the edge is open. Same "any chart
+# change" rule; the parent's dependencies: pin moves in the same commit.
+#
+# PCP-27711: RC-57 (re-read 2026-11-06 on origin/main 1a43b4ee81: main RC-56, open-PR claims up to RC-51 #11733). templates/deployment-mcpgateway.yaml no longer hard-codes OBSERVABILITY_ENABLED="true" in the
+# global.otel.enabled block (an explicit env entry beat every configured value); values.yaml defaults the key to "" instead of "false"
+# and templates/configmap-gateway.yaml renders global.otel.enabled when mcpContextForge.config leaves the key unset, empty or "auto";
+# templates/job-migration.yaml pins OBSERVABILITY_ENABLED "false" as explicit env, so the migration Job runs as before. Same "any chart
+# change" rule; the parent's dependencies: pin moves in the same commit.
+#
+# PCP-28208: RC-58 (read 2026-11-11 on origin/main eb9c160a71: main RC-57; the only open PR that changes this file claims RC-41,
+# #11502; open #11927 (PCP-28396) edits templates/deployment-mcpgateway.yaml and CHANGELOG.md without claiming an RC, so whichever of
+# the two merges second re-picks the next RC at its rebase). templates/deployment-mcpgateway.yaml no longer renders
+# TIBCO_PROXY_TRUST_CP_NETWORK (trust mode retired; cp-internal always verifies) and refuses mcpContextForge.extraContainers while the
+# proxy or discovery fronts the pod, or while TRUST_PROXY_AUTH(_DANGEROUSLY) is truthy (true/1/t/y/yes/on, any key or value case) in
+# mcpContextForge.config, mcpContextForge.secret, global.tpMcpGateway.config or extraEnv, or is an extraEnv valueFrom (breaking;
+# the gateway trusts loopback callers as the proxy); templates/fluentbit-configmap.yaml validates the OTel output host/port (_helpers.tpl
+# mcp-stack.fluentbit.assertOutput); values.yaml documents the break at both hooks. Same "any chart change" rule; the parent's
+# dependencies: pin moves in the same commit.
+#
+# PCP-28566: RC-59 (read 2026-11-13 on origin/main 26a2dfc3c70: main RC-58; no open PR claims above RC-58).
+# templates/deployment-mcpgateway.yaml adds checksum/plugins-config (the rendered configmap-gateway-plugin.yaml) to the
+# pod template while mcpContextForge.pluginConfig.enabled, so a plugin-config-only upgrade rolls the pods (the file is a
+# subPath mount read at boot). Same "any chart change" rule; the parent's dependencies: pin moves in the same commit.
+# PCP-28528: RC-59 -> RC-60 (rebased 2026-11-13 onto main RC-59 from PCP-28566; the only other open PR that changes this file
+# claims RC-41, #11502). templates/_helpers.tpl mcp-stack.image compares an effective tag/digest pair to the pair the parent
+# ships (the "tp-mcp-gateway.imagePins" define): a shipped digest beside another tag is dropped (tag-only), the parent's own
+# tag beside a foreign digest fails the render (breaking for a mirror digest kept beside the chart tag). New
+# templates/_image-pins-fallback.tpl defines it as {} for a standalone install, where nothing is checked. Both are LOCAL TIBCO
+# MODs. The parent's dependencies: pin moves in the same commit.
+version: 1.0.0-RC-60
 appVersion: "1.0.0-RC-4"
 
 # Optional but useful metadata

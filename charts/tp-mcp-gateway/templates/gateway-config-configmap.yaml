@@ -94,7 +94,23 @@ resources do not exist yet.
 sub-chart default, if a pre-* migration could be affected by it.
 */ -}}
 {{- $mcpStack := index .Values "mcp-stack" -}}
-{{- $shared := dig "tpMcpGateway" "config" dict .Values.global -}}
+{{- /* PCP-28396: the DATA is the EFFECTIVE shared map (tp-mcp-gateway.sharedConfigEffectiveInto): the raw map plus
+       MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH while global.tpMcpGateway.auth.vsOpenOverridesGlobalAuth is on. So the
+       ConfigMap also renders when the raw map is empty and only the waiver is set. The NAME below deliberately
+       still hashes the RAW map: a release upgraded with --reuse-values keeps the old chart's extraEnvFrom
+       expression (values.yaml), which computes only that, so hashing anything else would point it at a
+       ConfigMap that does not exist and `optional: true` would drop the whole map silently. A flip of the waiver
+       therefore updates this ConfigMap in place, and the checksum/vs-open-waiver pod annotation
+       (charts/mcp-stack/templates/deployment-mcpgateway.yaml) rolls the pods in both directions. */ -}}
+{{- $shared := dict -}}
+{{- $_ := include "tp-mcp-gateway.sharedConfigEffectiveInto" (dict "global" .Values.global "out" $shared) -}}
+{{- /* PCP-28396: `global.tpMcpGateway.config: null` (the whole map) is seen as absent here, while the mcp-stack
+       sub-chart still sees the chart defaults in its copy of global (measured, Helm 4), so the two sides hash
+       different maps. Harmless while the map is empty (nothing renders); with the waiver on it would render a
+       ConfigMap the gateway never mounts and the waiver would silently not apply, so refuse instead. */ -}}
+{{- if and (not .Values.lite.enabled) $mcpStack $mcpStack.enabled (eq (include "tp-mcp-gateway.vsOpenWaiverNamed" .Values.global) "true") (kindIs "invalid" (dig "tpMcpGateway" "config" nil .Values.global)) }}
+{{- fail "global.tpMcpGateway.auth.vsOpenOverridesGlobalAuth=true needs global.tpMcpGateway.config to be a map, and it is null: a FULL gateway would not mount the ConfigMap that carries the setting. Remove `config: null` (null individual keys instead), or set global.tpMcpGateway.config.MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH: \"true\" (PCP-28396)." }}
+{{- end }}
 {{- if and (not .Values.lite.enabled) $mcpStack $mcpStack.enabled $shared }}
 apiVersion: v1
 kind: ConfigMap
@@ -115,8 +131,22 @@ metadata:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
 data:
   {{- /* Values are quoted because env values are strings; a bare `true` would render as a bool
-         and fail the ConfigMap schema. */}}
+         and fail the ConfigMap schema.
+         PCP-27711: OBSERVABILITY_ENABLED "" / "auto" (MCP Hub's recipe pins "auto") is the "follow
+         global.otel.enabled" sentinel and is resolved to "true" / "false" here
+         (tp-mcp-gateway.observabilityEnabled), so this map, mounted LAST, never hands the sentinel to
+         the gateway (pydantic rejects it) and a resolved value outranks the sub-chart's ConfigMap, whose
+         --reuse-values coalesced "false" would otherwise apply. The NAME above still hashes the
+         configured map, not the resolved one: an otel flip already changes the pod template (the OTEL_*
+         entries), so the pods roll on it without the name moving.
+         A null OBSERVABILITY_ENABLED (Helm 3 keeps nil) is UNSET, as in lite and NOTES: no key renders,
+         so the sub-chart's ConfigMap (its own value, else global.otel.enabled) decides. */}}
   {{- range $key, $val := $shared }}
+  {{- if and (eq $key "OBSERVABILITY_ENABLED") (kindIs "invalid" $val) }}
+  {{- else if eq $key "OBSERVABILITY_ENABLED" }}
+  {{ $key }}: {{ include "tp-mcp-gateway.observabilityEnabled" (dict "value" $val "global" $.Values.global) | quote }}
+  {{- else }}
   {{ $key }}: {{ $val | quote }}
+  {{- end }}
   {{- end }}
 {{- end }}

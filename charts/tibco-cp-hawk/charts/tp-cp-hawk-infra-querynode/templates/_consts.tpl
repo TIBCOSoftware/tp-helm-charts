@@ -22,11 +22,6 @@ f{{/*
 {{/* Namespace we're going into. */}}
 {{- define "tp-hawk-infra-querynode.consts.namespace" }}{{ .Release.Namespace }}{{ end -}}
 
-{{- define "tp-hawk-infra-querynode.consts.hawkDbPrefix" }}{{ include "tp-hawk-infra-querynode.cp-instance-id" . | replace "-" "_" }}_{{ end -}}
-
-{{/* CP Core scripts build number */}}
-{{- define "cp-core-scripts.buildNumber" }}9870{{ end -}}
-
 {{/* set repository based on the registry url. We will have different repo for each one. */}}
 {{- define "tp-hawk-infra-querynode.image.repository" -}}
 {{- $hawkCP := include "hawk.cp.global" ( toJson . | fromJson ) | fromYaml -}}
@@ -38,3 +33,9 @@ f{{/*
 
 {{/* Address of Orchestrator service in CP */}}
 {{- define "tp-hawk-infra-querynode.consts.orchestrator" }}tp-cp-orchestrator.{{ include "tp-hawk-infra-querynode.consts.namespace" . }}.svc.cluster.local:8833{{ end -}}
+
+{{/* Prometheus server host used by querynode */}}
+{{- define "tp-hawk-infra-querynode.consts.prometheusServerHost" }}prometheus-service{{ end -}}
+
+{{/* Address of User subscription service in CP */}}
+{{- define "tp-hawk-infra-querynode.consts.userSubscriptionService" }}tp-cp-user-subscriptions.{{ include "tp-hawk-infra-querynode.consts.namespace" . }}.svc.cluster.local:8832{{ end -}}

@@ -25,6 +25,10 @@
   and the source chart (tp-mcp-gateway/charts/mcp-stack).
 */ -}}
 {{- if include "mcp-stack.fluentbit.enabled" . }}
+{{- /* LOCAL TIBCO MOD (PCP-28208): the output host/port are validated before they are rendered raw below. The
+       proxy-fronts condition is deployment-mcpgateway.yaml's $proxyFronts (KEEP IN SYNC). */}}
+{{- $fbG := .Values.global | default dict }}
+{{- include "mcp-stack.fluentbit.assertOutput" (dict "otel" (dig "tibco" "logging" "fluentbit" "otel" dict $fbG) "proxyFronts" (or (dig "tpMcpGateway" "tibcoProxy" "enabled" false $fbG) (dig "tpMcpGateway" "discovery" "enabled" true $fbG))) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

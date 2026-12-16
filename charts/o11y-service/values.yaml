@@ -149,6 +149,17 @@ global:
                   logIndex: ""
                   endpoint: ""
                   username: ""
+              bw5Transactions:
+                enabled: false
+                kind: elasticSearch
+                elasticSearch:
+                  logIndex: ""
+                  endpoint: ""
+                  username: ""
+                openSearch:
+                  logIndex: ""
+                  endpoint: ""
+                  username: ""
             exporterSecondary:
               userApps:
                 enabled: false
@@ -175,6 +186,17 @@ global:
                   endpoint: somevalue
                   username: somevalue
               auditSafe:
+                kind: elasticSearch
+                enabled: true
+                elasticSearch:
+                  logIndex: somevalue
+                  endpoint: somevalue
+                  username: somevalue
+                openSearch:
+                  logIndex: somevalue
+                  endpoint: somevalue
+                  username: somevalue
+              bw5Transactions:
                 kind: elasticSearch
                 enabled: true
                 elasticSearch:
@@ -216,6 +238,13 @@ global:
                 openSearch:
                   password: somevalue
                   headers: {}
+              bw5Transactions:
+                elasticSearch:
+                  password: somevalue
+                  headers: {}
+                openSearch:
+                  password: somevalue
+                  headers: {}
             exporterSecondary:
               userApps:
                 otlp:
@@ -229,6 +258,13 @@ global:
                   headers: {}
                   password: somevalue
               auditSafe:
+                elasticSearch:
+                  headers: {}
+                  password: somevalue
+                openSearch:
+                  password: somevalue
+                  headers: {}
+              bw5Transactions:
                 elasticSearch:
                   headers: {}
                   password: somevalue
@@ -251,7 +287,7 @@ global:
               otlp:
                 type: http|grpc
                 endpoint: localhost:4317
-              # PCP-23522: disk-buffered OTLP push (queue-storage). Default ON for this feature
+              # Disk-buffered OTLP push (queue-storage). Default ON for this feature
               # branch — routes the CP-System delivery to the push exporter (otlphttp/cp-metrics)
               # instead of the :4320 pull; set false to fall back to the scrape/pull path. No auth
               # headers needed (cp-proxy injects the DP bearer). Keep in sync with the tp-cp-o11y
@@ -261,7 +297,7 @@ global:
                 cpSystem:
                   # DP->CP OTLP push target, reached via cp-proxy (same pattern as the audit route
                   # http://cp-proxy/otel-service/audit/events). The tp-cp-prometheus DP OTLP route
-                  # (PCP-23524, merged) exposes /otel-services/otlp-metrics/v1/metrics; otlphttp
+                  # exposes /otel-services/otlp-metrics/v1/metrics; otlphttp
                   # appends /v1/metrics, so this base must NOT include it. Still required-guarded
                   # (configmap) if explicitly cleared while push is enabled.
                   endpoint: "http://cp-proxy/otel-services/otlp-metrics"
@@ -293,7 +329,7 @@ global:
               prometheus:
                 headers: {}
                 password: somevalue
-            # PCP-24369: HawkConsole metric-scrape client credential, set per data plane by
+            # HawkConsole metric-scrape client credential, set per data plane by
             # cp-orchestrator from v3_data_planes.dp_config (top-level --ct-metric-auth-token,
             # base64("<user>:<password>")). Rendered into the o11y-hawk-metric-auth Secret on
             # control-tower data planes; empty renders nothing.
@@ -538,8 +574,8 @@ global:
     data:
       namespace: dp-integration-default
     image:
-      registry: 664529841144.dkr.ecr.us-west-2.amazonaws.com
-      tag: 7296
+      registry: csgprdusw2reposaas.jfrog.io
+      tag: 10121
     job:
       image:
         tag: 9474
@@ -672,6 +708,20 @@ extraInitContainers: []
 
 image:
   pullPolicy: IfNotPresent
+
+# Optional o11y-service features. All are OFF by default (the route answers 404); turn one on only
+# for a caller that still needs it. Each value is passed to the o11y-service container as an
+# environment variable and is read once at start-up, so changing it restarts the pod.
+features:
+  # Not used on a data plane: POST /v1/auditsafe/logs stays registered here regardless, because
+  # the Control Plane forwards its audit queries to it (env O11Y_FEATURE_AUDIT_RAW_QUERY).
+  auditRawQuery: false
+  # Structured AuditsafeLog search without a token check, POST /v1/auditsafe/ext/logs
+  # (env O11Y_FEATURE_AUDIT_EXT_QUERY). Turn on only for an external extension that still calls it.
+  auditExtQuery: false
+  # Update or delete of an audit record already written, PUT and DELETE /v1/alerts/:alertId
+  # (env O11Y_FEATURE_AUDIT_RECORD_UPDATE). When false, audit records can only be appended.
+  auditRecordUpdate: false
 
 # TPSEC-121: SSRF guard on /v1/testconnection. In a data plane the ES/OpenSearch/
 # Prometheus query services are internal cluster services (private IPs), so the

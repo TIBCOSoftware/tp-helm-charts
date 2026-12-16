@@ -18,7 +18,6 @@ spec:
     metadata:
       labels:
         {{- include "tp-hawk-infra-querynode.shared.labels.standard" . | nindent 8 }}
-        networking.platform.tibco.com/database-egress: enable
         networking.platform.tibco.com/cluster-egress: enable
         networking.platform.tibco.com/cluster-ingress: enable
         networking.platform.tibco.com/internet-egress: enable
@@ -26,51 +25,6 @@ spec:
       {{- if .Values.global.podSecurityContext }}
       securityContext:
         {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
-      {{- end }}
-      {{- if eq .Values.global.tibco.manageDbSchema false }}
-      initContainers:
-        - name: check-sql-schema-version
-          image: {{ include "tp-hawk-infra-querynode.image.registry" . }}{{"/"}}{{ include "tp-hawk-infra-querynode.image.repository" . }}{{"/"}}{{ .Values.global.tibco.image_name.cpScripts }}:{{ include "cp-core-scripts.buildNumber" . }}
-          {{- if .Values.global.containerSecurityContext.querynode }}
-          securityContext:
-            {{- toYaml .Values.global.containerSecurityContext.querynode | nindent 12 }}
-          {{- end }}
-          {{- if .Values.global.cp.enableResourceConstraints }}
-          {{- with .Values.resources }}
-          resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-          {{- end }}
-          imagePullPolicy: IfNotPresent
-          env:
-            - name: DB_PREFIX
-              value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
-            - name: PGHOST
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ .Values.global.cp.data.CP_DB_CONFIGURATION }}
-                  {{- if eq .Values.global.tibco.is_replica_region true }}
-                  key: MasterWriterHost
-                  {{- else }}
-                  key: DBHost
-                  {{- end }}
-            - name: PGPORT
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ .Values.global.cp.data.CP_DB_CONFIGURATION }}
-                  key: DBPort
-            - name: PGPASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: rtmon-postgres-credential
-                  key: PGPASSWORD
-            - name: PSQL_SCRIPTS_LOCATION
-              value: /opt/tibco/tsc/scripts/postgres/tibco-cp-hawk
-          command:
-            - "/bin/bash"
-            - "-c"
-            - |
-              /opt/tibco/tsc/scripts/postgres-helper.bash check-schema-version rtmon
       {{- end }}
       {{- if (include "tp-hawk-infra-querynode.container-registry.secret" .) }}
       imagePullSecrets:
@@ -94,51 +48,31 @@ spec:
             - name: JDK_JAVA_OPTIONS
               value: {{ .Values.javaOptions | quote }}
             - name: PROMETHEUS_SERVER_HOST
-              value: prometheus-service
+              value: {{ include "tp-hawk-infra-querynode.consts.prometheusServerHost" . | quote }}
             - name: PROMETHEUS_SERVER_PORT
               value: "9090"
             - name: PROMETHEUS_SERVER_TLS_ENABLED
               value: "false"
+            - name: PROMETHEUS_SERVER_CONTEXT_ROOT
+              value: {{ (.Values.prometheusApi).contextRoot | default "/" | quote }}
             - name: CT_ENABLE
               value: "true"
-            - name: datasource_password
-              valueFrom:
-                secretKeyRef:
-                  name: rtmon-postgres-credential
-                  key: PGPASSWORD
-            - name: PGHOST
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ .Values.global.cp.data.CP_DB_CONFIGURATION }}
-                  key: DBHost
-            - name: PGPORT
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ .Values.global.cp.data.CP_DB_CONFIGURATION }}
-                  key: DBPort
             - name: TP_DP_PROXY_HOST
               valueFrom:
                 configMapKeyRef:
                   name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
-                  key: TP_DP_PROXY_HOST                    
+                  key: TP_DP_PROXY_HOST
+            - name: CP_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
+                  key: REGION
             - name: waitForServices
-              value: prometheus-service:9090,$(PGHOST):$(PGPORT)
-            - name: datasource_base_url
-              value: "jdbc:postgresql://$(PGHOST):$(PGPORT)"
-            - name: datasource_url
-              value: "jdbc:postgresql://$(PGHOST):$(PGPORT)/{{ include "tp-hawk-infra-querynode.consts.hawkDbPrefix" . }}rtmon"
-            - name: datasource_username
-              value: {{ include "tp-hawk-infra-querynode.consts.hawkDbPrefix" . }}rtmonadm
-            - name: HAWK_QUERYNODE_DATABASE_ENDPOINT_URL
-              value: "$(PGHOST):$(PGPORT)"
+              value: prometheus-service:9090
             - name: CP_MONITORING_SERVICE_HOST_PORT
-              value: {{ include "tp-hawk-infra-querynode.consts.orchestrator" . }}  
-            {{- if eq .Values.global.external.db_ssl_mode "verify-full" }}
-            - name: datasource_tls_cacert_file
-              value: {{ .Values.global.external.db_ssl_root_cert }}
-            - name: DATASOURCE_TLS_SKIP_HOSTNAME_VERIFICATION
-              value: "false"
-            {{- end }}
+              value: {{ include "tp-hawk-infra-querynode.consts.orchestrator" . }}
+            - name: CP_USER_SUBSCRIPTIONS_SERVICE_HOST_PORT
+              value: {{ include "tp-hawk-infra-querynode.consts.userSubscriptionService" . }}
           {{- if .Values.global.cp.enableResourceConstraints }}
           {{- with .Values.resources }}
           resources:

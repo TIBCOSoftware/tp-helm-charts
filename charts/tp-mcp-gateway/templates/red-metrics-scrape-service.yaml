@@ -1,0 +1,53 @@
+{{- /*
+  PCP-27259: the RED metrics scrape fallback (global.otel.metrics.scrape, default OFF; Data Plane only).
+
+  A DEDICATED ClusterIP Service, not an extra port on the gateway Service, on purpose:
+    * the full-mode gateway Service type is operator-configurable (LoadBalancer / NodePort), and an
+      unauthenticated listener appended there would be published outside the cluster with it;
+    * it cannot collide with the gateway Service's own ports (80/81) or a `service.extraPorts` entry.
+  Its labels deliberately OMIT the capability identity (app.kubernetes.io/name=tp-mcp-gateway,
+  platform.tibco.com/*): the gateway Service is the CP capability-discovery target, and a second
+  Service carrying those labels would be found by that lookup.
+
+  No NetworkPolicy (see global.otel.metrics.scrape in values.yaml for why).
+*/}}
+{{- $red := include "tp-mcp-gateway.redMetrics" . | fromJson }}
+{{- /* LITE ONLY in 1.23 (orchestrator decision 2026-10-26, Ben informed). The gateway serves the scrape listener
+       only with ONE worker (tp-mcp-gateway #598: a per-worker reader would expose one worker's counts, so it
+       logs "NOT started" above 1). Full mode runs GUNICORN_WORKERS "2" (or granian "auto") per pod, so the
+       listener would silently never start; fail loudly instead of rendering a port nothing answers.
+       Lite is single-worker by construction (templates/mode-validate.yaml). */}}
+{{- if and $red.scrape (not .Values.lite.enabled) }}
+{{- fail "global.otel.metrics.scrape.enabled=true: the scrape fallback is supported in lite mode only in 1.23 (the gateway's scrape listener needs a single worker; full mode runs several). Use OTLP push (global.otel.metrics.enabled, the default) (PCP-27259)" }}
+{{- end }}
+{{- if $red.scrape }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-mcp-gateway-red-metrics" .Release.Name | trunc 63 | trimSuffix "-" }}
+  labels:
+    helm.sh/chart: {{ include "tp-mcp-gateway.chart" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: red-metrics
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: {{ $red.port | int | quote }}
+    prometheus.io/path: "/metrics"
+spec:
+  type: ClusterIP
+  selector:
+    {{- /* The unique per-workload `app` label, per mode. KEEP IN SYNC with templates/lite-deployment.yaml
+           and charts/mcp-stack/templates/deployment-mcpgateway.yaml (same rule as
+           dialhome-egress-networkpolicy.yaml). */}}
+    {{- if .Values.lite.enabled }}
+    app: {{ .Release.Name }}-mcp-gateway
+    {{- else }}
+    app: {{ .Release.Name }}-mcp-stack-mcpgateway
+    {{- end }}
+  ports:
+    - name: monitor-metrics
+      port: {{ $red.port }}
+      targetPort: monitor-metrics
+      protocol: TCP
+{{- end }}

@@ -1,0 +1,695 @@
+# Copyright (c) 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+#
+# Cluster-free contract for the oracledb version presets.
+#
+# WHAT THIS SUITE IS FOR. database.version selects a whole coherent SET of facts
+# - image, image lineage, admin-password env var, health command, first-boot
+# budget, shm size, volume size, file ownership - from one table. None of that is
+# visible in a diff; it is only visible in a render. The two things that have
+# actually gone wrong here are a probe losing its timeoutSeconds (every probe
+# then times out at the Kubernetes default of 1s against a health command that
+# takes seconds, and the pod never goes Ready) and a guard that stopped firing.
+# Both are asserted below, for BOTH versions.
+#
+# Runnable standalone (the chart path is the SUBCHART, and the preset table
+# lives in its values.yaml - the umbrella deliberately does not carry a copy):
+#   helm unittest charts/on-premises-third-party/charts/oracledb
+suite: oracledb version presets, probes and guards
+templates:
+  - statefulset.yaml
+  - service.yaml
+  - configmap-startup-sql.yaml
+tests:
+  # ---- 23ai: the default version -------------------------------------------
+  - it: 23ai is the default and renders the gvenzl lineage
+    set:
+      enabled: true
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/version"]
+          value: "23ai"
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: tibco-platform-docker-dev/oracledb:23-slim
+        template: statefulset.yaml
+      # gvenzl ships healthcheck.sh on PATH; the official lineage does not.
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.exec.command[2]
+          value: healthcheck.sh
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.failureThreshold
+          value: 60
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.volumes[0].emptyDir.sizeLimit
+          value: 2Gi
+        template: statefulset.yaml
+      - equal:
+          path: spec.volumeClaimTemplates[0].spec.resources.requests.storage
+          value: 12Gi
+        template: statefulset.yaml
+
+  - it: 23ai takes its admin password from ORACLE_PASSWORD and names no SID/PDB
+    set:
+      enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ORACLE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: oracle-credentials
+                key: oracle-password
+        template: statefulset.yaml
+      # The gvenzl image bakes FREE/FREEPDB1 in and ignores both env vars, so
+      # emitting them would be a lie. Asserted by LENGTH as well as by absence:
+      # a count check is what catches an ORACLE_SID that reappears under a
+      # different value.
+      - lengthEqual:
+          path: spec.template.spec.containers[0].env
+          count: 2
+        template: statefulset.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ORACLE_SID
+            value: FREE
+        template: statefulset.yaml
+
+  - it: 23ai publishes the EM Express port
+    set:
+      enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: oem-express
+            containerPort: 5500
+        template: statefulset.yaml
+      - contains:
+          path: spec.ports
+          content:
+            name: oem-express
+            port: 5500
+            targetPort: oem-express
+            protocol: TCP
+        template: service.yaml
+
+  # ---- 19c: the other half of the preset table ------------------------------
+  - it: 19c renders the digest-pinned image and the official lineage
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/version"]
+          value: "19c"
+        template: statefulset.yaml
+      # The DIGEST is the pin that matters: the tag is mutable and the image is
+      # unsigned, so a tag-only reference would pull whatever was pushed last.
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/pgcalixto/oracle-19c:19.3.0-ee@sha256:3244803b7709f3fa3056b8d9f5ee69da74002198755b15a258aa471069db57f3
+        template: statefulset.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: "^[^@]+:[^@:]+@sha256:[0-9a-f]{64}$"
+        template: statefulset.yaml
+
+  - it: 19c takes its admin password from ORACLE_PWD and names ORCLCDB/ORCLPDB1
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ORACLE_PWD
+            valueFrom:
+              secretKeyRef:
+                name: oracle-credentials
+                key: oracle-password
+        template: statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ORACLE_SID
+            value: ORCLCDB
+        template: statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ORACLE_PDB
+            value: ORCLPDB1
+        template: statefulset.yaml
+
+  - it: 19c uses checkDBStatus.sh, a 240-failure budget, 4Gi shm and 25Gi storage
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.exec.command[2]
+          value: '"${ORACLE_BASE:-/opt/oracle}/${CHECK_DB_FILE:-checkDBStatus.sh}"'
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.failureThreshold
+          value: 240
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.volumes[0].emptyDir.sizeLimit
+          value: 4Gi
+        template: statefulset.yaml
+      - equal:
+          path: spec.volumeClaimTemplates[0].spec.resources.requests.storage
+          value: 25Gi
+        template: statefulset.yaml
+
+  - it: 19c adds the dba supplemental group its image files are owned by
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - contains:
+          path: spec.template.spec.securityContext.supplementalGroups
+          content: 54322
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 54321
+        template: statefulset.yaml
+
+  - it: 19c publishes no EM Express port (the image is built without it)
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 1
+        template: statefulset.yaml
+      - lengthEqual:
+          path: spec.ports
+          count: 1
+        template: service.yaml
+
+  # ---- the regression that caused a never-Ready pod -------------------------
+  # Every probe runs a health command that takes seconds; the Kubernetes default
+  # timeoutSeconds is 1, so a probe that omits it fails EVERY time against a
+  # database that is perfectly healthy. Asserted on all three probes, for both
+  # versions, because the probes are written out one by one in the template and
+  # a new one can be added without the key.
+  - it: all three probes carry an explicit timeoutSeconds on 23ai
+    set:
+      enabled: true
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.timeoutSeconds
+          value: 15
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.timeoutSeconds
+          value: 10
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.timeoutSeconds
+          value: 10
+        template: statefulset.yaml
+
+  - it: all three probes carry an explicit timeoutSeconds on 19c
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.timeoutSeconds
+          value: 15
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.timeoutSeconds
+          value: 10
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.timeoutSeconds
+          value: 10
+        template: statefulset.yaml
+
+  # ---- the guards. Each one must FAIL CLOSED --------------------------------
+  - it: rejects a database.version with no preset
+    set:
+      enabled: true
+      database.version: 21c
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown database\.version "21c"'
+        template: statefulset.yaml
+
+  - it: rejects an image.variant that contradicts the selected version
+    set:
+      enabled: true
+      database.version: 19c
+      image.variant: gvenzl
+    asserts:
+      - failedTemplate:
+          errorPattern: 'image\.variant="gvenzl" contradicts database\.version="19c"'
+        template: statefulset.yaml
+
+  - it: rejects another version's SID
+    set:
+      enabled: true
+      database.version: 19c
+      database.sid: FREE
+    asserts:
+      - failedTemplate:
+          errorPattern: 'database\.sid="FREE" belongs to database\.version="23ai"'
+        template: statefulset.yaml
+
+  - it: rejects another version's PDB
+    set:
+      enabled: true
+      database.version: 19c
+      database.pdb: FREEPDB1
+    asserts:
+      - failedTemplate:
+          errorPattern: 'database\.pdb="FREEPDB1" belongs to database\.version="23ai"'
+        template: statefulset.yaml
+
+  # The mirror image of the test above: a SID that MATCHES the selected preset
+  # is right by definition and must pass even though the cross-preset scan runs.
+  # This is the arm that keeps the scan from false-positiving once a third
+  # preset reuses ORCLCDB/ORCLPDB1, which official Oracle releases commonly do.
+  - it: accepts an explicit SID/PDB that restates the selected preset
+    set:
+      enabled: true
+      database.version: 19c
+      database.sid: ORCLCDB
+      database.pdb: ORCLPDB1
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/version"]
+          value: "19c"
+        template: statefulset.yaml
+
+  - it: rejects a SID on a lineage that bakes the database name into the image
+    set:
+      enabled: true
+      database.sid: MYDB
+    asserts:
+      - failedTemplate:
+          errorPattern: 'cannot be changed on the "gvenzl" image lineage'
+        template: statefulset.yaml
+
+  - it: rejects a repository carrying a registry host when a registry is prepended
+    set:
+      enabled: true
+      image.repository: localhost/oracle
+      global.tibco.containerRegistry.url: reg.example.com
+    asserts:
+      - failedTemplate:
+          errorPattern: 'already starts with a registry host \("localhost"\)'
+        template: statefulset.yaml
+
+  # The same host-bearing repository is FINE when nothing would be prepended to
+  # it: it renders exactly itself, which is a reference that pulls.
+  - it: accepts a host-bearing repository when no registry would be prepended
+    set:
+      enabled: true
+      image.repository: docker.io/gvenzl/oracle-free
+      image.registry: ""
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/gvenzl/oracle-free:23-slim
+        template: statefulset.yaml
+
+  # A one-component Docker Hub name that happens to contain a dot is a
+  # repository, not a host, and must survive the guard.
+  - it: accepts a single-segment repository containing a dot
+    set:
+      enabled: true
+      image.repository: my.oracle
+      global.tibco.containerRegistry.url: reg.example.com
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: reg.example.com/my.oracle:23-slim
+        template: statefulset.yaml
+
+  - it: rejects a preset whose required key is absent
+    set:
+      enabled: true
+      database.versions.23ai.shmSize: null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'is missing required key "shmSize"'
+        template: statefulset.yaml
+
+  - it: rejects a preset whose required key is present but empty
+    set:
+      enabled: true
+      database.versions.23ai.repository: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sets required key "repository" to an empty value'
+        template: statefulset.yaml
+
+  - it: rejects a zero first-boot budget, which would fail the pod immediately
+    set:
+      enabled: true
+      database.versions.23ai.startupFailureThreshold: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sets required key "startupFailureThreshold" to an empty value'
+        template: statefulset.yaml
+
+  # registry, emExpress and resources are the three keys an empty value is
+  # legitimate for; the check above must not catch them.
+  - it: accepts a preset whose registry is empty and whose emExpress is false
+    set:
+      enabled: true
+      database.versions.23ai.registry: ""
+      database.versions.23ai.emExpress: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: tibco-platform-docker-dev/oracledb:23-slim
+        template: statefulset.yaml
+      - lengthEqual:
+          path: spec.template.spec.containers[0].ports
+          count: 1
+        template: statefulset.yaml
+
+  - it: refuses an image.tag override that drops the 19c digest pin
+    # The digest lives INSIDE the tag string, so an override replaces it wholesale and
+    # silently un-pins a mutable upstream tag. Restating the readable tag is the easy mistake.
+    set:
+      enabled: true
+      database.version: 19c
+      image.tag: "19.3.0-ee"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'drops the digest pin'
+        template: statefulset.yaml
+
+  - it: allows an image.tag override that carries its own digest
+    set:
+      enabled: true
+      database.version: 19c
+      image.tag: "19.3.0-ee@sha256:3244803b7709f3fa3056b8d9f5ee69da74002198755b15a258aa471069db57f3"
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: '@sha256:3244803b'
+        template: statefulset.yaml
+
+  # ---- memory sizing ---------------------------------------------------------
+  # Without INIT_SGA_SIZE/INIT_PGA_SIZE the 19c image sizes the database to the
+  # whole container limit and is OOM-killed. The caps and the limit move together.
+  - it: 19c caps SGA/PGA at first boot inside a 16Gi limit
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INIT_SGA_SIZE
+            value: "8192"
+        template: statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INIT_PGA_SIZE
+            value: "2048"
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 16Gi
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.memory
+          value: 10Gi
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.cpu
+          value: "4"
+        template: statefulset.yaml
+
+  - it: 23ai renders no INIT_* memory env (the image decides)
+    set:
+      enabled: true
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INIT_SGA_SIZE
+          any: true
+        template: statefulset.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INIT_PGA_SIZE
+          any: true
+        template: statefulset.yaml
+
+  # createDB.sh exits on first boot when only one of the pair is set.
+  - it: rejects a preset that sets only one of sgaTargetMB / pgaTargetMB
+    set:
+      enabled: true
+      database.version: 19c
+      database.versions.19c.memory.pgaTargetMB: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sets only one of memory\.sgaTargetMB \("8192"\) and memory\.pgaTargetMB \(""\)'
+        template: statefulset.yaml
+
+  - it: rejects SGA/PGA caps on a lineage that takes no INIT_* env
+    set:
+      enabled: true
+      database.versions.23ai.memory.sgaTargetMB: 1024
+      database.versions.23ai.memory.pgaTargetMB: 512
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the "gvenzl" image lineage takes no INIT_SGA_SIZE/INIT_PGA_SIZE'
+        template: statefulset.yaml
+
+  - it: rejects a pgaAggregateLimit that is not a plain Oracle size
+    set:
+      enabled: true
+      database.version: 19c
+      database.versions.19c.memory.pgaAggregateLimit: "4G; DROP USER x"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'memory\.pgaAggregateLimit to .* it must be a whole number with an M or G suffix'
+        template: statefulset.yaml
+
+  # dbca takes megabytes; a unit suffix would reach INIT_SGA_SIZE verbatim.
+  - it: rejects an sgaTargetMB that is not a whole number of MB
+    set:
+      enabled: true
+      database.version: 19c
+      database.versions.19c.memory.sgaTargetMB: "8G"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sets memory\.sgaTargetMB to "8G"; it must be a whole number of megabytes'
+        template: statefulset.yaml
+
+  # Oracle reads a bare number as BYTES, far below its own minimum.
+  - it: rejects a pgaAggregateLimit without a unit
+    set:
+      enabled: true
+      database.version: 19c
+      database.versions.19c.memory.pgaAggregateLimit: "4096"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'memory\.pgaAggregateLimit to "4096"; .*Oracle reads a bare number as BYTES'
+        template: statefulset.yaml
+
+  # ORA-00093 on every start: limit 3G (3072M) < 2 x 2048M.
+  - it: rejects a pgaAggregateLimit below twice pgaTargetMB
+    set:
+      enabled: true
+      database.version: 19c
+      database.versions.19c.memory.pgaAggregateLimit: 3G
+    asserts:
+      - failedTemplate:
+          errorPattern: 'pgaAggregateLimit to "3G" \(3072M\), below twice memory\.pgaTargetMB \(2048M -> 4096M\)'
+        template: statefulset.yaml
+
+  - it: accepts a pgaAggregateLimit of exactly twice pgaTargetMB, in M
+    set:
+      enabled: true
+      database.version: 19c
+      database.versions.19c.memory.pgaAggregateLimit: 4096M
+    asserts:
+      - matchRegex:
+          path: data["tibco-start-services.sql"]
+          pattern: '^ALTER SYSTEM SET pga_aggregate_limit=4096M SCOPE=BOTH;\n'
+        template: configmap-startup-sql.yaml
+
+  - it: rejects a preset whose memory key is absent
+    set:
+      enabled: true
+      database.versions.23ai.memory: null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'is missing required key "memory"'
+        template: statefulset.yaml
+
+  # ---- every-start service script --------------------------------------------
+  - it: 19c startup script re-applies pga_aggregate_limit and targets ORCLPDB1
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: configmap-startup-sql.yaml
+      - matchRegex:
+          path: data["tibco-start-services.sql"]
+          pattern: '^ALTER SYSTEM SET pga_aggregate_limit=4G SCOPE=BOTH;\nALTER SESSION SET CONTAINER = ORCLPDB1;\n'
+        template: configmap-startup-sql.yaml
+      - matchRegex:
+          path: data["tibco-start-services.sql"]
+          pattern: 'DBMS_SERVICE\.START_SERVICE\(s\.name\);'
+        template: configmap-startup-sql.yaml
+      # A failure must never abort the container start.
+      - notMatchRegex:
+          path: data["tibco-start-services.sql"]
+          pattern: 'WHENEVER'
+        template: configmap-startup-sql.yaml
+
+  - it: 23ai startup script targets FREEPDB1 and sets no pga_aggregate_limit
+    set:
+      enabled: true
+    asserts:
+      - matchRegex:
+          path: data["tibco-start-services.sql"]
+          pattern: '^ALTER SESSION SET CONTAINER = FREEPDB1;\n'
+        template: configmap-startup-sql.yaml
+      - notMatchRegex:
+          path: data["tibco-start-services.sql"]
+          pattern: 'pga_aggregate_limit'
+        template: configmap-startup-sql.yaml
+
+  - it: an explicit database.pdb on 19c reaches the startup script
+    set:
+      enabled: true
+      database.version: 19c
+      database.pdb: CPPDB
+    asserts:
+      - matchRegex:
+          path: data["tibco-start-services.sql"]
+          pattern: 'ALTER SESSION SET CONTAINER = CPPDB;'
+        template: configmap-startup-sql.yaml
+
+  - it: 19c mounts the script by subPath into the official every-start directory
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: startup-sql
+            mountPath: /opt/oracle/scripts/startup/tibco-start-services.sql
+            subPath: tibco-start-services.sql
+            readOnly: true
+        template: statefulset.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: startup-sql
+            configMap:
+              name: oracle-startup-sql
+              defaultMode: 420
+        template: statefulset.yaml
+      - exists:
+          path: spec.template.metadata.annotations["checksum/startup-sql"]
+        template: statefulset.yaml
+
+  # subPath mounts never see a ConfigMap update, so the checksum is the only
+  # thing that rolls the pod onto a changed script. Pin the default, then show
+  # a different script yields a different value. Editing oracledb.startupSql
+  # breaks the pin by design: re-render and update it with the change.
+  - it: the startup-sql checksum is stable for the default 19c script
+    set:
+      enabled: true
+      database.version: 19c
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/startup-sql"]
+          pattern: '^[0-9a-f]{64}$'
+        template: statefulset.yaml
+      - equal:
+          path: spec.template.metadata.annotations["checksum/startup-sql"]
+          value: 3906fec01cc029a5d43c357e0138634fe28a5284c326e64b47cfd334cda4a00f
+        template: statefulset.yaml
+
+  - it: the startup-sql checksum changes when the script changes
+    set:
+      enabled: true
+      database.version: 19c
+      database.versions.19c.memory.pgaAggregateLimit: 6G
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/startup-sql"]
+          value: 3906fec01cc029a5d43c357e0138634fe28a5284c326e64b47cfd334cda4a00f
+        template: statefulset.yaml
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/startup-sql"]
+          pattern: '^[0-9a-f]{64}$'
+        template: statefulset.yaml
+
+  - it: 23ai mounts the script by subPath into the gvenzl every-start directory
+    set:
+      enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: startup-sql
+            mountPath: /container-entrypoint-startdb.d/tibco-start-services.sql
+            subPath: tibco-start-services.sql
+            readOnly: true
+        template: statefulset.yaml
+      - exists:
+          path: spec.template.metadata.annotations["checksum/startup-sql"]
+        template: statefulset.yaml
+
+  - it: serviceAutoStart.enabled=false renders no script, no mount and no checksum
+    set:
+      enabled: true
+      database.version: 19c
+      serviceAutoStart.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: configmap-startup-sql.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: startup-sql
+          any: true
+        template: statefulset.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: startup-sql
+          any: true
+        template: statefulset.yaml
+      - notExists:
+          path: spec.template.metadata.annotations
+        template: statefulset.yaml
+      # The memory caps do not depend on the toggle.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INIT_SGA_SIZE
+            value: "8192"
+        template: statefulset.yaml

@@ -50,6 +50,9 @@ data:
 {{- $auditsafeRec := "'[otlp/auditsafe]'" -}}
 {{- $auditsafeProc := "'[filter/devnull-logs]'" -}}
 {{- $auditsafeExp := "'[debug]'" -}}
+{{- $bw5transactionsRec := "'[otlp/bw5transactions]'" -}}
+{{- $bw5transactionsProc := "'[filter/devnull-logs]'" -}}
+{{- $bw5transactionsExp := "'[nop]'" -}}
 {{- $appMetricsRec := "'[otlp]'" }}
 {{- $appMetricsProc := "'[filter/devnull]'" -}}
 {{- $appMetricsExp := "'[debug]'" -}}
@@ -79,6 +82,8 @@ data:
 {{- $svcLogExpOSOpt := false }}
 {{- $auditsafeExpESOpt := false }}
 {{- $auditsafeExpOSOpt := false }}
+{{- $bw5transactionsExpESOpt := false }}
+{{- $bw5transactionsExpOSOpt := false }}
 ##logsserver:userapp exporter
 {{- if .Values.global.cp.resources.o11yv3.logsServer.config.exporter.userApps.enabled }}
   {{- if eq .Values.global.cp.resources.o11yv3.logsServer.config.exporter.userApps.kind "elasticSearch" }}
@@ -227,9 +232,9 @@ data:
   {{- $auditsafeExp = "'[opensearch/auditsafe]'" -}}
   {{- end }}
   {{- if .Values.global.cp.enableClusterScopedPerm }}
-  {{- $auditsafeProc = "'[k8sattributes/general, transform/logs, transform/auditsafe, transform/es-bodymap, memory_limiter, batch]'" -}}
+  {{- $auditsafeProc = "'[memory_limiter, k8sattributes/general, transform/logs, transform/auditsafe, transform/es-bodymap, batch]'" -}}
   {{- else }}
-  {{- $auditsafeProc = "'[k8sattributes/general-ns, transform/logs, transform/auditsafe, transform/es-bodymap, memory_limiter, batch]'" -}}
+  {{- $auditsafeProc = "'[memory_limiter, k8sattributes/general-ns, transform/logs, transform/auditsafe, transform/es-bodymap, batch]'" -}}
   {{- end }}
 {{- end }}
 ##logsserver:auditSafe proxy
@@ -244,6 +249,42 @@ data:
   logserver-proxy-auditsafe-index: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.auditSafe.elasticSearch.logIndex }}
   logserver-proxy-auditsafe-endpoint: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.auditSafe.elasticSearch.endpoint }}
   logserver-proxy-auditsafe-userName: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.auditSafe.elasticSearch.username }}
+  {{- end }}
+{{- end }}
+##logsserver:processMonitor exporter
+{{- if .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.enabled }}
+  {{- if eq .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.kind "elasticSearch" }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_ES_INDEX_NAME: {{ .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.elasticSearch.logIndex }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_ES_ENDPOINT: {{ .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.elasticSearch.endpoint }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_ES_USERNAME: {{ .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.elasticSearch.username }}
+  {{- $bw5transactionsExpESOpt = true -}}
+  {{- $bw5transactionsExp = "'[elasticsearch/bw5transactions]'" -}}
+  {{- end }}
+  {{- if eq .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.kind "openSearch" }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_OS_INDEX_NAME: {{ .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.openSearch.logIndex }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_OS_ENDPOINT: {{ .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.openSearch.endpoint }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_OS_USERNAME: {{ .Values.global.cp.resources.o11yv3.logsServer.config.exporter.bw5Transactions.openSearch.username }}
+  {{- $bw5transactionsExpOSOpt = true -}}
+  {{- $bw5transactionsExp = "'[opensearch/bw5transactions]'" -}}
+  {{- end }}
+  {{- if .Values.global.cp.enableClusterScopedPerm }}
+  {{- $bw5transactionsProc = "'[memory_limiter, k8sattributes/general, transform/bw5transactions, transform/es-bodymap, batch]'" -}}
+  {{- else }}
+  {{- $bw5transactionsProc = "'[memory_limiter, k8sattributes/general-ns, transform/bw5transactions, transform/es-bodymap, batch]'" -}}
+  {{- end }}
+{{- end }}
+##logsserver:processMonitor proxy
+{{- if .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.enabled }}
+  logserver-proxy-bw5transactions-kind: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.kind }}
+  {{- if eq .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.kind "elasticSearch" }}
+  logserver-proxy-bw5transactions-index: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.elasticSearch.logIndex }}
+  logserver-proxy-bw5transactions-endpoint: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.elasticSearch.endpoint }}
+  logserver-proxy-bw5transactions-userName: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.elasticSearch.username }}
+  {{- end }}
+  {{- if eq .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.kind "openSearch" }}
+  logserver-proxy-bw5transactions-index: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.openSearch.logIndex }}
+  logserver-proxy-bw5transactions-endpoint: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.openSearch.endpoint }}
+  logserver-proxy-bw5transactions-userName: {{ .Values.global.cp.resources.o11yv3.logsServer.config.proxy.bw5Transactions.openSearch.username }}
   {{- end }}
 {{- end }}
 ##metricsserver:exporter
@@ -466,7 +507,16 @@ data:
 {{- if not $auditsafeExpOSOpt }}
   LOGS_EXPORTER_AUDITSAFE_OS_ENDPOINT: {{ $osEndpoint }}
 {{- end }}
+{{- if not $bw5transactionsExpESOpt }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_ES_ENDPOINT: {{ $esEndpoint }}
+{{- end }}
+{{- if not $bw5transactionsExpOSOpt }}
+  LOGS_EXPORTER_BW5TRANSACTIONS_OS_ENDPOINT: {{ $osEndpoint }}
+{{- end }}
   PLATFORM_POD_ALERT_EVENT_EXPORTER_OTLP_URL: {{ $platformPodAlertEventOtlpUrl }}
+  # The subscription that owns this DP, read by the otel-userapp k8s_events recipe
+  # (transform/audit-body) to stamp SubscriptionId on KubernetesEventNotify audit events.
+  SUBSCRIPTION_ID: {{ .Values.global.cp.subscriptionId | default "" | quote }}
   LOGS_EXPORTER_APP_OTLPGRPC_URL: {{ $appLogOtlpGrpcUrl }}
   LOGS_EXPORTER_APP_OTLPHTTP_URL: {{ $appLogOtlpHttpUrl }}
   LOGS_EXPORTER_SVC_OTLPGRPC_URL: {{ $svcLogOtlpGrpcUrl }}
@@ -494,6 +544,10 @@ data:
   auditsafe_receiver: {{ $auditsafeRec }}
   auditsafe_processor: {{ $auditsafeProc }}
   auditsafe_exporter: {{ $auditsafeExp }}
+##pipeline:bw5Transactions
+  bw5transactions_receiver: {{ $bw5transactionsRec }}
+  bw5transactions_processor: {{ $bw5transactionsProc }}
+  bw5transactions_exporter: {{ $bw5transactionsExp }}
 ##pipeline:metrics
   metrics_appengines_rec: {{ $appMetricsRec }}
   metrics_appengines_proc: {{ $appMetricsProc }}

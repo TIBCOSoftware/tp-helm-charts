@@ -44,6 +44,17 @@ spec:
       port: 81
       targetPort: cp-internal
       protocol: TCP
+    {{- /* LOCAL TIBCO MOD (PCP-27732): the proxy's filtered ext-public listener, the one port the FULL
+           `<pp>/servers` OpenShift Route targets (by this NAME). Same gate as the containerPort in
+           deployment-mcpgateway.yaml (mcp-stack.openshiftFullServersEdge), and the named targetPort resolves
+           per pod: a pod without the `ext-public` container port (an old ReplicaSet) is never its endpoint.
+           82 is the Service-side number only; nothing outside the chart's Route addresses it. */}}
+    {{- if eq (include "mcp-stack.openshiftFullServersEdge" .) "true" }}
+    - name: ext-public
+      port: 82
+      targetPort: ext-public
+      protocol: TCP
+    {{- end }}
     {{- else }}
     - name: http
       port: {{ .Values.mcpContextForge.service.port }}

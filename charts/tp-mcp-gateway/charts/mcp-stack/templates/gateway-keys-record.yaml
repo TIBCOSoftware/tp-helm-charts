@@ -1,0 +1,23 @@
+{{- /*
+  LOCAL TIBCO MOD (PCP-27135, the keys record, B): the release's one record of the Secret the gateway reads
+  its five generated keys from, written by every render (a render that cannot see the cluster too: there it
+  names the source the values declare). No data, so nothing secret is in it. Kept on uninstall, so a
+  reinstall (MCP Hub's redeploy, for one) finds it and keeps the same keys. The parent chart's
+  lite-keys-record.yaml writes the same object in lite mode; mcp-stack.keyGuard decides the value
+  (two-phase: it names a chart Secret only once a render has seen that Secret hold the values the gateway
+  reads). On by default since PCP-27253 (global.tpMcpGateway.experimentalKeysRecord): with it set to
+  false this file renders nothing and no render reads a record.
+*/}}
+{{- if eq (include "mcp-stack.keysRecordOn" .) "true" }}
+{{- include "mcp-stack.keyGuard" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mcp-stack.keysRecordName" . }}
+  annotations:
+    helm.sh/resource-policy: keep
+    {{ include "mcp-stack.keysHeldInAnnotation" . }}: {{ (get . "mcpStackGatewayKeys").record | quote }}
+  labels:
+    {{- include "mcp-stack.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+{{- end }}

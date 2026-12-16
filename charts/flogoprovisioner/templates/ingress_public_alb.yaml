@@ -1,0 +1,36 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+{{ if eq .Values.global.cp.resources.ingress.ingressController "alb" -}}
+{{- $fullName := include "flogoprovisioner.fullname" . -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/healthcheck-port: "{{ .Values.service.port }}"
+    alb.ingress.kubernetes.io/healthcheck-path: /v1/liveness
+    alb.ingress.kubernetes.io/transforms.{{ $fullName }}: '[{"type": "url-rewrite", "urlRewriteConfig": {"rewrites": [{"regex": "^{{ .Values.publicApi.config.pathPrefix }}/(.*)$", "replace": "/$1"}]}}]'
+    {{- with .Values.global.cp.resources.ingress.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+  name: {{ $fullName }}-public-alb
+spec:
+  ingressClassName: {{ .Values.global.cp.resources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.resources.ingress.fqdn }}
+    http:
+      paths:
+      - backend:
+          service:
+            name: {{ $fullName }}
+            port:
+              number: {{ $.Values.publicApiService.targetPort }}
+        path: {{ .Values.publicApi.config.pathPrefix }}/
+        pathType: Prefix
+{{- end }}

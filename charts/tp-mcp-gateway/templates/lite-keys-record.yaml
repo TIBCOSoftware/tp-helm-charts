@@ -1,0 +1,27 @@
+{{- if and .Values.lite.enabled (eq (include "tp-mcp-gateway.keysRecordOn" .) "true") }}
+{{- /*
+  On by default since PCP-27253 (global.tpMcpGateway.experimentalKeysRecord): with it set to false this
+  file renders nothing and no render reads a record.
+  PCP-27135 (the keys record, B): the release's one record of the Secret the gateway reads its five
+  generated keys from, written by every render (a render that cannot see the cluster too: there it names
+  the source the values declare). No data, so nothing secret is in it. Kept on uninstall, so a reinstall
+  (MCP Hub's redeploy, for one) finds it and keeps the same keys. mcp-stack's gateway-keys-record.yaml
+  writes the same object in full mode; tp-mcp-gateway.liteKeyGuard decides the value (two-phase: it names
+  a chart Secret only once a render has seen that Secret hold the values the gateway reads).
+  lite.secretRetainOnUninstall=false (PCP-25586, the Hub recipe) drops the keep policy here as on the lite
+  Secret: an uninstall then removes both, and a kept record naming a removed Secret would only orphan an
+  object and make a reinstall under the same name refuse.
+*/}}
+{{- include "tp-mcp-gateway.liteKeyGuard" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tp-mcp-gateway.keysRecordName" . }}
+  annotations:
+    {{- if ne (toString .Values.lite.secretRetainOnUninstall) "false" }}
+    helm.sh/resource-policy: keep
+    {{- end }}
+    {{ include "tp-mcp-gateway.keysHeldInAnnotation" . }}: {{ (get . "tpMcpGatewayLiteKeys").record | quote }}
+  labels:
+    {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+{{- end }}
