@@ -117,3 +117,28 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- define "mcp-hub-recipes.cp-instance-id" }}
 {{- default "" .Values.global.tibco.controlPlaneInstanceId }}
 {{- end }}
+
+{{/*
+PCP-26131: the trusted-CA bundle, global.tibco.mcpHub.trustedCA.certificates, trimmed; empty when
+unset. ONE value in the tibco-cp-mcp-hub umbrella feeds the Hub (NODE_EXTRA_CA_CERTS), the in-CP
+platform gateway and, through the per-CP recipe, every Data-Plane gateway (TLS_EXTRA_CA_CERTS); each
+side ADDS it to its default trust. Fails the render on a value with no PEM certificate (a wrong file)
+or with a private key (which must never land in a ConfigMap). A BEGIN marker counts only as a line of its own, as
+OpenSSL's PEM reader (Node's and Python's loaders) takes it: behind a comment or indentation it starts
+no certificate. The same helper, under each chart's own
+prefix, in mcp-hub-webserver, mcp-hub-recipes, tp-mcp-gateway and mcp-stack, because the gateway
+chart is also installed on its own and a sub-chart cannot rely on a sibling's templates.
+Nil-safe (dig): none of these charts declares global.tibco.mcpHub in its own values.
+*/}}
+{{- define "mcp-hub-recipes.trustedCaCertificates" -}}
+{{- $pem := dig "tibco" "mcpHub" "trustedCA" "certificates" "" (.Values.global | default dict) | toString | trimPrefix "\ufeff" | trim -}}
+{{- if $pem -}}
+{{- if contains "PRIVATE KEY" $pem -}}
+{{- fail "global.tibco.mcpHub.trustedCA.certificates holds a private key; it must hold CA certificates (PEM) only (PCP-26131)" -}}
+{{- end -}}
+{{- if not (regexMatch `(?m)^-----BEGIN (X509 )?CERTIFICATE-----[ \t\r]*$` $pem) -}}
+{{- fail "global.tibco.mcpHub.trustedCA.certificates must hold PEM CA certificate(s) (-----BEGIN CERTIFICATE-----) (PCP-26131)" -}}
+{{- end -}}
+{{- $pem -}}
+{{- end -}}
+{{- end -}}
