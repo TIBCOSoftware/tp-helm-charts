@@ -10,14 +10,29 @@ metadata:
   labels:
     {{- include "mcp-hub-webserver.shared.labels.standard" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  {{- /* oracle runs exactly one replica whatever replicaCount says (mcp-hub-webserver.oracleSingleReplica). */}}
+  replicas: {{ if include "mcp-hub-webserver.oracleSingleReplica" . }}1{{ else }}{{ .Values.replicaCount }}{{ end }}
   selector:
     matchLabels:
       {{- include "mcp-hub-webserver.shared.labels.selector" . | nindent 6 }}
+  {{- /*
+    PCP-24764 (pm ruling, 2026-10-25): with the Hub's tp-ai-gateway driver able to run (both flags on) and exactly one
+    replica (mcp-hub-webserver.maxReplicas, which counts the HPA's maximum), the old pod stops before the new one
+    starts, so a rollout never runs two of the driver's reconcilers at once; Hub rollouts then briefly stop serving.
+    Otherwise the surge below, as before. More than one replica with the flags on is refused by the Hub itself
+    (MCPHUB_MAX_REPLICAS below) until HC-SYNC PR2b. Pinned by dev/mcp-hub-render-tests/max-replicas-assert.sh.
+    On oracle the Hub is always a single replica (mcp-hub-webserver.oracleSingleReplica), so it always recreates:
+    a surge would run the old and the new pod against the same store at once.
+  */}}
+  {{- if or (include "mcp-hub-webserver.oracleSingleReplica" .) (and (include "mcp-hub-webserver.aiGatewayDriverOn" .) (eq (include "mcp-hub-webserver.maxReplicas" .) "1")) }}
+  strategy:
+    type: Recreate
+  {{- else }}
   strategy:
     rollingUpdate:
       maxSurge: 1
     type: RollingUpdate
+  {{- end }}
   template:
     metadata:
       labels:
@@ -61,10 +76,25 @@ spec:
       {{- if $.Values.global }}{{- if $.Values.global.tibco }}{{- if $.Values.global.tibco.mcpHub }}{{- if $.Values.global.tibco.mcpHub.platformGateway }}
       {{- $platformGateway = $.Values.global.tibco.mcpHub.platformGateway.enabled }}
       {{- end }}{{- end }}{{- end }}{{- end }}
-      {{- if or $fluentbit $platformGateway }}
+      {{- /* PCP-26131: the trusted-CA bundle, empty when unset (trusted-ca-configmap.yaml). A third
+             contributor to the shared annotations key, with its own guard, as above. */}}
+      {{- $trustedCa := include "mcp-hub-webserver.trustedCaCertificates" . }}
+      {{- $dhForwardPort := include "mcp-hub-webserver.dialhomeForwardPort" . }}
+      {{- $agentTokenRotation := "" }}
+      {{- if eq (lower (toString .Values.backend.aiGatewayAgentTokens)) "true" }}
+      {{- $agentTokenRotation = trim (toString (dig "agentTokenKey" "rotation" "" .Values.config)) }}
+      {{- end }}
+      {{- if or $fluentbit $platformGateway $trustedCa $agentTokenRotation }}
       annotations:
         {{- if $fluentbit }}
         checksum/config: {{ include (print $.Template.BasePath "/fluentbit-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if $trustedCa }}
+        # PCP-26131: Node reads NODE_EXTRA_CA_CERTS once, at start, so a new bundle must roll the pod.
+        checksum/trusted-ca: {{ $trustedCa | sha256sum }}
+        {{- end }}
+        {{- if $agentTokenRotation }}
+        mcp-hub.tibco.com/agent-token-key-rotation: {{ $agentTokenRotation | quote }}
         {{- end }}
         {{- if $platformGateway }}
         {{- /*
@@ -126,10 +156,19 @@ spec:
           matchLabels:
             {{- include "mcp-hub-webserver.shared.labels.standard" . | nindent 12 }}
       terminationGracePeriodSeconds: 15
-      {{- if and (eq .Values.global.tibco.mcpHub.db.type "postgres") (not .Values.global.tibco.mcpHub.db.standalone) }}
+      {{- /* The schema-version gate. `standalone` is read through the normalising helper, NEVER
+             raw: a raw `not .Values...db.standalone` is correct only for a real YAML bool, and
+             a quoted values entry, a templated recipe value and --set-string every one of them
+             deliver the STRING "false" -- which Go treats as TRUE, so the gate inverts in
+             silence and this initContainer DISAPPEARS on an install that asked for it. That is
+             measured, not hypothetical: db-engine-validate.yaml normalises the same key and
+             refused `--set-string ...db.standalone=false` as NON-standalone while this block
+             read it as standalone and skipped the check. Two gates, one key, opposite answers.
+             See "mcp-hub-webserver.db.standalone" in _helpers.tpl. */}}
+      {{- if and (or (eq .Values.global.tibco.mcpHub.db.type "postgres") (eq .Values.global.tibco.mcpHub.db.type "oracle")) (ne (include "mcp-hub-webserver.db.standalone" .) "true") }}
       initContainers:
       - name: check-sql-schema-version
-        image: '{{ include "mcp-hub-webserver.image.registry" . }}/{{ include "mcp-hub-webserver.image.repository" . }}/{{ .Values.global.tibco.commonImages.cpScripts.name }}:{{ .Values.global.tibco.commonImages.cpScripts.tag }}'
+        image: '{{ include "mcp-hub-webserver.cpScriptsImage" . }}'
         imagePullPolicy: IfNotPresent
         {{- if .Values.securityContext }}
         securityContext:
@@ -140,13 +179,151 @@ spec:
         env:
           - name: DB_PREFIX
             value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+          {{- /* db-helper.bash picks the engine helper from DB_TYPE at run time. OPTIONAL,
+                 like the DBSSLMode ref: this chart is released on its own and may land on a CP
+                 whose tibco-cp-base predates the DBType key. A required ref there stops the pod
+                 at CreateContainerConfigError before the shell runs; an absent key instead
+                 arrives as an empty DB_TYPE, which db-helper.bash and the preflight below both
+                 route to postgres. */}}
+          - name: DB_TYPE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+                key: DBType
+                optional: true
+          {{- /* THE RUNTIME HALF OF THE ENGINE-AGREEMENT CHECK, the same pair the db-setup Job
+                 carries. DB_TYPE is what the ROUTER dispatches on; EXPECTED_DB_TYPE is the engine
+                 this TEMPLATE rendered the env block below for. Nothing makes the two agree.
+
+                 db-engine-validate.yaml compares global.tibco.mcpHub.db.type against
+                 global.external.db_type at RENDER time, which is the right guard to have -- but it
+                 is INERT on a real Control Plane install, measured: nothing injects
+                 global.external.db_type into the tibco-cp-mcp-hub RELEASE (the provisioner recipe
+                 passes this chart only dnsDomain and storage.pvcName, and db_type appears nowhere
+                 in the recipe tree). So the dangerous cell -- an Oracle CP running this chart's
+                 shipped postgres default -- renders clean and fails at run time instead. The
+                 preflight in the command block below is what catches that here. */}}
+          - name: EXPECTED_DB_TYPE
+            value: {{ .Values.global.tibco.mcpHub.db.type | quote }}
+          {{- if eq .Values.global.tibco.mcpHub.db.type "oracle" }}
+          {{- /* THE TLS-MODE PAIR, the same one the db-setup Job carries, compared by the
+                 preflight in the command block below: the CP's DBSSLMode (optional) against the
+                 mode this release rendered. Kept HERE, beside the engine pair, and away from
+                 ORACLE_PASSWORD -- the render assertion on that credential reads a fixed window
+                 after it for `optional: true`, which this ref carries legitimately. */}}
+          {{- include "mcp-hub-webserver.db.oracleTls.preflightEnv" . | nindent 10 }}
+          {{- /* WHICH CHART'S ORACLE CORPUS THIS CONTAINER READS -- and it is NOT optional here,
+                 even though tibco-cp-base's own check-schema-version init containers omit it.
+
+                 check-schema-version is the one oracle-helper.bash entry point that does NOT call
+                 setupOracleEnvironment, so nothing ever defaults this variable for it. The
+                 function resolves the metadata file itself, by branching on ORACLE_SCRIPTS_LOCATION
+                 (oracle-helper.bash check-schema-version): set, and it reads
+                 ${ORACLE_SCRIPTS_LOCATION}/<service>/scripts/metadata.bash; UNSET, and it derives a
+                 directory from the helper's own location -- dirname "${BASH_SOURCE[0]}", i.e.
+                 /opt/tibco/tsc/scripts in the cpScripts image -- and takes the FIRST fallback
+                 branch, because /opt/tibco/tsc/scripts/oracle/tibco-cp-base really does exist in
+                 that image. It would therefore look for mcphub's metadata under ANOTHER CHART'S
+                 corpus, at oracle/tibco-cp-base/mcphub/scripts/metadata.bash, which does not exist:
+                 this chart ships its corpus under oracle/mcp-hub/. The result is
+                 "ERROR: Metadata file not found: ..." naming the wrong tree, a non-zero return,
+                 and an init container in CrashLoopBackOff -- so the Hub pod never starts at all.
+
+                 tibco-cp-base's init containers get away with omitting it ONLY because their group
+                 literally IS tibco-cp-base, which is exactly what the fallback hardcodes. Copying
+                 that chart verbatim into any other chart is precisely what causes this bug.
+
+                 Spelled as a full LITERAL, with the engine never interpolated into the path: two
+                 separate CI mechanisms (dev/tests/db-helper-router-guard.sh, and the
+                 migration-invariants version-map pairing) derive this chart's script GROUP by
+                 grepping the RAW template text, and the router guard FAILS CLOSED when it finds no
+                 literal. The postgres arm below already scopes PSQL_SCRIPTS_LOCATION the same way. */}}
+          - name: ORACLE_SCRIPTS_LOCATION
+            value: /opt/tibco/tsc/scripts/oracle/mcp-hub
+          {{- /* THE SAME REPLICA SWITCH THE APP CONTAINER'S WRITE HOST CARRIES, and the PGHOST
+                 twin below already had. Keying DBHost unconditionally means that in a replica
+                 region this container reads the schema version off the LOCAL READER while
+                 naming the MASTER PDB in MASTER_ORACLE_SERVICE -- incoherent on its own, and it
+                 also puts the two containers of one pod on two different hosts: the gate passes
+                 against one database and the app then serves from another, which replica lag
+                 alone is enough to make intermittent. */}}
+          - name: ORACLE_HOST
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+                {{- if eq (include "mcp-hub-webserver.is-replica-region" .) "true" }}
+                key: MasterWriterHost
+                {{- else }}
+                key: DBHost
+                {{- end }}
+          - name: ORACLE_PORT
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+                key: DBPort
+          - name: MASTER_ORACLE_SERVICE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+                key: DBName
+          {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+          - name: ORACLE_SERVICE_ALIAS_MODE
+            value: {{ . | quote }}
+          {{- end }}
+          {{- /* THE PER-SERVICE CREDENTIAL, AS A HARD REFERENCE -- no optional:true, and no
+                 MASTER_ORACLE_* beside it. Both halves of that are deliberate, and the ASYMMETRY
+                 WITH jobs.yaml IS DELIBERATE IN BOTH DIRECTIONS. Do not "restore symmetry" either
+                 way: the Job projects MASTER_ORACLE_USER/PASSWORD and NO ORACLE_PASSWORD, this
+                 container projects ORACLE_PASSWORD and NO MASTER_ORACLE_*, and each shape is
+                 wrong in the other's container.
+
+                 WHY THE JOB CANNOT REFERENCE THIS SECRET: the pre-install hook Job is what MINTS
+                 it (oracle-helper.bash writes <service>-oracle-credential from
+                 createOracleSchemaUser; no template in this repo produces it), so on a fresh
+                 install the reference is circular and parks the hook pod in
+                 CreateContainerConfigError -- never a Failed phase, so with restartPolicy:Never
+                 backoffLimit counts no attempt and `helm install` blocks on the hook until it
+                 times out. Hence the Job carries the admin account instead.
+
+                 WHY A HARD REF IS RIGHT HERE, even though the Secret is created by something
+                 else. The hook Job runs at helm.sh/hook-weight -5, so it has already minted
+                 mcphub-oracle-credential before this Deployment is ever applied; the steady state
+                 therefore always has the Secret, and the fresh-install window optional:true was
+                 covering does not exist in a Helm-ordered install. And when the Secret genuinely
+                 IS missing a hard ref fails far more legibly: the pod reports
+                 CreateContainerConfigError naming mcphub-oracle-credential, which points at the
+                 thing to go look at. optional:true instead defers the failure into the runner,
+                 where it surfaces as "MASTER_ORACLE_USER is not set and no username file found"
+                 -- a message about the ADMIN account, which is not what is missing.
+
+                 WHY NO MASTER_ORACLE_* IN THIS CONTAINER AT ALL: this is a long-lived application
+                 pod, and the master account is the Control Plane's ADMINISTRATIVE database
+                 identity. This container only needs to read its OWN schema version, for which the
+                 per-service credential is the correct least-privilege identity -- so the admin
+                 account has no business in this pod spec. The postgres twin a few lines below
+                 holds the same line (service credential only, PGPASSWORD), and so do all seven of
+                 tibco-cp-base's check-schema-version init containers, whose Oracle arm the render
+                 assertion in .github/workflows/script-tests.yaml pins at exactly ORACLE_HOST,
+                 ORACLE_PORT, MASTER_ORACLE_SERVICE and ORACLE_PASSWORD -- and nothing more. */}}
+          - name: ORACLE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: mcphub-oracle-credential
+                key: DB_PASSWORD
+          {{- /* Oracle verify-full: the runner selects TCPS from DB_SSL_MODE. The application
+                 container below gets its own pair ("mcp-hub-webserver.db.oracleTls.appEnv"),
+                 not this one. */}}
+          {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+          {{- include "mcp-hub-webserver.db.oracleTls.env" . | nindent 10 }}
+          {{- end }}
+          {{- else }}
           - name: PSQL_SCRIPTS_LOCATION
             value: /opt/tibco/tsc/scripts/postgres/mcp-hub
           - name: PGHOST
             valueFrom:
               configMapKeyRef:
                 name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
-                {{- if eq .Values.global.tibco.is_replica_region true }}
+                {{- if eq (include "mcp-hub-webserver.is-replica-region" .) "true" }}
                 key: MasterWriterHost
                 {{- else }}
                 key: DBHost
@@ -161,11 +338,37 @@ spec:
               secretKeyRef:
                 name: mcphub-postgres-credential
                 key: PGPASSWORD
+          {{- end }}
         command:
           - "/bin/bash"
           - "-c"
           - |
-            /opt/tibco/tsc/scripts/postgres-helper.bash check-schema-version mcphub
+            # ENGINE PREFLIGHT, ahead of the router call for the same reason the db-setup Job
+            # runs one: DB_TYPE comes from the control plane's database ConfigMap (key DBType)
+            # and is what db-helper.bash dispatches on, while EXPECTED_DB_TYPE is the engine
+            # this container's env block was RENDERED for. When they disagree this container
+            # hands one engine's variables to the other engine's helper and CrashLoops with
+            # "ORACLE_HOST and ORACLE_PORT are required" -- a message that reads like a missing
+            # database setting rather than a disagreement between two chart values, and that
+            # kubelet then repeats forever while the Hub pod never leaves Init.
+            # ${DB_TYPE:-postgres} mirrors db-helper.bash's own default: an empty or absent
+            # DBType routes to the postgres helper there, so it has to compare as "postgres"
+            # here too. No-op on any install whose two engine settings already agree.
+            if [ "${DB_TYPE:-postgres}" != "$EXPECTED_DB_TYPE" ]; then
+              echo "ERROR: the control plane database engine is '${DB_TYPE:-postgres}' (DBType in the CP database ConfigMap) but this chart rendered its '$EXPECTED_DB_TYPE' environment (global.tibco.mcpHub.db.type). Set both to the same engine."
+              exit 3
+            fi
+            {{- /* Oracle only, and after the engine check so a wrong engine still reports as 3. */}}
+            {{- if eq (include "mcp-hub-webserver.db.engine" .) "oracle" }}
+            {{- include "mcp-hub-webserver.db.oracleTls.preflight" (dict "phase" "install") | nindent 12 }}
+            {{- end }}
+            /opt/tibco/tsc/scripts/db-helper.bash check-schema-version mcphub
+        volumeMounts:
+          - name: tmp-vol
+            mountPath: /tmp
+          {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+          {{- include "mcp-hub-webserver.db.oracleTls.volumeMount" . | nindent 10 }}
+          {{- end }}
       {{- end }}
       containers:
       - name: tp-cp-mcp-hub-server
@@ -182,13 +385,27 @@ spec:
         ports:
         - containerPort: {{ .Values.backend.port }}
           name: server
+        {{- if $dhForwardPort }}
+        - containerPort: {{ $dhForwardPort }}
+          name: dh-forward
+          protocol: TCP
+        {{- end }}
         {{- with $.Values.probes.startupProbe }}
         startupProbe:
           {{- toYaml . | nindent 10 }}
         {{- end }}
         {{- with $.Values.probes.readinessProbe }}
         readinessProbe:
+          {{- if eq (lower (toString $.Values.backend.aiGatewayAgentTokens)) "true" }}
+          {{- $readyProbe := deepCopy . }}
+          {{- if not (hasKey $readyProbe "httpGet") }}
+          {{- fail "mcp-hub-webserver: backend.aiGatewayAgentTokens=true requires an HTTP readinessProbe so agent-token key readiness is enforced." }}
+          {{- end }}
+          {{- $_ := set $readyProbe.httpGet "path" "/api/mcp-hub/ready" }}
+          {{- toYaml $readyProbe | nindent 10 }}
+          {{- else }}
           {{- toYaml . | nindent 10 }}
+          {{- end }}
         {{- end }}
         {{- with $.Values.probes.livenessProbe }}
         livenessProbe:
@@ -216,6 +433,12 @@ spec:
           value: "tp-cp-mcp-hub"
         - name: SERVICE_VERSION
           value: {{ .Values.config.MCP_HUB_WEBSERVER_IMAGE_TAG | quote }}
+        {{- if $trustedCa }}
+        # PCP-26131: Node ADDS this bundle to its bundled CAs for every outbound TLS connection
+        # (gateways, IdM/JWKS, CP API, MCP servers); the backend refuses to boot on an unusable one.
+        - name: NODE_EXTRA_CA_CERTS
+          value: "/etc/mcp-hub/trusted-ca/ca.crt"
+        {{- end }}
         {{- if $.Values.global.tibco.logging.fluentbit.enabled }}
         # Second JSON destination the FluentBit sidecar tails from the shared
         # emptyDir (k8s does not mirror stdout into a volume — the app must write
@@ -423,8 +646,13 @@ spec:
         {{- end }}
         - name: DB_TYPE
           value: {{ .Values.global.tibco.mcpHub.db.type | quote }}
+        {{- /* Normalised, and here that does a second job: the backend parses this env var as a
+               string, so the raw read also forwarded WHATEVER the operator typed -- "False",
+               "TRUE", "yes" -- straight into the container, leaving the Hub to re-decide the
+               same question with its own parser. The helper emits exactly "true"/"false", so the
+               pod's view of standalone-ness is the view the templates gated on. */}}
         - name: STANDALONE
-          value: {{ .Values.global.tibco.mcpHub.db.standalone | quote }}
+          value: {{ include "mcp-hub-webserver.db.standalone" . | quote }}
         - name: DB_CONF
           value: {{ .Values.global.tibco.mcpHub.db.configuration | toJson | quote }}
         {{- if .Values.config.MCPHUB_SECRET_KEY }}
@@ -441,6 +669,13 @@ spec:
             secretKeyRef:
               name: {{ .Values.config.secretKey.existingSecret | default (printf "%s-encryption-key" (include "mcp-hub-webserver.consts.appName" .)) | quote }}
               key: {{ .Values.config.secretKey.key | default "MCPHUB_SECRET_KEY" | quote }}
+        # Comma-separated retiring keys of an at-rest key rotation, set in the same Secret.
+        - name: MCPHUB_SECRET_KEY_PREVIOUS
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.config.secretKey.existingSecret | default (printf "%s-encryption-key" (include "mcp-hub-webserver.consts.appName" .)) | quote }}
+              key: MCPHUB_SECRET_KEY_PREVIOUS
+              optional: true
         # PCP-19949: bootstrap API key for the public /v1/ routes. Sourced from a
         # k8s Secret auto-generated by templates/secret.yaml (or operator-supplied
         # via config.bootstrapApiKey.existingSecret). The Hub upserts this key into
@@ -467,14 +702,20 @@ spec:
         # failure; a single-region CP carrying it is legitimate and boots normally.
         # A plain value (no configMapKeyRef), so it is safe outside the CP-mode gate.
         - name: IS_REPLICA_REGION
-          value: {{ .Values.global.tibco.is_replica_region | default false | quote }}
+          value: {{ include "mcp-hub-webserver.is-replica-region" . | quote }}
         {{- if eq .Values.global.tibco.mcpHub.db.type "postgres" }}
-        {{- if not .Values.global.tibco.mcpHub.db.standalone }}
+        {{- /* Normalised (see "mcp-hub-webserver.db.standalone" in _helpers.tpl). Raw truthiness
+               is wrong here for the same reason as above, and the consequence is the harsher
+               one: every var below is a configMapKeyRef into provider-cp-database-config, a
+               ConfigMap that exists only inside a Control Plane. A string "false" read as TRUE
+               strips the whole block, and the Hub starts with NO postgres coordinates at all --
+               Ready pods, no database. */}}
+        {{- if ne (include "mcp-hub-webserver.db.standalone" .) "true" }}
         - name: PGHOST
           valueFrom:
             configMapKeyRef:
               name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
-              {{- if eq .Values.global.tibco.is_replica_region true }}
+              {{- if eq (include "mcp-hub-webserver.is-replica-region" .) "true" }}
               key: MasterWriterHost
               {{- else }}
               key: DBHost
@@ -488,7 +729,7 @@ spec:
           valueFrom:
             configMapKeyRef:
               name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
-              {{- if eq .Values.global.tibco.is_replica_region true }}
+              {{- if eq (include "mcp-hub-webserver.is-replica-region" .) "true" }}
               key: LocalReaderHost
               {{- else }}
               key: DBHost
@@ -542,17 +783,153 @@ spec:
         {{- end }}
         {{- end }}
         {{- end }}
+        {{- if eq .Values.global.tibco.mcpHub.db.type "oracle" }}
+        {{- /* TWO NESTED GATES, exactly like the postgres arm above, and the inner one is NOT
+               optional. Every variable below is a configMapKeyRef into
+               provider-cp-database-config, which exists only inside a Control Plane. A flat
+               engine-only gate renders them into a standalone install too, and every Hub pod
+               then parks in CreateContainerConfigError naming a ConfigMap nobody creates.
+               `standalone` through the normalising helper for the reason the postgres twin
+               states: a quoted/`--set-string` "false" is TRUE to Go, which would invert this
+               gate in silence. */}}
+        {{- if ne (include "mcp-hub-webserver.db.standalone" .) "true" }}
+        - name: ORACLE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              {{- if eq (include "mcp-hub-webserver.is-replica-region" .) "true" }}
+              key: MasterWriterHost
+              {{- else }}
+              key: DBHost
+              {{- end }}
+        - name: ORACLE_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBPort
+        {{- /* THE READ HOST IS THE LOCAL READER, NEVER THE MASTER WRITER -- the mirror image of
+               READ_PGHOST above, and it is written that way on purpose. Pointing the read host
+               at MasterWriterHost renders cleanly and returns correct rows, so nothing
+               functional ever catches it; what it actually does is send every read across
+               regions to the master, which is the one cost a local reader exists to avoid. The
+               write host above goes to the master because writes must; reads stay local. */}}
+        - name: READ_ORACLE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              {{- if eq (include "mcp-hub-webserver.is-replica-region" .) "true" }}
+              key: LocalReaderHost
+              {{- else }}
+              key: DBHost
+              {{- end }}
+        - name: READ_ORACLE_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBPort
+        {{- /* The per-service account, composed from the CP instance id exactly as
+               POSTGRES_USERNAME is. There is nothing to copy from the initContainer here: it
+               never sets a username, because its runner derives DB_USER from the service's
+               metadata.bash inside the cpScripts image. This container runs the application,
+               not the runner, so it has to be told. */}}
+        - name: ORACLE_USERNAME
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_mcphubuser
+        {{- /* ORACLE_SERVICE_NAME -- the Oracle service the Hub's application pool connects through.
+               DBName in the CP database ConfigMap carries the MASTER PDB; it feeds
+               MASTER_ORACLE_SERVICE on the db-setup Job and the check-sql-schema-version
+               initContainer, which connect as the administrative identity.
+
+               DEFAULT (useMasterPdbService=true): the master PDB service, from the CP database ConfigMap
+               DBName, exactly as orchestrator and user-subscriptions do. The per-service alias
+               <cp-id>_mcphubdb is NOT restart-persistent: after an Oracle/RDS stop-start it comes back
+               defined-but-stopped and the pool fails ORA-12514 until the schema Job re-runs; the master PDB
+               service is restart-persistent. The Hub shares the CP's database, so DBName reaches its schema.
+
+               OPT-OUT (useMasterPdbService=false): the per-service PDB as a LITERAL (cp-id composed, like
+               POSTGRES_USERNAME), for a MULTI-PDB deployment. Keying DBName there would point the app pool
+               at the master PDB once the service PDB and the master PDB differ -- it still authenticates as
+               <cp-id>_mcphubuser and lands in the same database on a single-PDB install, so there is no
+               deploy-time signal. Use it together with global.external.oracle_service_alias_mode=manage,
+               which is what creates and starts the alias. Section (E) of db-app-env-assert.sh guards both
+               arms. */}}
+        {{- if eq (include "mcp-hub-webserver.db.useMasterPdbService" .) "true" }}
+        - name: ORACLE_SERVICE_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBName
+        {{- else }}
+        - name: ORACLE_SERVICE_NAME
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_mcphubdb
+        {{- end }}
+        {{- /* A HARD secretKeyRef, no optional:true, and the env name and the secret key differ
+               on purpose. The justification is written out in full on the initContainer twin
+               earlier in this file (the pre-install hook Job mints this Secret at hook-weight
+               -5, so anything applied afterwards can rely on it, and a hard ref fails legibly
+               naming the Secret instead of deferring into a runner message about the ADMIN
+               account) -- it applies here unchanged. */}}
+        - name: ORACLE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: mcphub-oracle-credential
+              key: DB_PASSWORD
+        {{- /* NO POOL KNOBS HERE, AND THEIR ABSENCE IS THE CORRECT STATE -- do not copy the
+               postgres arm's optional:true pool-tuning pattern over. The app reads
+               ORACLE_MAX_OPEN_CONNECTIONS / ORACLE_IDLE_TIMEOUT with `??`, not `||`, so a
+               PRESENT-BUT-EMPTY value (precisely what an optional configMapKeyRef into a key
+               nobody sets produces) survives as "" and Number('') === 0: poolMax 0 against a
+               hardcoded poolMin of 2, and createPool throws on the first query. Only an ABSENT
+               variable is undefined and reaches the intended default. There is no
+               Oracle-named key in tp-cp-core-env to source them from either. */}}
+        {{- /* ORACLE TLS FOR THE APPLICATION: on verify-full only, and then all three variables
+               or none -- never DB_SSL_MODE alone. On this arm only disable and verify-full ever
+               render (db-engine-validate.yaml refuses the rest), and disable emits nothing here,
+               so a plain Oracle install keeps the env it had.
+
+               The app connects through node-oracledb in thin mode, walletless: DB_SSL_MODE=
+               verify-full makes it dial tcps://, and the listener's certificate is checked
+               against Node's trust store. That store does NOT include the system CA bundle the
+               initContainer's runner mount overlays, so the CA reaches the app another way:
+                 NODE_EXTRA_CA_CERTS  read by Node ONCE at process start and added to its
+                                      built-in roots, process-wide.
+                 DB_SSL_ROOT_CERT     the same file, validated by the app at boot -- it exits 1
+                                      on a missing, unreadable or non-PEM file, or when the two
+                                      variables name different files.
+               Both point into the directory mount below ("oracleTls.appVolumeMount"), never at
+               /etc/mcp-hub/db-ssl, the postgres arm's mount. See the helper's doc in
+               _helpers.tpl. */}}
+        {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+        {{- include "mcp-hub-webserver.db.oracleTls.appEnv" . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
         {{- if eq .Values.global.tibco.mcpHub.db.type "sqlite" }}
         - name: DB_PATH
           value: {{ .Values.global.tibco.mcpHub.db.configuration.sqlite.path | quote }}
         {{- end }}
         {{- if .Values.backend.gatewayEgressAllowlist }}
         # PCP-20181: CIDR allowlist permitting private/direct-mode gateway URLs to be
-        # registered (e.g. an in-cluster `*.svc` ContextForge). Empty (default) = only
+        # registered (e.g. an in-cluster `*.svc` MCP server). Empty (default) = only
         # public hosts are accepted. Rendered only when set so CP installs stay
         # byte-identical.
         - name: MCPHUB_GATEWAY_EGRESS_ALLOWLIST
           value: {{ .Values.backend.gatewayEgressAllowlist | quote }}
+        {{- end }}
+        {{- with .Values.backend.trustedOidcIssuers }}
+        {{- if not (kindIs "slice" .) }}
+        {{- fail "backend.trustedOidcIssuers must be a LIST of issuer URLs, e.g. [\"https://idp.example.com/realms/demo\"] (PCP-27631)" }}
+        {{- end }}
+        {{- range . }}
+        {{- if or (not (kindIs "string" .)) (eq (trim (toString .)) "") (contains "," (toString .)) }}
+        {{- fail "backend.trustedOidcIssuers: every entry must be one issuer URL, a non-empty string without a comma (the Hub splits the list on commas) (PCP-27631)" }}
+        {{- end }}
+        {{- end }}
+        # PCP-27631: the operator's trusted OIDC issuers. A Virtual Server whose OAuth issuer is
+        # byte-identical to an entry may have its JWKS fetched from an in-cluster address, on that
+        # issuer's own host only; every other issuer keeps the default egress guard. Rendered only
+        # when the list is non-empty, so CP installs stay byte-identical.
+        - name: MCPHUB_TRUSTED_OIDC_ISSUERS
+          value: {{ join "," . | quote }}
         {{- end }}
         {{- if .Values.backend.dpLockAcquireTimeoutMs }}
         # PCP-24663: acquisition deadline for the per-Data-Plane gateway lock, in ms (the
@@ -577,10 +954,67 @@ spec:
         - name: MCPHUB_DP_LOCK_ACQUIRE_TIMEOUT_MS
           value: {{ .Values.backend.dpLockAcquireTimeoutMs | quote }}
         {{- end }}
+        {{- /*
+          PCP-26047: the read-request bounds (tp-mcp-hub backend/src/lib/read-bounds.ts). The Hub
+          refuses a read request past one of them with a named 413/422/502 whose message names the
+          values key to raise; these blocks are what make that remedy reach the pod. Each renders
+          only when its key is set, so CP installs stay byte-identical, and one gate per key (not
+          one `with` around all nine) so dialhome-render-assert.sh's S7 reconciles each against its
+          declared default. The value goes through `mcp-hub-webserver.readBound` (_helpers.tpl)
+          BEFORE `| quote`: a values-FILE number arrives as a float64, and `quote` prints one of a
+          million or more as `1.6777217e+07`, which the Hub does not read as an integer, so the
+          operator's value would be silently ignored (two defaults are above a million); and a
+          STRING is read as a decimal number, where `int64` would read a leading zero as octal
+          ("010" as 8, "09" as 0). `| quote` because env values must be strings. A value the Hub
+          cannot use (not a positive whole number: text, a boolean, a fraction render 0) leaves its
+          default in force. The outer `if` keeps an override of `readBounds: null` from aborting the render
+          (an inner gate would dereference nil); it is an `if`, not a `with`, so S7 still reads the
+          nine inner gates. dev/mcp-hub-render-tests/read-bounds-assert.sh pins all of this. The
+          standalone chart in tp-mcp-hub (charts/mcp-hub) renders the same variables; keep the two
+          in step.
+        */}}
+        {{- if .Values.backend.readBounds }}
+        {{- if .Values.backend.readBounds.openapiParseMaxChars }}
+        - name: MCPHUB_OPENAPI_PARSE_MAX_CHARS
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.openapiParseMaxChars | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.openapiParseMaxNodes }}
+        - name: MCPHUB_OPENAPI_PARSE_MAX_NODES
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.openapiParseMaxNodes | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.upstreamReplyMaxBytes }}
+        - name: MCPHUB_UPSTREAM_REPLY_MAX_BYTES
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.upstreamReplyMaxBytes | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.upstreamReplyTimeoutMs }}
+        - name: MCPHUB_UPSTREAM_REPLY_TIMEOUT_MS
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.upstreamReplyTimeoutMs | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.listMaxSortKeys }}
+        - name: MCPHUB_LIST_MAX_SORT_KEYS
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.listMaxSortKeys | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.searchMaxChars }}
+        - name: MCPHUB_SEARCH_MAX_CHARS
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.searchMaxChars | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.filterMaxListItems }}
+        - name: MCPHUB_FILTER_MAX_LIST_ITEMS
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.filterMaxListItems | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.filterMaxValueChars }}
+        - name: MCPHUB_FILTER_MAX_VALUE_CHARS
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.filterMaxValueChars | quote }}
+        {{- end }}
+        {{- if .Values.backend.readBounds.traceListMaxLimit }}
+        - name: MCPHUB_TRACE_LIST_MAX_LIMIT
+          value: {{ include "mcp-hub-webserver.readBound" .Values.backend.readBounds.traceListMaxLimit | quote }}
+        {{- end }}
+        {{- end }}
         {{- if eq (lower (toString .Values.backend.allowInsecureTransport)) "true" }}
         # PCP-20304 DEV-ONLY: relax the direct-gateway transport guard so an
         # http:// / private-host gateway URL can be registered (e.g. an in-cluster
-        # `*.svc` ContextForge in a standalone dev cluster). Rendered ONLY when true,
+        # `*.svc` MCP server in a standalone dev cluster). Rendered ONLY when true,
         # so CP/production installs (default false) stay byte-identical. HTTPS + a
         # public host is the secure default; NEVER enable this in CP/production.
         - name: MCPHUB_ALLOW_INSECURE_TRANSPORT
@@ -694,14 +1128,76 @@ spec:
         - name: MCPHUB_ENABLE_LLM_GATEWAY
           value: "true"
         {{- end }}
+        {{- /* PCP-24766: the API face of the Hub home (display-only today), independent of enableLlmGateway. */}}
+        {{- if eq (lower (toString .Values.backend.enableApiGateway)) "true" }}
+        - name: MCPHUB_ENABLE_API_GATEWAY
+          value: "true"
+        {{- end }}
         {{- if eq (lower (toString .Values.backend.enableMcpHighPerformance)) "true" }}
         - name: MCPHUB_ENABLE_MCP_HIGH_PERFORMANCE
           value: "true"
+        # PCP-27095 (c): the directory the apply signer reads `current` / `previous` from (the
+        # apply-key volume below; templates/apply-key-secret.yaml). Same gate: mcp/B is its only consumer.
+        - name: MCPHUB_APPLY_KEY_DIR
+          value: /var/run/secrets/mcphub-apply-key
         {{- end }}
+        {{- if eq (lower (toString .Values.backend.aiGatewayAgentTokens)) "true" }}
+        - name: MCPHUB_AI_GATEWAY_AGENT_TOKENS
+          value: "true"
+        - name: MCPHUB_AGENT_TOKEN_KEY_DIR
+          value: /var/run/secrets/mcphub-agent-token-key
+        - name: MCPHUB_AGENT_TOKEN_KEY_CURRENT_NAME
+          value: {{ dig "agentTokenKey" "keyName" "" .Values.config | quote }}
+        - name: MCPHUB_AGENT_TOKEN_ISSUER
+          value: {{ dig "agentTokenKey" "issuer" "" .Values.config | default "https://mcp-hub.$(CP_DNS_DOMAIN)" | quote }}
+        {{- $agentTokenPreviousNotAfter := trim (toString (dig "agentTokenKey" "previousNotAfter" "" .Values.config)) }}
+        {{- if $agentTokenPreviousNotAfter }}
+        - name: MCPHUB_AGENT_TOKEN_KEY_PREVIOUS_NOT_AFTER
+          value: {{ $agentTokenPreviousNotAfter | quote }}
+        {{- end }}
+        {{- end }}
+        {{- /* PCP-25744/PCP-26004: engine-driver dispatch (the Hub's runtime gate; same emit-only-when-true rule). PCP-24764:
+             with it and the high-performance flag both on, the Hub's tp-ai-gateway driver can run, and it is told the
+             most replicas this release can run; it runs only when that is exactly 1, until HC-SYNC PR2b. Both are absent
+             by default, so the default render is unchanged. */}}
+        {{- if eq (lower (toString .Values.backend.enableEngineDriverDispatch)) "true" }}
+        - name: MCPHUB_ENABLE_ENGINE_DRIVER_DISPATCH
+          value: "true"
+        {{- end }}
+        {{- /* Also always on oracle, where the Hub refuses to start unless it is exactly 1 (maxReplicas returns 1 there).
+             One condition, so the entry is never emitted twice. */}}
+        {{- if or (include "mcp-hub-webserver.aiGatewayDriverOn" .) (include "mcp-hub-webserver.oracleSingleReplica" .) }}
+        - name: MCPHUB_MAX_REPLICAS
+          value: {{ include "mcp-hub-webserver.maxReplicas" . | quote }}
+        {{- end }}
+        {{- /* PCP-24764: the operator's "ready" for the runs of the Hub's tp-ai-gateway sweeper, the same value, name and
+             meaning as tp-mcp-hub's own chart (backend.engineSweeperReady). The gate is this list's (PCP-24879), so the
+             default render is unchanged; tp-mcp-hub's chart is stricter, a boolean only by its schema. On its own it
+             runs nothing: the runs also need both switches above (dialhome-render-assert.sh S10). */}}
+        {{- if eq (lower (toString .Values.backend.engineSweeperReady)) "true" }}
+        - name: MCPHUB_ENGINE_SWEEPER_READY
+          value: "true"
+        {{- end }}
+        {{- /* BEGIN PCP-24765-P3: the tp-ai-gateway chart version the Hub's AI gateway (mcp/B) deploys install; empty (the default, and what a release cut leaves when no tp-ai-gateway chart is published) or unset renders nothing, see mcp-hub-webserver.aiGatewayChartVersion. dev/mcp-hub-render-tests/ai-gateway-chart-version-assert.sh cuts the lines from BEGIN to END to prove it. */}}
+        {{- with (include "mcp-hub-webserver.aiGatewayChartVersion" .) }}
+        - name: MCPHUB_AI_GATEWAY_CHART_VERSION
+          value: {{ . | quote }}
+        {{- end }}
+        {{- /* END PCP-24765-P3 */}}
         {{- if eq (lower (toString .Values.backend.enableConnectGateway)) "true" }}
         - name: MCPHUB_ENABLE_CONNECT_GATEWAY
           value: "true"
         {{- end }}
+        {{- /* PCP-26088: runtime gate on the gateway-token opt-in (tibco/tp-mcp-hub#1507). Same rule. */}}
+        {{- if eq (lower (toString .Values.backend.enableVsGatewayTokens)) "true" }}
+        - name: MCPHUB_ENABLE_VS_GATEWAY_TOKENS
+          value: "true"
+        {{- end }}
+        {{- /* PCP-24450: rendered BOTH ways -- the backend defaults ON. Off for exactly the strings the
+               backend treats as off (false/0/off/no, any case, trimmed -- the backend reads it
+               with .trim().toLowerCase()): a quoted "off" must not render "true". */}}
+        - name: MCPHUB_AUDIT_ENABLED
+          value: {{ has (trim (lower (toString .Values.backend.auditEnabled))) (list "false" "0" "off" "no") | ternary "false" "true" | quote }}
         {{- if eq (lower (toString .Values.backend.dialHome.enabled)) "true" }}
         - name: MCPHUB_DIALHOME_ENABLED
           value: "true"
@@ -745,6 +1241,34 @@ spec:
         - name: MCPHUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY
           value: {{ $registryRepo | quote }}
         {{- end }}
+        {{- /*
+          PCP-28208: the kill switch for the dial-home chart-floor checks (the below-floor warning and the
+          refusal of an inexact gatewayChartVersion). "on" by default; "off" (any case) turns them off, the
+          rollback. A values file that writes off/on unquoted reaches Helm 3 as a YAML 1.1 boolean, so a bool
+          is mapped back to its word (the same mapping as tp-mcp-hub's charts/mcp-hub): without it,
+          `false | default "on"` would render "on" and the rollback would silently do nothing. Covered by
+          dev/mcp-hub-render-tests/dialhome-render-assert.sh S12. A QUOTED "false" (any case, trimmed; the
+          shape `--set-string ...=false` or `chartFloorChecks: "false"` produces, and plausible because the default
+          ships quoted as "on") is mapped to "off" too: the Hub reads only "off" as off, so passing "false" through
+          would make the rollback silently do nothing. This one string arm is wider than tp-mcp-hub's
+          charts/mcp-hub, which maps only the boolean.
+        */}}
+        {{- $floorChecks := .Values.backend.dialHome.chartFloorChecks }}
+        {{- if kindIs "bool" $floorChecks }}
+        {{- $floorChecks = ternary "on" "off" $floorChecks }}
+        {{- else if and (kindIs "string" $floorChecks) (eq (lower (trim $floorChecks)) "false") }}
+        {{- $floorChecks = "off" }}
+        {{- end }}
+        - name: MCPHUB_DIALHOME_CHART_FLOOR_CHECKS
+          value: {{ $floorChecks | default "on" | toString | quote }}
+        {{- end }}
+        {{- if $dhForwardPort }}
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: MCPHUB_DIALHOME_FORWARD_PORT
+          value: {{ $dhForwardPort | quote }}
         {{- end }}
         {{- /*
           [PCP-24484] The PLATFORM GATEWAY's bootstrap token.
@@ -935,14 +1459,43 @@ spec:
           {{- /* PCP-20198 (TT-27): mount the pg CA secret for verify-ca/verify-full
                  only (chain validation needs the file). Gated on postgres + non-
                  standalone + mode∈verify-* + secretname set → byte-stable for
-                 disable/require. optional:true so a missing secret never CrashLoops. */}}
-          {{- if and (eq .Values.global.tibco.mcpHub.db.type "postgres") (not .Values.global.tibco.mcpHub.db.standalone) }}
+                 disable/require. optional:true so a missing secret never CrashLoops.
+                 `standalone` through the normalising helper so this mount and the volume it
+                 names (further down) cannot answer the key differently from each other or from
+                 db-engine-validate.yaml -- a raw read calls the string "false" TRUE and drops
+                 one of the pair, which is a pod that fails to schedule on an unresolvable
+                 volume reference rather than a clean verify-ca failure. */}}
+          {{- if and (eq .Values.global.tibco.mcpHub.db.type "postgres") (ne (include "mcp-hub-webserver.db.standalone" .) "true") }}
           {{- $dbSslMode := default "disable" .Values.global.external.db_ssl_mode }}
           {{- if and (or (eq $dbSslMode "verify-ca") (eq $dbSslMode "verify-full")) .Values.global.tibco.db_ssl_root_cert_secretname }}
           - name: db-ssl-root-cert
             mountPath: /etc/mcp-hub/db-ssl
             readOnly: true
           {{- end }}
+          {{- end }}
+          {{- if $trustedCa }}
+          # PCP-26131: the bundle NODE_EXTRA_CA_CERTS names (trusted-ca-configmap.yaml).
+          - name: trusted-ca
+            mountPath: /etc/mcp-hub/trusted-ca
+            readOnly: true
+          {{- end }}
+          {{- if eq (lower (toString .Values.backend.enableMcpHighPerformance)) "true" }}
+          # PCP-27095 (c): the apply signing key, MCPHUB_APPLY_KEY_DIR. No subPath, so a rotation
+          # reaches the running pod and the signer picks it up on its next read.
+          - name: apply-key
+            mountPath: /var/run/secrets/mcphub-apply-key
+            readOnly: true
+          {{- end }}
+          {{- if eq (lower (toString .Values.backend.aiGatewayAgentTokens)) "true" }}
+          - name: agent-token-key
+            mountPath: /var/run/secrets/mcphub-agent-token-key
+            readOnly: true
+          {{- end }}
+          {{- /* Oracle verify-full: the CA Secret as a DIRECTORY for NODE_EXTRA_CA_CERTS and
+                 DB_SSL_ROOT_CERT -- the same condition as the env above and as the
+                 `oracle-db-ca` volume below, which the initContainer already uses. */}}
+          {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+          {{- include "mcp-hub-webserver.db.oracleTls.appVolumeMount" . | nindent 10 }}
           {{- end }}
       {{- if $.Values.global.tibco.logging.fluentbit.enabled }}
       - name: fluentbit
@@ -994,7 +1547,12 @@ spec:
         - name: data-vol
         {{- if eq .Values.global.tibco.mcpHub.db.type "sqlite" }}
           persistentVolumeClaim:
-            {{- if .Values.global.tibco.mcpHub.db.standalone }}
+            {{- /* MUST agree with pvc.yaml, which decides whether mcphub-sqlite-pvc is created
+                   at all from the SAME key -- so both read it through the normalising helper.
+                   Raw truthiness here would name a PVC that pvc.yaml (normalised) never
+                   rendered, and a pod referencing a non-existent claim never schedules: it
+                   sits Pending with no container logs to explain why. */}}
+            {{- if eq (include "mcp-hub-webserver.db.standalone" .) "true" }}
             claimName: mcphub-sqlite-pvc
             {{- else }}
             claimName: {{ include "mcp-hub-webserver.pvc-name" . | trim }}
@@ -1011,8 +1569,11 @@ spec:
           emptyDir: {}
         {{- /* PCP-20198 (TT-27): pg CA secret volume — same gate as the volumeMount
                above (postgres + non-standalone + verify-* + secretname). optional:true
-               keeps it absent-tolerant. Not emitted for disable/require → byte-stable. */}}
-        {{- if and (eq .Values.global.tibco.mcpHub.db.type "postgres") (not .Values.global.tibco.mcpHub.db.standalone) }}
+               keeps it absent-tolerant. Not emitted for disable/require → byte-stable.
+               `standalone` via the normalising helper, identically to the volumeMount above --
+               these two gates are copies of one condition and must stay evaluable to the same
+               answer for every spelling of the value, not just for real bools. */}}
+        {{- if and (eq .Values.global.tibco.mcpHub.db.type "postgres") (ne (include "mcp-hub-webserver.db.standalone" .) "true") }}
         {{- $dbSslMode := default "disable" .Values.global.external.db_ssl_mode }}
         {{- if and (or (eq $dbSslMode "verify-ca") (eq $dbSslMode "verify-full")) .Values.global.tibco.db_ssl_root_cert_secretname }}
         - name: db-ssl-root-cert
@@ -1023,6 +1584,39 @@ spec:
               - key: {{ default "db_ssl_root.cert" .Values.global.tibco.db_ssl_root_cert_filename | quote }}
                 path: {{ default "db_ssl_root.cert" .Values.global.tibco.db_ssl_root_cert_filename | quote }}
         {{- end }}
+        {{- end }}
+        {{- if $trustedCa }}
+        - name: trusted-ca
+          configMap:
+            name: {{ include "mcp-hub-webserver.consts.appName" . }}-trusted-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- if eq (lower (toString .Values.backend.enableMcpHighPerformance)) "true" }}
+        # PCP-27095 (c): the chart's apply-key Secret, or the operator's. Not optional: a missing key
+        # Secret holds the pod back instead of starting a Hub whose signer cannot send. 288 = 0440.
+        - name: apply-key
+          secret:
+            {{- /* dig, not .Values.config.applyKey.existingSecret: a --reuse-values upgrade from a chart without
+                   the applyKey block would otherwise fail on a nil map. */}}
+            secretName: {{ dig "applyKey" "existingSecret" "" .Values.config | default (printf "%s-apply-key" (include "mcp-hub-webserver.consts.appName" .)) | quote }}
+            defaultMode: 288
+        {{- end }}
+        {{- if eq (lower (toString .Values.backend.aiGatewayAgentTokens)) "true" }}
+        - name: agent-token-key
+          secret:
+            secretName: {{ dig "agentTokenKey" "existingSecret" "" .Values.config | quote }}
+            # 288 = 0440; the Hub runs as uid/gid 1000 and the pod fsGroup is 1000.
+            defaultMode: 288
+            optional: true
+        {{- end }}
+        {{- /* Oracle verify-full: the CA for the check-sql-schema-version
+               initContainer's mount and for the application container's directory mount. Not
+               gated on standalone -- oracle with standalone is refused by
+               db-engine-validate.yaml. */}}
+        {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+        {{- include "mcp-hub-webserver.db.oracleTls.volume" . | nindent 8 }}
         {{- end }}
       {{- if (include "mcp-hub-webserver.container-registry.secret" .) }}
       imagePullSecrets:

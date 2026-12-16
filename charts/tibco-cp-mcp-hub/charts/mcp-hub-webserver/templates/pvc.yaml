@@ -16,7 +16,17 @@ spec:
     requests:
       storage: {{ .Values.persistence.size | default "1Gi" }}
 {{- end }}
-{{- if and (eq .Values.global.tibco.mcpHub.db.type "sqlite") .Values.global.tibco.mcpHub.db.standalone }}
+{{- /* `standalone` is read through "mcp-hub-webserver.db.standalone" (_helpers.tpl), never as
+       raw Go truthiness. A raw `.Values.global.tibco.mcpHub.db.standalone` is correct only while
+       the value is a real YAML bool: a quoted values entry, a templated recipe value and
+       --set-string all hand Helm the STRING "false", and Go treats every non-empty string as
+       TRUE -- so a raw gate would CREATE this PVC for an install that explicitly turned
+       standalone off, and the mirror-image gate elsewhere would disagree about the same key.
+       That disagreement is the concrete hazard, not a style point: deployment.yaml decides the
+       data-vol claimName from this same value, so the two must be unable to diverge or the pod
+       names a claim that was never rendered and hangs Pending with no logs. db-engine-validate.yaml
+       already normalises this key; this gate now answers the same way it does. */}}
+{{- if and (eq .Values.global.tibco.mcpHub.db.type "sqlite") (eq (include "mcp-hub-webserver.db.standalone" .) "true") }}
 ---
 # PCP-20304: standalone sqlite persistence via a DYNAMIC PVC bound to the cluster's
 # default StorageClass — NOT a hand-rolled, root-owned hostPath PV. The previous

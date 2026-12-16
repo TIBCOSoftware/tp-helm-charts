@@ -1,0 +1,186 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- /*
+  Render-time required-value guard for the MCP HUB DATABASE ENGINE.
+
+  Emits NO manifest. Each `fail` aborts `helm template` / install with a message that names
+  the exact values path, the value it actually saw, and why the chart cannot work it out for
+  itself. Modelled on charts/tibco-cp-mcp-hub/templates/platform-gateway-validate.yaml --
+  same chart family, same "fail with a named values path" idiom -- and on the engine guards
+  in charts/tibco-cp-base/charts/tp-cp-core/templates/jobs.yaml, which this file deliberately
+  agrees with rather than re-deriving (see the identifier cap below).
+
+  WHY A SEPARATE FILE AND NOT A BLOCK IN jobs.yaml: jobs.yaml gates its whole body on
+  is_replica_region / manageDbSchema / engine, so guards written inside it would be skipped on
+  exactly the installs that most need them -- a replica region, or an operator running the
+  migration by hand. A template with no manifest in it is evaluated on EVERY render.
+
+  EVERYTHING EXCEPT THE ENGINE ALLOW-LIST IS NESTED UNDER `eq $engine "oracle"`. That is not
+  tidiness, it is correctness: this chart ships global.tibco.controlPlaneInstanceId: "" as its
+  DEFAULT, so an un-nested "must be non-empty" check would redden the bare
+  `helm template charts/tibco-cp-mcp-hub` that ct lint runs on every PR. The allow-list is the
+  one condition that structurally CANNOT be nested, because it fires precisely when the value
+  is NOT oracle -- which is why its engine resolution has to be the robust one below.
+*/}}
+
+{{- /* ENGINE RESOLUTION goes through the "mcp-hub-webserver.db.engine" define in _helpers.tpl. */}}
+
+{{- $engine := include "mcp-hub-webserver.db.engine" . }}
+{{- /* NORMALISED, never consumed as raw Go truthiness. A YAML or JSON *string* "false" -- which
+       is what `--set-string`, a quoted values entry, or a templated recipe value all produce --
+       is a NON-EMPTY string, and Go templates treat every non-empty string as TRUE. So a bare
+       `if $standalone` is satisfied by the literal "false" and the gate inverts silently. This
+       file's own header records the same class of trap for db.type; the repo-wide idiom is the
+       one at deployment.yaml's env block, which states that EVERY boolean gate reads
+       `eq (lower (toString .)) "true"`. These gates are what stand between an operator and a
+       silently-wrong engine, so they follow it too. */}}
+{{- /* Through the shared define, not re-derived inline. The expression is identical either way,
+       but a second copy is a second thing to drift: the umbrella values now tell the next reader
+       that EVERY read of this key goes through this define, and a validator that quietly kept its
+       own copy would be the counterexample that teaches them the rule is optional. One source. */}}
+{{- $standalone := eq (include "mcp-hub-webserver.db.standalone" .) "true" }}
+
+{{- /* ------------------------------------------------------------------------------------
+  (1) THE ENGINE ALLOW-LIST -- unconditional, and the only guard that is.
+
+  Three engines are implemented, and each one reaches a DIFFERENT arm of three templates
+  (deployment.yaml's env block, jobs.yaml's env block + scripts location, pvc.yaml). An
+  unrecognised value does not fail anywhere: every one of those arms is written
+  `eq ... "postgres"` / `eq ... "oracle"` / `eq ... "sqlite"`, so a typo such as "postgresql"
+  simply matches nothing -- the pre-install schema Job is not rendered, the pod is rendered
+  with NO database environment at all, and the install reports success. Refuse at render time
+  instead; it is the cheapest place this can still be said out loud.
+------------------------------------------------------------------------------------ */}}
+{{- if not (has $engine (list "postgres" "oracle" "sqlite")) }}
+{{- fail (printf "global.tibco.mcpHub.db.type must be one of [postgres oracle sqlite], got %q.\n\nThis value selects an arm in three templates (the Hub Deployment's database environment, the pre-install schema Job, and the sqlite PVC) and every one of those arms is an exact string match. An unrecognised engine therefore matches NOTHING: the schema Job is not rendered, the Hub pod is rendered with no database environment whatsoever, and `helm install` reports success. Refusing here is the last point at which that is still visible." $engine) }}
+{{- end }}
+
+{{- /* ------------------------------------------------------------------------------------
+  (2) THE CP ENGINE / HUB ENGINE DISAGREEMENT -- deliberately NARROW.
+
+  Fires ONLY when all four hold: this is not a standalone install, the Hub engine is postgres
+  or oracle, the Control Plane engine is explicitly set (non-empty), and the two differ.
+
+  WHY IT IS A REAL FAULT: the pre-install Job runs /opt/tibco/tsc/scripts/db-helper.bash, and
+  that router selects its engine helper at RUN time from the DB_TYPE environment variable,
+  which jobs.yaml projects from the control plane's own database ConfigMap key `DBType`. But
+  the template renders the Job's ENV BLOCK -- ORACLE_HOST/MASTER_ORACLE_* versus
+  PGHOST/MASTER_PG* -- and its scripts location from the HUB knob, at template time, with no
+  access to that ConfigMap. So when the two disagree the Job ships one engine's variables to
+  the other engine's helper: oracle-helper.bash then reports "ORACLE_HOST and ORACLE_PORT are
+  required" and creates no schema, or postgres-helper.bash dials an Oracle listener with psql.
+  Neither failure names the knob that caused it.
+
+  ⛔ WHY THIS IS LEGITIMATE EVEN THOUGH BOTH scripts/database/db-helper.bash AND
+  charts/tibco-cp-base/values.yaml STATE THAT THE TWO KNOBS ARE INDEPENDENT. They do say so
+  ("Same word, unrelated scopes -- do not 'align' either one to the other"), and that prose is
+  correct: it forbids DERIVING one knob from the other. This derives nothing. It leaves both
+  knobs free and refuses exactly one combination that this chart cannot execute, naming both
+  paths and both values so the operator decides which one is wrong. The knobs genuinely CAN
+  differ -- a standalone Hub has no Control Plane engine to agree with, and sqlite is a
+  file-backed store with no CP database involvement at all -- and both of those cases are
+  excluded above rather than papered over.
+
+  ⛔ THE CP ENGINE IS READ RAW AND COMPARED AGAINST "". Do NOT `default "postgres"` it: an
+  UNSET global.external.db_type means "no opinion" (nobody injected it -- a standalone render,
+  a chart-only render, a Hub installed beside a CP whose values this release never saw) and
+  must be SKIPPED, not silently treated as a postgres opinion that then contradicts an
+  explicit Hub oracle setting. Defaulting it would make this guard fire on renders where there
+  is nothing to disagree with.
+------------------------------------------------------------------------------------ */}}
+{{- $cpEngine := toString (dig "external" "db_type" "" (.Values.global | default dict)) }}
+{{- if and (not $standalone) (has $engine (list "postgres" "oracle")) $cpEngine (ne $cpEngine $engine) }}
+{{- fail (printf "database engine MISMATCH between the Control Plane and the MCP Hub: global.external.db_type=%q but global.tibco.mcpHub.db.type=%q.\n\nWHY THIS CANNOT WORK: the Hub's schema Job runs /opt/tibco/tsc/scripts/db-helper.bash, which chooses its engine helper at RUN time from DB_TYPE -- projected from the control plane database ConfigMap key DBType, i.e. from global.external.db_type (%q). The SAME Job's environment block and scripts location are chosen at TEMPLATE time from global.tibco.mcpHub.db.type (%q). With the two disagreeing the Job hands one engine's variables to the other engine's helper: oracle-helper.bash aborts with \"ORACLE_HOST and ORACLE_PORT are required\" and creates no schema, or postgres-helper.bash points psql at an Oracle listener. Neither message names either of these knobs.\n\nSET THEM TO THE SAME ENGINE, or use global.tibco.mcpHub.db.type=sqlite (a self-contained file store, which has no Control Plane database to agree with and is not checked here). The two knobs remain independent by design -- this refuses one combination the chart cannot execute, it does not derive either value from the other." $cpEngine $engine $cpEngine $engine) }}
+{{- end }}
+
+{{- /* ------------------------------------------------------------------------------------
+  (3) ORACLE-ONLY INPUT GUARDS.
+
+  Nested under the oracle engine for the reason given in the file header: the chart's shipped
+  default for controlPlaneInstanceId is the empty string, so an unconditional non-empty check
+  would fail the default render that ct lint performs.
+
+  These restate the rules enforced by charts/tibco-cp-base/charts/tp-cp-core/templates/jobs.yaml
+  because the Hub's own Job hits the SAME runner with the SAME identifier rules, and a value
+  that this chart accepted but base rejects would abort the platform's schema Job on a Control
+  Plane this chart had already declared healthy.
+------------------------------------------------------------------------------------ */}}
+{{- if eq $engine "oracle" }}
+
+{{- /* ORACLE HAS NO STANDALONE PATH, AND THE FAILURE IS A HANG RATHER THAN AN ERROR.
+       Standalone means "no Control Plane", but the pre-install schema Job is gated only on
+       the replica flag, manageDbSchema and the engine -- it has no standalone term -- so it
+       still renders with configMapKeyRefs into the CP database ConfigMap, which does not
+       exist in a standalone install. The hook pod then sits in CreateContainerConfigError,
+       which is NOT a Failed phase, so `helm install` waits on the hook until its deadline
+       instead of reporting anything.
+
+       Turning manageDbSchema off does not rescue it: the application's own migration runner
+       is gated on the postgres engine, so an Oracle Hub never self-creates a schema and
+       comes up Ready against empty tables, failing every query at run time.
+
+       sqlite is the supported engine for a standalone Hub (see values-standalone.yaml).
+       Refusing here is deliberate and narrow -- CP-mode Oracle is unaffected. */}}
+{{- if $standalone }}
+{{- fail "global.tibco.mcpHub.db.type=oracle is not supported together with standalone mode.\n\nTHE FAILURE IS A HANG, NOT AN ERROR, WHICH IS WHY THIS IS REFUSED AT RENDER TIME: the pre-install schema Job is gated on the replica flag, manageDbSchema and the engine only -- it carries no standalone term -- so it still renders configMapKeyRefs into the Control Plane database ConfigMap, which a standalone install does not have. The hook pod stops in CreateContainerConfigError, and because that is not a Failed phase `helm install` blocks on the hook until its deadline rather than reporting a cause.\n\nAND manageDbSchema=false DOES NOT HELP: the application's own migration runner only runs for postgres, so an Oracle Hub would never create its schema and would come up Ready against empty tables, failing every request.\n\nUSE sqlite FOR A STANDALONE HUB -- see values-standalone.yaml -- or run the Hub in Control Plane mode against the Oracle CP." }}
+{{- end }}
+
+{{- /* The instance id is prefixed onto every Oracle identifier the runner creates, as
+       <instanceId>_<suffix>, and is projected as DB_PREFIX -- which both helpers treat as
+       mandatory and refuse to run without.
+
+       ⛔ THE CAP IS 9 AND IT IS A SHARED CAP, NOT A LOCAL ONE. Do not recompute a looser cap
+       from mcp-hub's own longest suffix (mcphubuser is short, and the arithmetic would allow
+       far more than 9). The binding constraint is the PLATFORM corpus: the runner's
+       30-character unquoted-identifier limit against tctadomainserveruser at 20 characters
+       gives 30 - 1 separator - 20 = 9, which is what tp-cp-core enforces. A locally-looser cap
+       here would let an id pass this chart's render and then abort the tibco-cp-base schema
+       Job on the very same Control Plane -- a guard that reports healthy about a CP it has
+       just helped break. The charset rule is likewise the CHART contract and is STRICTER than
+       the runner (which also accepts _ $ and #), for the same reason: it must be the narrower
+       of the two so that whatever satisfies it satisfies both. */}}
+{{- $cpid := toString (dig "tibco" "controlPlaneInstanceId" "" (.Values.global | default dict)) }}
+{{- if not $cpid }}
+{{- fail "global.tibco.controlPlaneInstanceId is empty; with global.tibco.mcpHub.db.type=oracle it must be set. Every Oracle identifier the runner creates is <instanceId>_<suffix> and the id is projected as DB_PREFIX, which both database helpers treat as mandatory. An empty id makes DB_PREFIX just \"_\", so every derived name starts with an underscore -- and the runner's identifier rule is a letter followed by up to 29 more of letter, digit, underscore, dollar or hash, so it refuses _mcphubuser and aborts the pre-install Job on its first service. Unguarded this renders cleanly, installs cleanly, and fails inside a hook." }}
+{{- end }}
+{{- if not (regexMatch "^[A-Za-z][A-Za-z0-9]*$" $cpid) }}
+{{- fail (printf "global.tibco.controlPlaneInstanceId is %q; with global.tibco.mcpHub.db.type=oracle it must start with a letter and contain only letters and digits. This is STRICTER than the runner, which also accepts _ $ and # -- the id is documented as lowercase alphanumeric and is prefixed onto every Oracle identifier as <instanceId>_<suffix>, so the narrower rule is the chart contract and the one to satisfy. It is also the rule tibco-cp-base enforces for the platform schema Job on the same Control Plane; accepting anything wider here would pass this chart and abort that one. A leading digit or a hyphen renders cleanly without this guard and then aborts the Job before any schema is created." $cpid) }}
+{{- end }}
+{{- if gt (len $cpid) 9 }}
+{{- fail (printf "global.tibco.controlPlaneInstanceId is %d characters; with global.tibco.mcpHub.db.type=oracle it must be 9 or fewer. This is the SHARED platform cap, not one computed from this chart's own identifiers: every Oracle identifier is <instanceId>_<suffix> against the runner's 30-character unquoted-identifier limit, and the longest suffix in the Control Plane corpus is tctadomainserveruser at 20 characters, giving 30 - 1 - 20 = 9. tibco-cp-base enforces exactly this number. A looser cap derived from mcp-hub's own (much shorter) suffixes would let an id install this chart and then abort the platform schema Job on the same Control Plane." (len $cpid)) }}
+{{- end }}
+
+{{- /* NO db_name GUARD HERE, DELIBERATELY -- and this is the one place where copying
+       tibco-cp-base would be actively wrong rather than merely redundant.
+       That chart guards global.external.db_name because ITS schema Job renders
+       MASTER_ORACLE_SERVICE from that value, so an empty value is a real, local defect it can
+       see. THIS chart never reads it: MASTER_ORACLE_SERVICE is taken from a configMapKeyRef on
+       provider-cp-database-config key DBName (jobs.yaml and deployment.yaml), a ConfigMap owned
+       by the tibco-cp-base RELEASE. `grep -rn db_name charts/tibco-cp-mcp-hub` finds no other
+       reader. And the control plane does not inject global.external.db_name into this release
+       any more than it injects db_type -- so a guard on it would be empty on every real
+       install and would refuse the Oracle path for a value this chart neither consumes nor is
+       given. The emptiness that actually matters is the ConfigMap key's, which is tibco-cp-base's
+       to enforce at the point it is rendered, and it already does. */}}
+
+{{- /* The alias mode, checked only when SET, because empty legitimately means "manage".
+       toString is load-bearing: a bare `off` is a YAML 1.1 boolean, so it arrives as false
+       and `has` would raise a bare type error instead of this guided message. */}}
+{{- $aliasMode := toString (dig "external" "oracle_service_alias_mode" "" (.Values.global | default dict)) }}
+{{- if and $aliasMode (not (has $aliasMode (list "manage" "verify" "off"))) }}
+{{- fail (printf "global.external.oracle_service_alias_mode must be one of [manage verify off], or empty for manage; got %q. jobs.yaml passes this straight through to oracle-helper.bash as ORACLE_SERVICE_ALIAS_MODE, which treats anything that is not \"manage\" as a request NOT to create the per-service alias -- so a typo silently selects the hands-off behaviour and the application then cannot resolve its service name. If you wrote `off` unquoted, YAML parsed it as a boolean -- quote it as \"off\"." $aliasMode) }}
+{{- end }}
+
+{{- /* The database TLS mode (PCP-26254). jobs.yaml already hands db_ssl_mode to the runner on
+       this engine as DB_SSL_MODE, and oracle-helper.bash accepts only disable and verify-full --
+       so any other value would render cleanly and then fail inside the pre-install hook.
+       verify-full also needs the CA Secret name, which the runner containers mount over the
+       system CA bundle. Same rules as tibco-cp-base; see "mcp-hub-webserver.db.oracleTls.validate"
+       in _helpers.tpl. */}}
+{{- include "mcp-hub-webserver.db.oracleTls.validate" . }}
+
+{{- end }}

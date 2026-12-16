@@ -39,9 +39,123 @@ global:
     # instead of rendering clean. Every existing CP is still one upgrade away from
     # enabling a gateway it never asked for; it now gets a clear refusal instead of
     # a silent install.
+    # It must be the boolean true or false: Helm installs the gateway for a blank
+    # value or 0 as well (it only warns), and a render that cannot see the cluster
+    # refuses those (PCP-27132).
     mcpHub:
       platformGateway:
         enabled: false
+      # =====================================================================
+      # PCP-26131 — the ONE trusted-CA setting for a private-CA install.
+      # =====================================================================
+      # CA certificates the MCP Hub AND its gateways trust for their OUTBOUND TLS (IdM/JWKS,
+      # the CP API, gateways, MCP servers, OAuth endpoints behind a corporate CA), ADDED to
+      # each runtime's default trust — never replacing it. PEM text, one or more
+      # -----BEGIN CERTIFICATE----- blocks, e.g.
+      #   --set-file global.tibco.mcpHub.trustedCA.certificates=corp-ca.pem
+      # One value, four consumers, all rendered from it:
+      #   * the Hub (mcp-hub-webserver): ConfigMap -> NODE_EXTRA_CA_CERTS;
+      #   * the in-CP platform gateway (tp-mcp-gateway sub-chart, when enabled): -> TLS_EXTRA_CA_CERTS;
+      #   * every Data-Plane gateway: the per-CP recipe (mcp-hub-recipes) embeds it, so gateways
+      #     installed or upgraded after the change get it;
+      #   * the discovery sidecar of each of those Data-Plane gateway pods: -> NODE_EXTRA_CA_CERTS.
+      # `global` for the same reason as platformGateway above: three sub-charts read it.
+      # A value with no PEM certificate, or with a private key, fails the render; the Hub and
+      # the gateway each refuse to start on a bundle they cannot parse. Empty (default):
+      # nothing is rendered anywhere and behaviour is unchanged.
+      trustedCA:
+        certificates: ""
+      # =====================================================================
+      # THE HUB'S OWN DATABASE
+      # =====================================================================
+      # ⛔ RESTATED HERE, NOT ONLY IN charts/mcp-hub-webserver/values.yaml, and every key
+      # must stay declared in BOTH. A key declared in only one of the two files is the
+      # `eq nil false` trap: a gate written `eq <key> false` is ALSO true when the key is
+      # absent, so an undeclared flag does not fall back to its documented default, it
+      # silently takes the other branch at whichever scope lost the declaration. The two
+      # files must agree key for key and default for default.
+      db:
+        # THE HUB'S OWN BACKING STORE. Tri-state: "postgres" | "oracle" | "sqlite".
+        # Validated at render time by
+        # charts/mcp-hub-webserver/templates/db-engine-validate.yaml — an unrecognised
+        # engine matches no template arm, so without that guard it would install a Hub
+        # with no database environment at all and report success.
+        #
+        #   postgres  DEFAULT, and the supported Control Plane deployment.
+        #   oracle    SUPPORTED IN CONTROL PLANE MODE, both halves — and ONLY there: oracle
+        #             with db.standalone=true is refused at render time (the schema Job has
+        #             no standalone term, so the hook would hang rather than fail, and the
+        #             app self-migrates only on postgres). Use sqlite for a standalone Hub.
+        #             The pre-install Job provisions the Oracle
+        #             schema user and runs the migrations from
+        #             /opt/tibco/tsc/scripts/oracle/mcp-hub, and the Deployment now carries
+        #             an oracle arm beside the postgres and sqlite ones, so the Hub
+        #             container gets a full Oracle application environment (host/port from
+        #             the CP database ConfigMap, the per-service account and PDB composed
+        #             from controlPlaneInstanceId, and its password from the
+        #             mcphub-oracle-credential Secret). The pinned Hub image carries the
+        #             Oracle query client and driver, verified by opening it.
+        #             ⚠️ An image WITHOUT that client degrades DB_TYPE=oracle to an
+        #             ephemeral SQLite store in silence — Ready pods, clean logs, every
+        #             write lost on restart — so re-pin only to a build opened and checked.
+        #   sqlite    dev / no-database installs and the standalone overlay.
+        #
+        # RELATIONSHIP TO global.external.db_type (the CONTROL PLANE's engine): the two are
+        # INDEPENDENT and neither is derived from the other — the Hub may run on sqlite
+        # beside an Oracle CP, and a standalone Hub has no CP engine at all. The render
+        # refuses only the one combination it cannot execute: a non-standalone install where
+        # both are set to a database engine and they DISAGREE. The schema Job's env block is
+        # chosen from THIS key at template time, while db-helper.bash picks its runner from
+        # the CP's DBType ConfigMap key at run time.
+        type: postgres
+        # Opt-in post-delete teardown. false = the hook is NOT RENDERED AT ALL, which is
+        # today's behaviour for every existing install and why the default must stay false:
+        # a rendered-but-disabled Job still schedules a pod and cold-pulls the cpScripts
+        # image during `helm uninstall`, and a pull failure there blocks the uninstall.
+        # true = on uninstall, DROP the Hub's schema user, database and credential Secret.
+        # Irreversible, with no backup step.
+        deleteDBOnUninstall: false
+        # Does this Hub bring its OWN storage, or use the Control Plane's?
+        #   false  DEFAULT. The shared platform PVC (control-plane-pvc) for sqlite, or the CP
+        #          postgres endpoint and its mcphub-postgres-credential Secret — the only
+        #          shape a CP-embedded Hub has.
+        #   true   the chart provisions its own PVC (sqlite only) and the Hub reads its
+        #          connection from the db.configuration tree instead of the CP's Secret. Set
+        #          by -f values-standalone.yaml; it is not a supported Control Plane setting.
+        # ⛔ Declared here for the reason given at the top of this block — the `eq nil false`
+        # trap. Keep this default identical to the subchart's: the two files must agree key
+        # for key and default for default, or the scope that lost the declaration stops
+        # falling back to the documented default and silently takes the other branch.
+        # EVERY read of this key goes through the "mcp-hub-webserver.db.standalone" define
+        # (charts/mcp-hub-webserver/templates/_helpers.tpl) — the schema-version initContainer
+        # gate, the STANDALONE env var, the postgres configMapKeyRef block, the sqlite PVC
+        # volume and the DB TLS-cert volume/mount in deployment.yaml, and the PVC's own
+        # existence gate in pvc.yaml. KEEP IT THAT WAY: add new reads through the define, not
+        # against .Values directly. A bare `if .Values.global.tibco.mcpHub.db.standalone` is
+        # correct only while the value arrives as a real YAML bool, and three routine spellings
+        # do not — a quoted values entry (`standalone: "false"`), a provisioner-templated value
+        # (every expanded recipe value is a string by the time Helm sees it) and `--set-string`
+        # all deliver the STRING "false". Go templates treat every non-empty string as true, so
+        # such a gate inverts in silence on the one spelling an operator reaches for to turn a
+        # flag off. The define normalises via `eq (lower (toString ...)) "true"`, which is what
+        # keeps two gates on this one key from answering the same input with opposite verdicts.
+        standalone: false
+        # PCP-28546. Which Oracle service the Hub APPLICATION pool connects through
+        # (ORACLE_SERVICE_NAME in deployment.yaml).
+        #   true   DEFAULT. The master PDB service (CP database ConfigMap key DBName). The
+        #          per-service alias is not restart-persistent, so on a SINGLE-PDB Oracle/RDS
+        #          deployment it returns defined-but-stopped after a stop-start and the Hub fails
+        #          ORA-12514 until the schema Job re-runs; the master PDB service is
+        #          restart-persistent. Matches orchestrator and user-subscriptions. We ship
+        #          single-PDB only, so the master PDB and the service PDB are the same database.
+        #   false  the per-service alias <controlPlaneInstanceId>_mcphubdb, as a literal. The ONLY
+        #          safe value on a MULTI-PDB deployment, where the service PDB and the master PDB
+        #          differ -- keying the master PDB there silently points the pool at the wrong
+        #          database with no deploy-time signal. Unsupported today.
+        # ⛔ Same `eq nil false` / string-"false" trap as `standalone` above: read ONLY through the
+        # "mcp-hub-webserver.db.useMasterPdbService" define, never as raw .Values truthiness. Keep
+        # this default identical to the subchart's.
+        useMasterPdbService: true
     idleSessionTimeoutInSeconds: "14400"
     containerRegistry:
       url: ""
@@ -55,7 +169,21 @@ global:
       # tibco-cp-base/charts/tp-cp-configuration/templates/resource-set-templates.yaml:31).
       # On a live CP this is the arm that fires for this chart.
       secret: ""
+    # REQUIRED outside standalone mode: the Control Plane sets it on every install, and a manual install passes
+    # --set global.tibco.controlPlaneInstanceId=<id>. Empty fails the render (PCP-27131): the id is rendered into the label
+    # app.cloud.tibco.com/owner, which is part of the Hub Deployment's selector, and a selector cannot be changed after the
+    # first install. Standalone mode (mcpHub.mode=standalone) has no Control Plane and leaves it unset for the life of the
+    # release; see values-standalone.yaml.
     controlPlaneInstanceId: ""
+    # PCP-26560 -- PER RELEASE: the tibco-cp-base value does NOT carry over to this release, so a
+    # DBA-managed database needs it set here too (--set global.tibco.manageDbSchema=false).
+    # Default true (unchanged; identical to the mcp-hub-webserver sub-chart default).
+    # When false, the db-setup Job is skipped. The DBA must run
+    # `postgres-helper.bash upgrade` from the repo's `scripts/database` directory (PSQL_SCRIPTS_LOCATION
+    # is relative to it) with PSQL_SCRIPTS_LOCATION=postgres/mcp-hub and DB_PREFIX=<instanceId>_, then create the `mcphub-postgres-credential` Secret (key
+    # PGPASSWORD) in the CP namespace; the webserver init container check-sql-schema-version
+    # waits for it.
+    manageDbSchema: true
     # AWS multi-region flag injected by the orchestrator on a secondary-region CP
     # (Aurora Global); false = master/primary region. Mirrors the base/hawk default.
     is_replica_region: false
@@ -70,10 +198,7 @@ global:
           registry: ""
           repo: ""
           # PCP-25107: 5.1.0 -> 5.1.2 (CVE-remediated build).
-          # PCP-25657: 5.1.2 -> 5.1.3, the BASE chart's pin (tibco-cp-base commonImages.fluentbit on releases/1.22).
-          # PCP-25657: 5.1.3 -> 5.1.5, the BASE chart's pin (tibco-cp-base commonImages.fluentbit on releases/1.22,
-          # 1.22.0-alpha.137). common-fluentbit:5.1.5 verified present in -dev (sha256:2740f387f6e68fab66d28e4fa6a853387b9cab6ffb4cb78958f69bba4eb0e7b4).
-          tag: 5.1.5
+          tag: 5.2.1
           pullPolicy: IfNotPresent
         resources:
           requests:
@@ -90,6 +215,12 @@ global:
     storage:
       pvcName: "control-plane-pvc"
     environment: ""
+    # How the schema Job treats the Oracle per-service alias <controlPlaneInstanceId>_mcphubdb
+    # (manage | verify | off). Defaults to "off": with global.tibco.mcpHub.db.useMasterPdbService
+    # true (the default) the Hub connects through the PDB service, which a database restart does
+    # not stop, so the alias is not needed. Set "manage" if you set useMasterPdbService=false.
+    # Quote the value: bare off is a YAML boolean. Ignored unless the Hub DB type is oracle.
+    oracle_service_alias_mode: "off"
     # PCP-20198 (TT-27) — Hub↔Postgres transport encryption. Single overridable
     # flip-point wired end-to-end: the backend runtime pg.Pool (DB_SSL_MODE env on
     # the webserver deployment) AND the pre-install migration Job (PGSSLMODE/libpq).
@@ -103,6 +234,33 @@ global:
     # require/verify-full is the secure target, GATED on the platform pg-TLS
     # prerequisite (server TLS enabled + a CA secret provisioned with a SAN
     # covering the connect FQDN). Flip this to verify-full once that lands.
+    # ORACLE — with global.tibco.mcpHub.db.type=oracle ONLY disable | verify-full
+    # are accepted (case-sensitive); anything else, and an explicitly EMPTY value,
+    # fails the render (unset means disable). verify-full is TCPS end to end, verified
+    # against the CA PEM in the Secret named by global.tibco.db_ssl_root_cert_secretname
+    # (key db_ssl_root.cert, or global.tibco.db_ssl_root_cert_filename):
+    #   - the schema runners (db-setup Job, check-sql-schema-version initContainer,
+    #     db-cleanup Job): ssl_server_dn_match=on, the PEM mounted over the system CA
+    #     bundle;
+    #   - the MCP Hub application container: walletless node-oracledb thin TCPS, the
+    #     PEM mounted under /etc/mcp-hub/oracle-db-ssl and named by both
+    #     DB_SSL_ROOT_CERT and NODE_EXTRA_CA_CERTS (process-wide: Node then also
+    #     trusts that CA for the app's other outbound TLS).
+    # The hostname is verified, so the server certificate's SAN must name DBHost,
+    # MasterWriterHost and LocalReaderHost from provider-cp-database-config.
+    # THIS MUST EQUAL tibco-cp-base's global.external.db_ssl_mode. Helm releases
+    # share no global values, so set it on THIS release too: the runners dial the CP
+    # ConfigMap's DBPort, which on a verify-full CP is the TCPS listener.
+    # Runner exit codes on Oracle (read `kubectl logs` of the Job pod or of the
+    # check-sql-schema-version initContainer -- the pod STATUS looks the same):
+    #   3  engine mismatch: DBType in provider-cp-database-config vs
+    #      global.tibco.mcpHub.db.type (db-setup Job, initContainer).
+    #   4  TLS-mode mismatch: DBSSLMode in provider-cp-database-config vs this value
+    #      (all three runners). Enforced only when DBSSLMode is disable or
+    #      verify-full: skipped when empty or unset, warned and skipped otherwise.
+    #   3/4 are deterministic, yet the db-setup hook Job is still retried up to
+    #   backoffLimit+1 times before helm reports the failure; the initContainer
+    #   CrashLoops.
     db_ssl_mode: "disable"
 
 # Sub charts
@@ -110,12 +268,14 @@ mcp-hub-recipes:
   enabled: true
   mcpGateway:
     image:
-      # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the gateway image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-      # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-      # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-      # it names the same image under both tags (re-resolved in the registry).
-      tag: "1.22.4"
-      digest: "sha256:e995b0a8ce9a2cbb77d2674f44360a2bc7a34393b1e28d146ccd52e75bf23294"   # PCP-23089: set by release-alpha alongside tag; empty = tag-only
+      tag: "1.23.0"
+      digest: "sha256:50c8f565204b20fd27141f63f657dafb9d585ff0ec2f43ef4b74c39bc834296e"   # PCP-23089: written by release-alpha with the tag, from the same build; main carries the cut's recorded digest (rule 81); empty would render tag-only
+      # PCP-28208: each sidecar image's OWN digest, mirrored from the recipe's values (a parent value
+      # outranks the subchart's, so the recipe alone would leave this view half-pinned). Written by
+      # release-alpha with the tag; all four or none (dev/check-mcp-version-sync.sh CHECK 7).
+      discoveryDigest: "sha256:c3afaa8d8b6edab4302538670d60dd04d8ce279c2e0299e59395118cb97aea5d"
+      proxyDigest: "sha256:64cb593357410d65eb30fa45f974ca30c95e4462e78370eaaf8a3002d4eb3140"
+      dialHomeDigest: "sha256:a0bb0bfbce00339382a97f08265885c4b239d044a92c11839635383ef7b50068"
     resources:
       requests:
         cpu: 500m
@@ -146,8 +306,13 @@ mcp-hub-webserver:
 # Two scopes that must agree and are kept in sync by hand are a defect waiting for
 # whoever edits one of them, so the relation is ASSERTED rather than trusted:
 # dev/mcp-hub-render-tests/platform-gateway-assert.sh compares the two.
-# Read that file for WHY each flag is what it is — in particular why the standalone
-# profile's auth posture is deliberately NOT copied here.
+# Read that file for WHY each flag is what it is — in particular why the auth posture is
+# inherited from the closed lite defaults rather than re-stated here. With haproxy.enabled=false
+# this gateway has no CP->DP route, so the gateway chart publishes no cp-internal port and
+# switches that listener off (PCP-25915). tibcoProxy.trustCPNetwork is no longer set here:
+# trust mode was removed in 1.23 (PCP-26261/PCP-28208) and cp-internal always verifies Control
+# Plane tokens. A leftover value (an upgrade with --reuse-values) is ignored; this chart's NOTES
+# prints one line when it sees one.
 # ---------------------------------------------------------------------------
 tp-mcp-gateway:
   lite:
@@ -160,7 +325,6 @@ tp-mcp-gateway:
     enabled: false
   tibcoProxy:
     enabled: true
-    trustCPNetwork: true
   dialHome:
     enabled: true
     hub:
@@ -201,3 +365,31 @@ tp-mcp-gateway:
         # failed", which is also what three unrelated faults look like.
         name: "mcp-hub-platform-gateway-bootstrap"
         key: "token"
+        # PCP-27132: blank (the default) → templates/platform-gateway-secret.yaml generates this
+        # Secret on the first install and reuses it on every upgrade, which needs a render that can
+        # see the cluster (helm install, helm upgrade, --dry-run=server). A render that cannot
+        # (helm template, a client-side --dry-run, a GitOps tool that renders with helm template)
+        # FAILS while this is blank: it cannot read the installed token, and a token generated
+        # there would replace it when the output is applied.
+        # For such a render, create the Secret yourself and name it here. It must be the Secret
+        # named by `name` above (mcp-hub-webserver.backend.platformGateway.bootstrapSecret.name
+        # must agree), holding the token under the data key `key` above ("token" by default).
+        # The token is `platform.` followed by a random secret (the chart generates 40 letters and
+        # digits); for an installed Control Plane, copy the current one. Set, the chart renders
+        # no Secret for the token. This chart has always kept that Secret on uninstall and upgrade
+        # (helm.sh/resource-policy: keep), so Helm leaves the one it generated in place when you
+        # name it here; a GitOps tool that prunes what the render no longer contains may delete it,
+        # so with such a tool create yours under another name and set `name` (and the Hub's) to it.
+        # The Hub reads the token when it starts; a render that cannot see the cluster cannot roll
+        # the Hub when your Secret changes, so restart it yourself after changing the token.
+        # The same render also needs every value the gateway generates for its own Secret
+        # (<release>-mcp-gateway-secret: JWT_SECRET_KEY, AUTH_ENCRYPTION_SECRET,
+        # PLATFORM_ADMIN_PASSWORD, BASIC_AUTH_PASSWORD, DEFAULT_USER_PASSWORD, all empty by
+        # default): it refuses otherwise, naming the ones missing (a key removed from the map
+        # counts as missing). Supply them under tp-mcp-gateway.lite.secret.*, for an installed
+        # Control Plane its current ones (PCP-27135 replaces this with a Secret reference).
+        # In the gateway's full mode (tp-mcp-gateway.mcp-stack.enabled anything but the boolean
+        # false: Helm installs that sub-chart for a blank value or 0 too) such a render is refused
+        # whatever is supplied: this chart does not yet check the values that mode generates.
+        # A server-side render (for example `helm install --dry-run=server` or `helm template --dry-run=server`) checks the cluster and namespace it runs against. Apply its output only to that same cluster and namespace. For any render-then-apply flow (GitOps, CI templating, applying to another cluster), set `tp-mcp-gateway.dialHome.hub.bootstrapTokenSecret.existingSecret`.
+        existingSecret: ""

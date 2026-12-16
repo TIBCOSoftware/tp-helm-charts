@@ -44,9 +44,12 @@ type: application
 # zero, so a carry-across was never on the table there.)
 # Not independently tag-published - the git-refs API returns ZERO refs matching
 # `mcp-hub-recipes-`, and there is no gh-pages index entry - so skip_existing does not constrain
-# this number. appVersion below does NOT move: it is already "1.22.0", and CHECK 1c binds it to
-# the gateway chart version's x.y.z core, which this commit does not touch.
-version: 1.22.0
+# this number. (At PCP-25657) appVersion below did NOT move: it was already "1.22.0", and CHECK
+# 1c binds it to the gateway chart version's x.y.z core, which that commit did not touch.
+# PCP-26598: 1.22.0 -> 1.23.0, the 1.23 LINE-OPEN. This time it moves together with appVersion,
+# so the gap PCP-25657 had to close does not reopen. The parent's "mcp-hub-recipes" range moves
+# "1.22.*" -> "1.23.*" in this same commit, as above. Bare 1.23.0, for the same Helm reason.
+version: 1.23.0
 # appVersion below (NOT the `version:` line directly above) is NOT inert metadata. The parent
 # chart says appVersion is metadata only — that is true of the PARENT's own appVersion and false
 # here: this subchart's appVersion renders into THREE places.
@@ -90,23 +93,26 @@ version: 1.22.0
 #       version to sit on until they are upgraded. They keep showing 1.21.0 until then: the
 #       column is written at provision/upgrade time and never read back from the cluster.
 #   (c) values.yaml capabilities.mcpgateway.releaseDate moves with it (it describes this version).
+#
+# PCP-26598: 1.22.0 -> 1.23.0, with the gateway chart's move onto the 1.23 line. The release lane
+# had already published 1.23.0-alpha.1 and .2 still advertising "1.22.0", and CHECK 1c is RED on
+# both tags. Decisions taken explicitly (pm, 2026-10-20):
+#   (a) minCPVersion / minVersionRequiredForUpgrade stay "1.20.0", the 1.22 value. Nothing on the
+#       1.23 line provably needs a newer CP.
+#       Chart side: `git diff origin/releases/1.22 origin/main -- charts/tp-mcp-gateway
+#       charts/tibco-cp-mcp-hub/charts/mcp-hub-recipes` is EMPTY (main 4861d43f88, releases/1.22
+#       900a119c32). The same diff against the PUBLISHED tag tp-mcp-gateway-1.22.0-alpha.37
+#       (= tibco-cp-mcp-hub-1.22.0-alpha.105, the 1.22 CCRB pin) is also empty. So the recipe, its
+#       capabilityResourceDependencies and the gateway chart are byte-identical to the 1.22 artifact.
+#       Image side: tp-mcp-gateway 000f704 (the 1.22 pin) -> 7f9a716 (main) adds no CP API call,
+#       header, claim or resource type. The PR body carries the evidence.
+#   (b) the 1.22.0 catalog directory is NOT retired, because it is still referenced: existing 1.22.0
+#       instances record VERSION=1.22.0 and are upgradable under minVersionRequiredForUpgrade, and no
+#       capability chart in this repo retires a version (SPACE_SEPARATED_UNSUPPORTED_RECIPE_VERSIONS
+#       is "" in every one). The retirement decision for 1.20.0/1.21.0/1.22.0 is keyed as PCP-26610.
+#   (c) values.yaml capabilities.mcpgateway.releaseDate -> "2026/12/10".
 # dev/check-mcp-version-sync.sh CHECK 1c keeps this equal to the gateway chart version's x.y.z core.
-# 1.22.0 IMAGE SPRINT (PCP-24326): 1.22.0 -> 1.22.1 with the gateway chart (CHECK 1c). The capabilityVersion the CP stores
-# is now 1.22.1. The 1.22.0 catalog directory is NOT retired (decision (b) above), so existing 1.22.0 instances are
-# offered the upgrade and keep a valid version to sit on until they take it. minCPVersion and
-# minVersionRequiredForUpgrade stay "1.20.0" (decision (a)); capabilities.mcpgateway.releaseDate stays, because the
-# release is still 1.22.0 and only the images and the chart are respun.
-# 1.22.2 SPIN (PCP-24326): 1.22.1 -> 1.22.2 with the gateway chart (CHECK 1c). The capabilityVersion the CP stores is now
-# 1.22.2; 1.22.1 was never handed off, so no instance sits on it. The 1.22.0 catalog directory is NOT retired (decision (b)
-# above): existing 1.22.0 instances are offered the upgrade. minCPVersion and minVersionRequiredForUpgrade stay "1.20.0"
-# (decision (a)); capabilities.mcpgateway.releaseDate stays, because the release is still 1.22.0 and only the images and the
-# chart are respun.
-# 1.22.3 BASE SYNC (PCP-25657): 1.22.2 -> 1.22.3 with the gateway chart (CHECK 1c). The capabilityVersion the CP stores is now
-# 1.22.3 over 1.22.2 IMAGES: this is a chart-only patch (common-fluentbit 5.1.5), so no first-party image was rebuilt. Decided,
-# not accidental -- see the 1.22.3 entry in charts/tp-mcp-gateway/Chart.yaml. The 1.22.0 and 1.22.2 catalog directories are NOT
-# retired (decision (b) above); minCPVersion and minVersionRequiredForUpgrade stay "1.20.0" (decision (a)).
-# 1.22 RESPIN candidate 1 (PCP-27433): 1.22.3 -> 1.22.4 with the gateway chart 1.22.4-alpha.1 (CHECK 1c): the capabilityVersion the CP stores.
-appVersion: "1.22.4"
+appVersion: "1.23.0"
 keywords:
   - tibco-platform
   - control-plane

@@ -20,15 +20,13 @@ data:
       HTTP_Server       On
       HTTP_Listen       0.0.0.0
       HTTP_Port         2020
-      # PCP-23334: REQUIRED, and not cosmetic. The sidecar's livenessProbe hits
-      # /api/v1/health (deployment.yaml), and Fluent Bit only serves that endpoint when
-      # Health_Check is On -- HTTP_Server alone gives you /api/v1/uptime and /api/v1/metrics
-      # but NOT /api/v1/health. Without this the probe 404s, the kubelet SIGTERMs a
-      # perfectly healthy sidecar ~35s after a clean start, and the pod CrashLoopBackOffs
-      # while the app container stays green. Observed live on common-fluentbit:5.1.0;
-      # 4.2.3 happened to tolerate the omission, so the bump exposed a latent defect rather
-      # than causing one. tibco-cp-flogo / -bw / -ai-agent all set this. If you ever remove
-      # it, repoint the probe to /api/v1/uptime in the same change.
+      # PCP-23334 added this so the sidecar's livenessProbe, then on /api/v1/health, would
+      # not 404 (Fluent Bit only serves /api/v1/health when Health_Check is On).
+      # PCP-27872 moved the probe to /api/v1/uptime (values.yaml): /api/v1/health also goes
+      # unhealthy when the otel-services OUTPUT keeps failing, so a collector outage
+      # restarted the sidecar in a loop. The probe no longer depends on this setting; it
+      # stays On, as in tibco-cp-flogo / -bw / -ai-agent, and is harmless. Do NOT point
+      # the probe back at /api/v1/health.
       Health_Check      On
 
     @INCLUDE input.conf

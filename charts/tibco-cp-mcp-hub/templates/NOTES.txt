@@ -6,3 +6,21 @@ TIBCO CP base for MCP Hub Capability
 
 Requirements:
 TIBCO Control Plane Base chart version 1.15.0 or higher
+{{- /* PCP-28208 (design PCP-26261 D5): trust mode was retired from the gateway. Helm prints only the top-level
+       chart's NOTES, so the gateway chart's own leftover line never reaches an install of THIS chart; a leftover
+       true for the platform gateway (this chart's tp-mcp-gateway block, replayed by --reuse-values from a release
+       that set it) is named here instead. The key is ignored either way: one line, never a render failure.
+       toString/lower also catch a string "true". dev/mcp-hub-render-tests/platform-gateway-assert.sh section U. */}}
+{{- $pgw := index .Values "tp-mcp-gateway" | default dict }}
+{{- /* The FIRST key holding a leftover true is named (review: the line must point the operator at the key that is
+       actually set); the line prints once however many are set. */}}
+{{- $trustLeft := "" }}
+{{- range $kv := list (list "tp-mcp-gateway.tibcoProxy.trustCPNetwork" (dig "tibcoProxy" "trustCPNetwork" false $pgw))
+                      (list "tp-mcp-gateway.global.tpMcpGateway.tibcoProxy.trustCPNetwork" (dig "global" "tpMcpGateway" "tibcoProxy" "trustCPNetwork" false $pgw))
+                      (list "global.tpMcpGateway.tibcoProxy.trustCPNetwork" (dig "tpMcpGateway" "tibcoProxy" "trustCPNetwork" false ($.Values.global | default dict))) }}
+{{- if and (not $trustLeft) (eq (lower (toString (index $kv 1))) "true") }}{{- $trustLeft = index $kv 0 }}{{- end }}
+{{- end }}
+{{- if $trustLeft }}
+
+{{ $trustLeft }} is ignored since 1.23.0: trust mode was removed from the platform gateway. No action needed; it disappears on an upgrade without --reuse-values.
+{{- end }}
