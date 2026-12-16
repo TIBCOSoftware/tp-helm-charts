@@ -15,9 +15,12 @@ Table of Contents
     * [Using AWS CLI](#using-aws-cli)
       * [Create Amazon EFS](#create-amazon-efs)
       * [Create Amazon RDS instance](#create-amazon-rds-instance)
+      * [Create Amazon RDS for Oracle instance [OPTIONAL]](#create-amazon-rds-for-oracle-instance-optional)
+        * [Prepare the Oracle database for TIBCO Control Plane](#prepare-the-oracle-database-for-tibco-control-plane)
     * [Using Crossplane claims](#using-crossplane-claims)
       * [Pre-requisites to create namespace and service account](#pre-requisites-to-create-namespace-and-service-account)
       * [Install Crossplane claims](#install-crossplane-claims)
+      * [Install Crossplane claims for RDS Oracle instance [OPTIONAL]](#install-crossplane-claims-for-rds-oracle-instance-optional)
     * [Verifying AWS Resources creation](#verifying-aws-resources-creation)
     * [Create Storage Class](#create-storage-class)
 * [TIBCO® Control Plane Deployment](#tibco-control-plane-deployment)
@@ -30,6 +33,11 @@ Table of Contents
     * [Generate and Create session-keys Secret (Required)](#generate-and-create-session-keys-secret-required)
     * [Generate and Create cporch-encryption-secret (Required)](#generate-and-create-cporch-encryption-secret-required)
   * [tibco-cp-base Chart values](#tibco-cp-base-chart-values)
+  * [tibco-cp-base Chart values for Oracle [OPTIONAL]](#tibco-cp-base-chart-values-for-oracle-optional)
+    * [Provide the Oracle JDBC driver](#provide-the-oracle-jdbc-driver)
+    * [Create the Oracle database Secrets](#create-the-oracle-database-secrets)
+    * [Oracle values](#oracle-values)
+    * [Expected limitations on Oracle (preview)](#expected-limitations-on-oracle-preview)
   * [Next Steps](#Next-steps)
 * [Clean-up](#clean-up)
 <!-- TOC -->
@@ -84,6 +92,19 @@ export TP_RDS_MASTER_PASSWORD="TP_DBAdminPassword" # replace with desired master
 export TP_RDS_INSTANCE_CLASS="db.t3.medium" # replace with desired db instance class
 export TP_RDS_PORT="5432" # replace with desired db port
 
+## OPTIONAL: Amazon RDS for Oracle specific details (used only by create-rds.sh with TP_RDS_ENGINE=oracle)
+## Uncomment and adjust only the values you want to override; the defaults are shown
+# export TP_RDS_ORACLE_EDITION="se2" # se2 (Standard Edition 2, License Included) or ee (Enterprise Edition, Bring Your Own License)
+# export TP_RDS_ORACLE_LICENSE_MODEL="" # derived from the edition when empty (license-included or bring-your-own-license)
+# export TP_RDS_ORACLE_ENGINE_VERSION="" # newest 19c release update offered in the region when empty
+# export TP_RDS_ORACLE_INSTANCE_CLASS="db.m5.large" # replace with desired db instance class
+# export TP_RDS_ORACLE_DB_NAME="TPCP" # PDB name; this is the service name the Control Plane connects to
+# export TP_RDS_ORACLE_USERNAME="tpadmin" # master username: letters and digits, starting with a letter
+# export TP_RDS_ORACLE_MASTER_PASSWORD="" # leave unset to generate one; it is printed once by the script
+# export TP_RDS_ORACLE_ALLOCATED_STORAGE="20" # allocated storage in GiB
+# export TP_RDS_ORACLE_SSL="false" # set to true to add the SSL option (TCPS listener on port 2484)
+# export TP_RDS_ORACLE_INSTANCE_ID="${TP_CLUSTER_NAME}-oracle-db" # RDS db instance identifier, also used by the clean-up; with TLS at most 32 minus the region length (23 in us-west-2)
+
 ## Required by external-dns chart
 export TP_MAIN_INGRESS_CONTROLLER=alb
 export TP_INGRESS_CONTROLLER=traefik # This value can be same as TP_MAIN_INGRESS_CONTROLLER, traefik if you're using traefik
@@ -94,6 +115,10 @@ export TP_LOGSERVER_INDEX="" # logserver index to push the logs to
 export TP_LOGSERVER_USERNAME="" # logserver username
 export TP_LOGSERVER_PASSWORD="" # logserver password
 ```
+
+> [!NOTE]
+> The audit history of the Control Plane is stored in ElasticSearch by default. To store it in a self-managed
+> Quickwit instead, see [Quickwit as the TIBCO Control Plane audit-history store](../../quickwit-audit-store/README.md).
 
 ## Install External DNS
 
@@ -131,6 +156,12 @@ EOF
 
 ### Using AWS CLI
 
+> [!IMPORTANT]
+> The AWS CLI path does not create the Control Plane namespace or its service account. Before you
+> [create the prerequisite secrets](#create-prerequisite-secrets), create both with the commands in
+> [Pre-requisites to create namespace and service account](#pre-requisites-to-create-namespace-and-service-account)
+> (namespace `${CP_INSTANCE_ID}-ns` and service account `${CP_INSTANCE_ID}-sa`); skip the crossplane claims themselves.
+
 Change the directory to [../scripts/](../scripts/) to proceed with the next steps.
 ```bash
 cd ../scripts/
@@ -157,6 +188,140 @@ export ${TP_WAIT_FOR_RESOURCE_AVAILABLE}="false" # set to true to wait for resou
 > [!IMPORTANT]
 > Please note that the RDS db instance created above does not enforce SSL, by default. It has to be manually configured.
 > To enforce SSL while to connecting to the instance, please follow the steps mentioned under [Requiring an SSL connection to a PostgreSQL DB instance](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.SSL.html#PostgreSQL.Concepts.General.SSL.Requiring)
+
+#### Create Amazon RDS for Oracle instance [OPTIONAL]
+
+Follow this section only if you want the TIBCO Control Plane platform schemas on Oracle. Oracle support is a preview:
+it provisions the database and schemas (preview), and some Control Plane services are not expected to reach `Ready` on
+Oracle yet. Please read [Expected limitations on Oracle (preview)](#expected-limitations-on-oracle-preview) before you
+start.
+
+> [!IMPORTANT]
+> With the [Oracle values](#oracle-values), every database setting of tibco-cp-base points at Oracle; no tibco-cp-base
+> component can be pointed at the PostgreSQL instance. Other Control Plane charts behave differently:
+> * tibco-cp-ai-agent uses its own database configuration (`provider-cp-ai-agent-database-config`) and can still use
+>   the PostgreSQL instance.
+> * tibco-cp-hawk reads the database configuration of tibco-cp-base (`provider-cp-database-config`) by default, so on
+>   an Oracle Control Plane it is pointed at Oracle, which it does not support.
+> * tibco-cp-mcp-hub in Control Plane mode also reads that configuration, so it must use its Oracle support
+>   (`global.tibco.mcpHub.db.type: oracle`) and cannot use the PostgreSQL instance.
+>
+> Please create the PostgreSQL instance with the previous step first if you install charts that need it.
+
+The same [RDS creation script](../scripts/create-rds.sh) creates the Oracle instance when `TP_RDS_ENGINE=oracle` is set.
+It reads only the `TP_RDS_ORACLE_*` variables (see [Export required variables](#export-required-variables)), so the
+PostgreSQL settings such as `TP_RDS_PORT` and `TP_RDS_MASTER_PASSWORD` are not used. All resources it creates carry an
+`-oracle-` name: the instance `${TP_CLUSTER_NAME}-oracle-db` (unless `TP_RDS_ORACLE_INSTANCE_ID` names it), the subnet
+group `${TP_CLUSTER_NAME}-oracle-subnet-group`, the security group `${TP_CLUSTER_NAME}-oracle-rds-sg` and, with SSL, the
+option group `${TP_CLUSTER_NAME}-oracle-options`.
+
+```bash
+# private availability is recommended for Oracle; the security group allows only the VPC CIDR in either case
+TP_RDS_ENGINE=oracle TP_RDS_AVAILABILITY=private TP_WAIT_FOR_RESOURCE_AVAILABLE=true ./create-rds.sh
+```
+
+The script validates the inputs, resolves the newest Oracle 19c release update offered in your region (unless
+`TP_RDS_ORACLE_ENGINE_VERSION` is set; Spatial Patch Bundle versions are skipped) and checks that the instance class can
+be ordered for that version and licence model, all before it creates anything. Creating an Oracle instance usually takes
+longer than a PostgreSQL one; with `TP_WAIT_FOR_RESOURCE_AVAILABLE=true` the script waits for it and then prints the
+host, port, service name, master user and a values snippet for tibco-cp-base.
+
+About the master password:
+* `TP_RDS_ORACLE_MASTER_PASSWORD` must be 8-30 printable ASCII characters without `/`, `"`, `@`, `&`, `'`, `\`,
+  `` ` `` or spaces, and must not start with `-`. Like the PostgreSQL password, it is passed to the AWS CLI on the
+  command line.
+* If you do not set it, the script generates one when it creates the instance and prints it once, right after the
+  create request is accepted (before the wait, so a failed or interrupted wait does not lose it). Store it securely and
+  do not commit it.
+
+Running the script again is safe: existing resources are reused and only what is missing is added. If the instance
+already exists:
+* It is used as it is. The script does not resolve the engine version or check the instance class again, and it takes
+  the database name, master user and engine from the instance; if `TP_RDS_ORACLE_DB_NAME`, `TP_RDS_ORACLE_USERNAME` or
+  `TP_RDS_ORACLE_EDITION` is set to something else, it prints a warning and uses the instance's values. Use the
+  service name and master user the script prints.
+* No password is generated or printed and the master password is unchanged. Use the one printed at creation, or reset
+  it with
+  `aws rds modify-db-instance --db-instance-identifier ${TP_RDS_ORACLE_INSTANCE_ID:-${TP_CLUSTER_NAME}-oracle-db} --master-user-password=REPLACE_WITH_NEW_PASSWORD --apply-immediately --region ${TP_CLUSTER_REGION}`.
+* If it is stopped or stopping, the script stops at once and prints the `aws rds start-db-instance` command; start the
+  instance, wait until it is available and run the script again. Other states from which the instance does not become
+  available on its own (for example `deleting` or `storage-full`) also stop the run.
+
+If the script fails after it has created something, it prints the clean-up command for the Oracle resources; see
+[Clean-up](#clean-up). It does not print that command when the instance existed before the run, because the clean-up
+deletes the instance and its data; it leaves such an instance untouched.
+
+What the script creates, by default:
+* **Edition and licence:** Oracle Standard Edition 2 with the License Included model (`TP_RDS_ORACLE_EDITION=se2`): the
+  Oracle licence is part of the hourly RDS price, so no licence of your own is needed. Set `TP_RDS_ORACLE_EDITION=ee` for
+  Enterprise Edition, which Amazon RDS offers only as Bring Your Own License: you must hold the Oracle licences for it.
+  `TP_RDS_ORACLE_LICENSE_MODEL` overrides the licence model derived from the edition.
+* **Architecture:** a single-tenant container database (engine `oracle-se2-cdb` or `oracle-ee-cdb`). The PDB named by
+  `TP_RDS_ORACLE_DB_NAME` (default `TPCP`) is the service the Control Plane connects to; do not point the Control Plane
+  at the container database itself.
+* **Character set:** `AL32UTF8`, set explicitly at creation (it cannot be changed afterwards).
+* **Storage:** gp3, encrypted at rest with the default RDS KMS key.
+* **TLS:** off by default; the database listens on port 1521 with plain TCP.
+
+> [!NOTE]
+> In the single-tenant container database the script creates, `TP_RDS_ORACLE_DB_NAME` names the PDB, and the PDB name is
+> the service the Control Plane connects to. To check it, connect with `sqlplus` to the PDB,
+> `//${TP_RDS_ORACLE_HOST}:1521/${TP_RDS_ORACLE_DB_NAME:-TPCP}`, as shown in
+> [Verifying AWS Resources creation](#verifying-aws-resources-creation), and list the PDBs and services:
+> ```sql
+> SELECT name FROM v$pdbs;
+> SELECT name FROM v$services;
+> ```
+> Set `db_name` in the [Oracle values](#oracle-values) to the service actually listed for the PDB.
+
+> [!NOTE]
+> To use TLS, set `TP_RDS_ORACLE_SSL=true`. The script then creates the option group `${TP_CLUSTER_NAME}-oracle-options`
+> with the `SSL` option (TCPS listener on port 2484, TLS 1.2) and opens port 2484 in the security group. On the Control
+> Plane use `db_port: "2484"` and `db_ssl_mode: verify-full` (on Oracle only `disable` and `verify-full` are accepted),
+> and create the Secret holding the RDS CA bundle once the Control Plane namespace exists, as described in
+> [Create the Oracle database Secrets](#create-the-oracle-database-secrets).
+> Port 1521 (plain TCP) stays open to the VPC CIDR as well, for administration such as `sqlplus`.
+> Typical errors: `ORA-28864` (TCPS sent to the plain TCP port) and `ORA-29024` (the CA is not trusted).
+
+> [!IMPORTANT]
+> TLS with `db_ssl_mode: verify-full` works when the endpoint host name of the instance is at most 64 characters long.
+> RDS issues the server certificate for the endpoint, and a certificate common name holds at most 64 characters. The
+> endpoint is `<TP_RDS_ORACLE_INSTANCE_ID>.<12-character id>.<region>.rds.amazonaws.com`, so for TLS the instance
+> identifier may be at most 32 characters minus the length of the region name: for example 23 characters in
+> `us-west-2`. The default identifier `${TP_CLUSTER_NAME}-oracle-db` is often longer; set a shorter
+> `TP_RDS_ORACLE_INSTANCE_ID` in that case. With `TP_RDS_ORACLE_SSL=true` the script checks this before it creates
+> anything; for an existing instance with a longer endpoint it stops and prints the `aws rds modify-db-instance` command
+> that renames the instance (RDS then issues the certificate for the new endpoint). With a longer endpoint the Java
+> services of the Control Plane would still connect, but the server certificate check of the Oracle client in the
+> schema-management Job fails with `ORA-29002` (`ORA-29003` with an explicit server certificate DN).
+
+##### Prepare the Oracle database for TIBCO Control Plane
+
+The schema-management Job of tibco-cp-base creates one service alias per Control Plane service
+(`oracle_service_alias_mode: "manage"`, the default), and creates one schema user per service. On Amazon RDS for
+Oracle the master user can do both without extra grants, although it does not hold `ALTER SYSTEM`, so no preparation
+is needed beyond creating the instance.
+
+If the Job fails with `ORA-01031` while it creates or starts a service alias (for example because the master user's
+privileges were changed), grant the objects the alias step uses with the `rdsadmin` package, connected to the PDB as
+the master user (see [Verifying AWS Resources creation](#verifying-aws-resources-creation) for a way to run `sqlplus`
+from the cluster), and run the Job again:
+
+```sql
+-- replace TPADMIN with your master username, in upper case
+BEGIN
+  rdsadmin.rdsadmin_util.grant_sys_object('DBMS_SERVICE', 'TPADMIN', 'EXECUTE');
+  rdsadmin.rdsadmin_util.grant_sys_object('ALL_SERVICES', 'TPADMIN', 'SELECT');
+  rdsadmin.rdsadmin_util.grant_sys_object('V_$ACTIVE_SERVICES', 'TPADMIN', 'SELECT');
+END;
+/
+```
+
+> [!NOTE]
+> The `verify` and `off` alias modes, described in
+> [Oracle service aliases](../../../../scripts/database/README.md#oracle-service-aliases), rely on a database
+> administrator who creates and starts the aliases. On Amazon RDS no account is more privileged than the master user, so
+> keep the `manage` mode there.
 
 ### Using Crossplane claims
 
@@ -308,6 +473,128 @@ EOF
 )
 ```
 
+#### Install Crossplane claims for RDS Oracle instance [OPTIONAL]
+
+If you want to use Oracle as the database for TIBCO Control Plane, you can create an Amazon RDS for Oracle DB instance using crossplane claims.
+As part of this claim, we will create following resources:
+  1. Security group `${CP_RESOURCE_PREFIX}-oracle-sg-<composite uid>` which allows the database port (and the SSL port, when SSL is enabled) from the node CIDR of the cluster
+  2. DB subnet group
+  3. Amazon RDS for Oracle DB instance
+
+The AWS names of the DB instance and the DB subnet group are generated by crossplane from the name of the managed resource (e.g. `platform-oracle-xxxxx-xxxxx`), as for the PostgreSQL instance claim.
+The name of the security group is made unique with the uid of the crossplane composite resource, so a new security group is created for every claim.
+Refer [Verifying AWS Resources creation](#verifying-aws-resources-creation) to find the generated names.
+
+As the DB cluster parameter group of the Aurora cluster above, the DB parameter group and the option group of the RDS Oracle instance are not created by the claim.
+Create them before the claim with the commands below, and pass their names as `dbParameterGroupName` and `optionGroupName` in the claim (otherwise the AWS default groups are used, which cannot be modified and have no SSL option).
+The groups are kept when the claim is re-created, and the groups of a new major engine version can be created and configured beforehand for a major version upgrade.
+The [clean-up](#clean-up) script deletes the groups set in the claim (it reads their names from the RDS instance managed resource) after the DB instance is deleted; the AWS default groups (`default.*`) are never deleted.
+On a re-run after the claim is gone (`TP_ORACLE_CLEANUP_RERUN=true`), it deletes them by the names `${CP_RESOURCE_PREFIX}-oracle-param` and `${CP_RESOURCE_PREFIX}-oracle-option` used below; groups with other names are then not deleted by the script.
+
+> [!NOTE]
+> Please make sure the compositions for AWS resources are installed with a dp-config-aws chart version which includes the RDS Oracle instance composition.
+> Refer [Install compositions for AWS resources](../cluster-setup/README.md#install-compositions-for-aws-resources) in cluster-setup document.
+> The claim below is installed with the dp-config-aws chart version set in `TP_DP_CONFIG_AWS_CHART_VERSION`; it must be a version which contains the RDS Oracle instance composition and claim.
+> A version range such as `^1.0.0` does not match prerelease versions, so a prerelease version must be set explicitly.
+
+> [!IMPORTANT]
+> TIBCO Control Plane on Oracle needs additional database privileges for the master user (for the Oracle service aliases).
+> Please follow [Prepare the Oracle database for TIBCO Control Plane](#prepare-the-oracle-database-for-tibco-control-plane) for the RDS Oracle instance of the claim as well,
+> connecting to the `endpoint` and `service_name` of the connection secret below as its `username`.
+
+```bash
+export CP_RESOURCE_PREFIX="platform" # same value as used for the claims above
+
+# Create a custom DB parameter group for the RDS Oracle DB instance (the family must match the engine and the major version of the claim below)
+aws rds create-db-parameter-group --db-parameter-group-name "${CP_RESOURCE_PREFIX}-oracle-param" --db-parameter-group-family oracle-se2-cdb-19 --description "Custom parameter group for CP RDS Oracle instance"
+
+# Create a custom option group for the RDS Oracle DB instance (the engine and the major version must match the claim below)
+aws rds create-option-group --option-group-name "${CP_RESOURCE_PREFIX}-oracle-option" --engine-name oracle-se2-cdb --major-engine-version 19 --option-group-description "Custom option group for CP RDS Oracle instance"
+
+# [OPTIONAL] Only if SSL is enabled in the claim below (oracleInstance.ssl.enabled: true): add the SSL option to the option group, with the same port as oracleInstance.ssl.port
+# No security group is set for the option; the claim opens the SSL port in the security group of the DB instance
+# aws rds add-option-to-option-group --option-group-name "${CP_RESOURCE_PREFIX}-oracle-option" --options "OptionName=SSL,Port=2484,OptionSettings=[{Name=SQLNET.SSL_VERSION,Value=1.2}]" --apply-immediately
+
+# You can configure the parameter group and the option group according to your requirements following [the AWS documentation](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Oracle.html)
+
+# dp-config-aws chart version which contains the RDS Oracle instance composition and claim (set it explicitly for a prerelease version)
+export TP_DP_CONFIG_AWS_CHART_VERSION="<dp-config-aws chart version>"
+
+# Use the following helm command to create crossplane claim for RDS Oracle instance
+helm upgrade --install --wait --timeout 1h \
+  -n ${CP_INSTANCE_ID}-ns crossplane-claims-aws-oracle dp-config-aws \
+  --render-subchart-notes \
+  --labels layer=4 \
+  --repo "${TP_TIBCO_HELM_CHART_REPO}" --version "${TP_DP_CONFIG_AWS_CHART_VERSION}" \
+  -f <(envsubst '${CP_INSTANCE_ID}, ${CP_RESOURCE_PREFIX}, ${TP_CLUSTER_NAME}' <<'EOF'
+crossplane-components:
+  enabled: true
+  claims:
+    enabled: true
+    commonResourcePrefix: "${CP_RESOURCE_PREFIX}"
+    commonTags:
+      cluster-name: ${TP_CLUSTER_NAME}
+      owner: crossplane
+    oracleInstance:
+      create: true
+      connectionDetailsSecret: "${CP_INSTANCE_ID}-oracle-details"
+      ssl:
+        enabled: false
+        port: 2484
+      mandatoryConfigurationParameters:
+        dbInstanceClass: "db.m5.large"
+        dbName: "oracle"
+        dbParameterGroupName: "${CP_RESOURCE_PREFIX}-oracle-param"
+        optionGroupName: "${CP_RESOURCE_PREFIX}-oracle-option"
+        engine: "oracle-se2-cdb"
+        engineVersion: "19"
+        licenseModel: "license-included"
+        characterSetName: "AL32UTF8"
+        masterUsername: "oraadmin"
+        port: 1521
+        publiclyAccessible: false
+        enablePerformanceInsights: false
+        backupRetentionPeriod: 0
+        deletionProtection: false
+        skipFinalSnapshotBeforeDeletion: true
+      additionalConfigurationParameters:
+        allocatedStorage: 20
+        applyImmediately: true
+        storageEncrypted: true
+        storageType: gp3
+      resourceTags:
+        resource-name: oracle-instance
+        cost-center: control-plane
+EOF
+)
+```
+
+The connection secret `${CP_INSTANCE_ID}-oracle-details` is created in `${CP_INSTANCE_ID}-ns` namespace with following keys.
+These values are to be used as database inputs for TIBCO Control Plane, following [tibco-cp-base Chart values for Oracle](#tibco-cp-base-chart-values-for-oracle-optional)
+(use the values of this secret wherever that section uses the `TP_RDS_ORACLE_*` values of the AWS CLI instance).
+
+| Secret key     | Sample value                                                | Control Plane database input                                    |
+|:---------------|:------------------------------------------------------------|:----------------------------------------------------------------|
+| endpoint       | platform-oracle-xxxxx-xxxxx.xxxxxxxxxxxx.us-west-2.rds.amazonaws.com | `global.external.db_host`                              |
+| port           | 1521                                                        | `global.external.db_port`; the secret's port is always the database port (1521): when using TCPS, set `global.external.db_port` to `oracleInstance.ssl.port` yourself |
+| service_name   | ORACLE                                                      | `global.external.db_name` (it is the PDB name: `dbName` of the claim in upper case, as RDS reports it) |
+| username       | oraadmin                                                    | `USERNAME` of the [Oracle database Secret](#create-the-oracle-database-secrets) |
+| password       | (generated by AWS)                                          | `PASSWORD` of the [Oracle database Secret](#create-the-oracle-database-secrets) |
+| db_type        | oracle                                                      | `global.external.db_type`                                       |
+
+> [!NOTE]
+> * SSL is optional for the RDS Oracle instance. When `oracleInstance.ssl.enabled` is set to true, the claim opens the SSL port (default 2484) in the security group of the DB instance;
+>   the SSL option itself is added to the option group with the optional `aws rds add-option-to-option-group` command above, with the same port.
+>   The `port` key in the connection secret stays the database port (1521), use the SSL port to connect over SSL.
+>   The SSL option settings (e.g. `SQLNET.SSL_VERSION`, `SQLNET.CIPHER_SUITE`) are managed in the option group with the AWS CLI or console, not in the claim.
+>   Setting `oracleInstance.ssl.enabled` to false on an existing claim does not remove the SSL port rule from the security group; please delete the claim and create it again.
+>   To remove the SSL option, use `aws rds remove-option-from-option-group --option-group-name "${CP_RESOURCE_PREFIX}-oracle-option" --options SSL --apply-immediately`.
+> * Changing the `engine` or the major version in `engineVersion` of an existing instance is not supported. Please delete the claim and create it again.
+>   Character set cannot be changed after the instance is created.
+> * Only the `oracle-se2-cdb` engine (Standard Edition 2, multitenant) with the `license-included` license model is supported; the license model adds the Oracle license cost to the instance cost.
+>   The `oracle-ee`, `oracle-ee-cdb` and `oracle-se2` engines and the `bring-your-own-license` license model are not supported by the claim.
+> * Creation of the RDS Oracle instance takes significant time (around 20-40 minutes).
+
 ### Verifying AWS Resources creation
 After following the steps to create the AWS resources above, you should see the EFS, IAM Role and RDS DB cluster/instance of Aurora Postgres/PostgreSQL in the AWS console.
 
@@ -323,6 +610,46 @@ kubectl get serviceaccount -n ${CP_INSTANCE_ID}-ns
 
 # Details for postgreSQL instance connection
 kubectl get secret -n ${CP_INSTANCE_ID}-ns ${CP_INSTANCE_ID}-aurora-details -o yaml
+```
+
+If you have created the [Amazon RDS for Oracle instance](#create-amazon-rds-for-oracle-instance-optional), verify it and
+note its endpoint. The security group allows only the VPC CIDR, so test the connection from inside the cluster, with a
+throwaway Oracle Instant Client pod (`sqlplus` prompts for the master password):
+```bash
+aws rds describe-db-instances --db-instance-identifier ${TP_RDS_ORACLE_INSTANCE_ID:-${TP_CLUSTER_NAME}-oracle-db} \
+  --query 'DBInstances[0].[DBInstanceStatus,Engine,EngineVersion,LicenseModel,CharacterSetName,Endpoint.Address,Endpoint.Port]' --output text
+
+## take the endpoint, service (PDB) name and master user from the instance itself, so the commands below match it
+## even if the TP_RDS_ORACLE_* variables in this shell differ from the values the instance was created with
+export TP_RDS_ORACLE_HOST=$(aws rds describe-db-instances --db-instance-identifier ${TP_RDS_ORACLE_INSTANCE_ID:-${TP_CLUSTER_NAME}-oracle-db} --query 'DBInstances[0].Endpoint.Address' --output text)
+export TP_RDS_ORACLE_DB_NAME=$(aws rds describe-db-instances --db-instance-identifier ${TP_RDS_ORACLE_INSTANCE_ID:-${TP_CLUSTER_NAME}-oracle-db} --query 'DBInstances[0].DBName' --output text)
+export TP_RDS_ORACLE_USERNAME=$(aws rds describe-db-instances --db-instance-identifier ${TP_RDS_ORACLE_INSTANCE_ID:-${TP_CLUSTER_NAME}-oracle-db} --query 'DBInstances[0].MasterUsername' --output text)
+
+kubectl run oracle-client -n default --rm -it --restart=Never \
+  --image=ghcr.io/oracle/oraclelinux9-instantclient:23 -- \
+  sqlplus "${TP_RDS_ORACLE_USERNAME:-tpadmin}@//${TP_RDS_ORACLE_HOST}:1521/${TP_RDS_ORACLE_DB_NAME:-TPCP}"
+```
+
+If you have created the RDS Oracle instance using crossplane, you can verify the claim, the composed resources and the connection secret with below `kubectl` commands
+```bash
+kubectl get -n ${CP_INSTANCE_ID}-ns tibcooracleinstance
+
+# Composed resources (security group, DB subnet group and RDS instance) of the claim
+# EXTERNAL-NAME is the AWS name of the resource (for the security group, the AWS security group id)
+kubectl get securitygroup.ec2.aws.crossplane.io,dbsubnetgroup.database.aws.crossplane.io,rdsinstance.database.aws.crossplane.io \
+  -l crossplane.io/claim-name=${CP_RESOURCE_PREFIX}-oracle,crossplane.io/claim-namespace=${CP_INSTANCE_ID}-ns \
+  -o custom-columns='KIND:.kind,NAME:.metadata.name,EXTERNAL-NAME:.metadata.annotations.crossplane\.io/external-name,READY:.status.conditions[?(@.type=="Ready")].status'
+
+# Pre-created DB parameter group and option group used by the RDS instance (use the EXTERNAL-NAME of the RDS instance above)
+aws rds describe-db-instances --db-instance-identifier "<RDS Oracle DB instance identifier>" \
+  --query "DBInstances[0].{ParameterGroups:DBParameterGroups[].[DBParameterGroupName,ParameterApplyStatus],OptionGroups:OptionGroupMemberships[].[OptionGroupName,Status]}"
+# Options of the option group (SSL, when added)
+aws rds describe-option-groups --option-group-name "${CP_RESOURCE_PREFIX}-oracle-option" --query "OptionGroupsList[0].Options[].[OptionName,Port]" --output text
+
+# Keys of the Oracle instance connection secret (expected: endpoint, port, service_name, username, password, db_type)
+kubectl get secret -n ${CP_INSTANCE_ID}-ns ${CP_INSTANCE_ID}-oracle-details -o go-template='{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}'
+# Decoded values of the Oracle instance connection secret, except the password
+kubectl get secret -n ${CP_INSTANCE_ID}-ns ${CP_INSTANCE_ID}-oracle-details -o go-template='{{range $k, $v := .data}}{{if ne $k "password"}}{{$k}}={{$v | base64decode}}{{"\n"}}{{end}}{{end}}'
 ```
 
 ### Create Storage Class
@@ -471,6 +798,7 @@ traefik   traefik.io/ingress-controller   <none>       7h11m
 | EKS Default storage class    | gp2                                                                           | Not recommended for TIBCO Control Plane                                                                |
 | RDS DB instance resource arn (if created using script) | arn:aws:rds:\<TP_CLUSTER_REGION\>:\<AWS_ACCOUNT_ID\>:db:${TP_CLUSTER_NAME}-db   | used for TIBCO Control Plane |
 | RDS DB details (if created using crossplane) | Secret `${CP_INSTANCE_ID}-rds-details` in `${CP_INSTANCE_ID}-ns` namespace Refer [Install claims](#install-claims) section  | used for TIBCO Control Plane |
+| RDS for Oracle DB details (optional, if created using script) | host `${TP_RDS_ORACLE_INSTANCE_ID:-${TP_CLUSTER_NAME}-oracle-db}.<id>.<TP_CLUSTER_REGION>.rds.amazonaws.com`, port 1521 (2484 with SSL), service name TPCP, user tpadmin | used for TIBCO Control Plane on Oracle, printed by the script |
 | Network Policies Details for Control Plane Namespace | [Control Plane Network Policies Document](https://docs.tibco.com/pub/platform-cp/latest/doc/html/Default.htm#Installation/control-plane-network-policies.htm) |
 
 ## Export additional variables required for chart values
@@ -654,6 +982,178 @@ EOF
 )
 ```
 
+## tibco-cp-base Chart values for Oracle [OPTIONAL]
+
+Follow this section only if you have created the [Amazon RDS for Oracle instance](#create-amazon-rds-for-oracle-instance-optional).
+The values below are additional to the ones above: pass both files to the tibco-cp-base chart, this one last.
+
+> [!IMPORTANT]
+> The Oracle values require the first tibco-cp-base release with Oracle support, or later. Earlier releases do not
+> support `global.external.db_type: oracle`; please check the `values.yaml` of the chart version you deploy.
+
+### Provide the Oracle JDBC driver
+
+On Oracle, the chart needs an Oracle JDBC driver for the services that do not ship one; the chart ships no driver and the
+render fails without one. Set `global.tibco.jdbcDriver` to one of:
+* `source: pvc`: a PersistentVolumeClaim already holding the driver jars, mounted read-only. It works on any Kubernetes
+  version; multi-replica deployments need a ReadWriteMany/ReadOnlyMany claim. This is the route used below, on the EFS
+  storage class.
+* `source: image`: a Kubernetes image volume from an image carrying the jars under `/drivers/`, set with
+  `global.tibco.jdbcDriver.image.name` and `global.tibco.jdbcDriver.image.tag`. Image volumes need Kubernetes 1.33 or
+  later with the `ImageVolume` feature enabled, and a container runtime that supports them. In the Kubernetes versions
+  where the feature is beta it is off by default, and Amazon EKS does not let you turn on feature gates, so on EKS use
+  `source: pvc` unless your EKS version enables image volumes by default.
+
+```bash
+# make sure the Control Plane namespace exists (it is created in the Crossplane steps only); this is a no-op if it does
+kubectl apply -f <(envsubst '${CP_INSTANCE_ID}' <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+ name: ${CP_INSTANCE_ID}-ns
+ labels:
+  platform.tibco.com/controlplane-instance-id: ${CP_INSTANCE_ID}
+EOF
+)
+
+# create a ReadWriteMany claim on EFS for the driver jars
+kubectl apply -f <(envsubst '${CP_INSTANCE_ID}, ${TP_STORAGE_CLASS_EFS}' <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: oracle-jdbc-driver
+  namespace: ${CP_INSTANCE_ID}-ns
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: "${TP_STORAGE_CLASS_EFS}"
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+)
+
+# copy the Oracle JDBC driver jar to the root of the claim with a temporary pod
+# verify the jar against the checksum published by Oracle for that release before you use it
+curl -o ojdbc11.jar https://repo1.maven.org/maven2/com/oracle/database/jdbc/ojdbc11/23.5.0.24.07/ojdbc11-23.5.0.24.07.jar
+kubectl run oracle-jdbc-loader -n ${CP_INSTANCE_ID}-ns --restart=Never --image=busybox:1.36 \
+  --overrides='{"spec":{"containers":[{"name":"oracle-jdbc-loader","image":"busybox:1.36","command":["sleep","3600"],"volumeMounts":[{"name":"drivers","mountPath":"/drivers"}]}],"volumes":[{"name":"drivers","persistentVolumeClaim":{"claimName":"oracle-jdbc-driver"}}]}}'
+kubectl wait --for=condition=Ready pod/oracle-jdbc-loader -n ${CP_INSTANCE_ID}-ns --timeout=5m
+kubectl cp ojdbc11.jar ${CP_INSTANCE_ID}-ns/oracle-jdbc-loader:/drivers/ojdbc11.jar
+kubectl delete pod oracle-jdbc-loader -n ${CP_INSTANCE_ID}-ns
+```
+
+### Create the Oracle database Secrets
+
+Create these Secrets in the Control Plane namespace `${CP_INSTANCE_ID}-ns`, like the
+[prerequisite secrets](#create-prerequisite-secrets), before you install tibco-cp-base.
+
+The schema-management Job connects to the database as the master user. Store its credentials in a Secret of your own
+and point `global.external.db_secret_name` at it (see [Oracle values](#oracle-values)), so the master password is not
+written to a values file or kept in the Helm release history. The chart reads the keys `USERNAME` and `PASSWORD` from it.
+Use the master user the script printed (`tpadmin` unless you changed it). The commands below work in bash and zsh; the
+password is not echoed while you type it, and an empty password creates no Secret.
+```bash
+# enter the master password: the one set in TP_RDS_ORACLE_MASTER_PASSWORD or the one the script generated
+printf 'Oracle master password: '; stty -echo; IFS= read -r TP_RDS_ORACLE_MASTER_PASSWORD; stty echo; echo
+if [ -n "${TP_RDS_ORACLE_MASTER_PASSWORD}" ]; then
+  kubectl create secret generic oracle-db-credentials -n ${CP_INSTANCE_ID}-ns \
+    --from-literal=USERNAME="${TP_RDS_ORACLE_USERNAME:-tpadmin}" \
+    --from-literal=PASSWORD="${TP_RDS_ORACLE_MASTER_PASSWORD}"
+else
+  echo "The password is empty; the Secret was not created"
+fi
+unset TP_RDS_ORACLE_MASTER_PASSWORD
+```
+
+> [!NOTE]
+> `--from-literal` passes the password to `kubectl` on its command line, where other users of the same machine can see
+> it in the process list while the command runs. On a shared machine, write the password with `printf '%s'` (no
+> trailing newline, which would become part of the password) to a file created under `umask 077` instead, use
+> `--from-file=PASSWORD=` followed by that file, and delete the file afterwards.
+> The Secret is not managed by Helm, so it stays when the chart is uninstalled. If you reset the master password later,
+> update the Secret as well.
+
+If you created the instance with `TP_RDS_ORACLE_SSL=true` and want to use TLS (see the TLS notes in
+[Create Amazon RDS for Oracle instance](#create-amazon-rds-for-oracle-instance-optional)), also create the Secret
+holding the RDS CA bundle. Its name and
+key are the chart defaults `global.tibco.db_ssl_root_cert_secretname` (`db-ssl-root-cert`) and
+`global.tibco.db_ssl_root_cert_filename` (`db_ssl_root.cert`).
+```bash
+curl -o global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+kubectl create secret generic db-ssl-root-cert -n ${CP_INSTANCE_ID}-ns --from-file=db_ssl_root.cert=global-bundle.pem
+```
+In the schema runner containers (the schema-management Job, the clean-up Job and the `check-schema-version` init
+containers) this CA bundle is mounted over the system CA bundle. The application containers that connect to the
+database mount it at `/private/tsc/certificates` and use it only for the database connection.
+
+### Oracle values
+
+`TP_RDS_ORACLE_HOST`, `TP_RDS_ORACLE_DB_NAME` and `TP_RDS_ORACLE_USERNAME` are exported from the instance in
+[Verifying AWS Resources creation](#verifying-aws-resources-creation). The values do
+not contain the master password: `db_password` stays empty and `db_secret_name` names the Secret created in
+[Create the Oracle database Secrets](#create-the-oracle-database-secrets). Keep `db_username` and `db_password` empty;
+when both are set, the chart creates the `db_secret_name` Secret itself from them.
+
+```bash
+export TP_RDS_ORACLE_PORT="1521" # 2484 with TP_RDS_ORACLE_SSL=true
+export TP_RDS_ORACLE_SSL_MODE="disable" # verify-full with TP_RDS_ORACLE_SSL=true
+export TP_RDS_ORACLE_DB_NAME="${TP_RDS_ORACLE_DB_NAME:-TPCP}"
+
+cat > aws-tibco-cp-base-oracle-values.yaml <(envsubst '${TP_RDS_ORACLE_HOST}, ${TP_RDS_ORACLE_PORT}, ${TP_RDS_ORACLE_DB_NAME}, ${TP_RDS_ORACLE_SSL_MODE}' << 'EOF'
+global:
+  tibco:
+    jdbcDriver:
+      source: pvc
+      pvc:
+        claimName: oracle-jdbc-driver
+        subPath: ""
+    # with db_ssl_mode verify-full, the CA bundle Secret created above (chart defaults)
+    # db_ssl_root_cert_secretname: "db-ssl-root-cert"
+    # db_ssl_root_cert_filename: "db_ssl_root.cert"
+  external:
+    db_type: oracle
+    db_driver: "" # derived from db_type
+    db_host: "${TP_RDS_ORACLE_HOST}"
+    db_port: "${TP_RDS_ORACLE_PORT}"
+    db_name: "${TP_RDS_ORACLE_DB_NAME}" # the PDB / service name, required on Oracle
+    db_secret_name: "oracle-db-credentials" # the master user credentials (keys USERNAME and PASSWORD)
+    db_username: "" # read from db_secret_name
+    db_password: "" # read from db_secret_name
+    db_ssl_mode: "${TP_RDS_ORACLE_SSL_MODE}" # disable or verify-full on Oracle
+    oracle_service_alias_mode: "manage" # keep the value quoted
+tp-cp-core-finops:
+  enabled: false
+EOF
+)
+```
+
+The values snippet that create-rds.sh prints shows the same connection details; take the database credentials from the
+Secret as shown here rather than putting the password into a values file.
+
+### Expected limitations on Oracle (preview)
+
+With the values above the chart provisions the database and schemas (preview): the tp-cp-core schema-management Job
+creates and migrates the platform schemas on Oracle. It is not yet a drop-in replacement for PostgreSQL:
+* `tp-cp-o11y` and `pengine` pass their schema version check but their applications connect with a PostgreSQL-only
+  driver, so they do not reach `Ready` on Oracle. `orchestrator` and `identity-management` sit behind them and do not
+  come up either, and the services that wait for `identity-management` (for example `cp-cronjobs`, which runs
+  tscscheduler) stay in their init containers. A `helm --wait` install therefore does not converge; judge the install by
+  the schema Job and the pod states instead.
+* tscscheduler (in `cp-cronjobs`) and monitoringdb (in `tp-cp-core-finops`, disabled above) have no Oracle schema.
+  Inside tibco-cp-base they cannot be pointed at the PostgreSQL instance either.
+* tibco-cp-hawk reads the database configuration of tibco-cp-base and has no Oracle support, so it is not expected to
+  work on an Oracle Control Plane.
+* The per-service Oracle service aliases do not survive a database restart: every RDS reboot, maintenance window or
+  failover leaves them stopped, and the services then fail with `ORA-12514`. Nothing re-runs the schema-management Job
+  automatically, so re-run it after each such event to restart them. The Job is not a Helm hook and gets a new name
+  (`tp-cp-core-db-schema-management-` followed by a random suffix) on every render, so a `helm upgrade` of the
+  tibco-cp-base release with the same chart version and the same values files creates and runs it again. Check it with
+  `kubectl get jobs -n ${CP_INSTANCE_ID}-ns`; its log lists every alias it restarts.
+
+Please refer to [Oracle: What Does Not Work Yet](../../../../scripts/database/README.md#oracle-what-does-not-work-yet)
+and [Oracle service aliases](../../../../scripts/database/README.md#oracle-service-aliases) for the details.
+
 ## Next Steps
 
 Please proceed with deployment of TIBCO Control Plane on your EKS cluster as per [the steps mentioned in the document](https://docs.tibco.com/pub/platform-cp/latest/doc/html/Default.htm#Installation/deploying-control-plane-in-kubernetes.htm)
@@ -667,10 +1167,18 @@ Change the directory to [../scripts/](../scripts/) to proceed with the next step
 cd ../scripts/
 ```
 
+The clean-up script uses `TP_CLUSTER_NAME` and `TP_CLUSTER_REGION` from [Export required variables](#export-required-variables)
+and also requires `TP_CROSSPLANE_ENABLED`.
+```bash
+export TP_CROSSPLANE_ENABLED=false # set to true, if you have used crossplane claims to create AWS resources
+```
+
 Set the following variable with value false, if you want to keep the cluster and delete only the helm charts and AWS resources
 ```bash
 export TP_DELETE_CLUSTER=false # default value is "true"
 export CP_RESOURCE_PREFIX=platform # required, if you are using crossplane to create AWS resources
+# export TP_ORACLE_CLEANUP_RERUN=true # optional (default value is "false"), look up and delete the leftover RDS Oracle resources in AWS by their tags, and the pre-created option group and parameter group, when the RDS Oracle claim is no longer in the cluster
+# export TP_ORACLE_FINAL_DB_SNAPSHOT_IDENTIFIER="" # optional, final snapshot of the RDS Oracle instance, used only if the instance is deleted after crossplane is removed
 ```
 
 > [!IMPORTANT]
@@ -682,6 +1190,65 @@ For the tools charts uninstallation, EFS mount and security groups deletion and 
 > [!IMPORTANT]
 > Please make sure the resources to be deleted are in started/scaled-up state (e.g. RDS DB cluster/instance, EKS cluster nodegroups)
 
+If you have created the [Amazon RDS for Oracle instance](#create-amazon-rds-for-oracle-instance-optional), delete it
+first. This run deletes only the Oracle instance and its security group, subnet group and option/parameter groups, and
+then exits; it does not uninstall charts or delete the cluster, whatever `TP_DELETE_CLUSTER` is set to. An RDS network
+interface left in the VPC would block the VPC deletion later. If you created or renamed the instance with a
+`TP_RDS_ORACLE_INSTANCE_ID` other than the default `${TP_CLUSTER_NAME}-oracle-db`, pass the same value to this run.
 ```bash
+TP_RDS_ENGINE=oracle ./clean-up-control-plane.sh
+## or, with a non-default instance identifier:
+# TP_RDS_ENGINE=oracle TP_RDS_ORACLE_INSTANCE_ID=REPLACE_WITH_INSTANCE_ID ./clean-up-control-plane.sh
+```
+
+Then run the clean-up for everything else. `TP_RDS_ENGINE` must not be `oracle` for this run, otherwise only the Oracle
+pass runs again.
+```bash
+unset TP_RDS_ENGINE
 ./clean-up-control-plane.sh
 ```
+
+> [!NOTE]
+> If you have created the RDS Oracle instance using crossplane, the default run of the script (`TP_CROSSPLANE_ENABLED=true`, `TP_RDS_ENGINE` not `oracle`) deletes it;
+> the `TP_RDS_ENGINE=oracle` run above is only for the instance created by `create-rds.sh` and does not touch the claim. The script deletes it as follows:
+> 1. Before any chart is uninstalled, the script finds the managed resources of the RDS Oracle claim `${CP_RESOURCE_PREFIX}-oracle` by the claim label `crossplane.io/claim-name` and the composite label `crossplane.io/composite`,
+>    and reads the AWS names generated by crossplane (DB instance, DB subnet group), the security group id, and the names of the parameter group and option group set in the claim from them; these names are never built from `${CP_RESOURCE_PREFIX}`.
+>    If the lookup fails (other than the RDS Oracle resource types not being installed), or more than one RDS instance managed resource matches the claim, the script stops without uninstalling or deleting anything.
+>    If the cluster cannot be reached (e.g. it is already deleted on a re-run), the script prints a warning, looks up no claim in the cluster and continues with the rest of the clean-up (see 5. for the leftover RDS Oracle resources).
+> 2. If deletion protection is enabled for the RDS Oracle instance (desired in the claim, or still enabled on the instance in AWS), the script stops without deleting anything and prints the command to disable it, e.g.
+>    ```bash
+>    kubectl patch tibcooracleinstance.database.platform.tibco.com -n ${CP_INSTANCE_ID}-ns ${CP_RESOURCE_PREFIX}-oracle --type merge -p '{"spec":{"parameters":{"deletionProtection":false}}}'
+>    ```
+>    Re-run the script once the change is applied to the RDS Oracle instance, i.e. when the following command prints `False`
+>    (the crossplane provider does not report the deletion protection of the instance in the managed resource, so the script reads it from AWS as well; if it cannot be read, the script stops without deleting anything):
+>    ```bash
+>    aws rds describe-db-instances --db-instance-identifier "<RDS Oracle DB instance identifier>" --query 'DBInstances[0].DeletionProtection' --output text
+>    ```
+> 3. After the Control Plane charts (the charts with no `layer` label, e.g. `tibco-cp-base`) are uninstalled, since their uninstallation may still use the database,
+>    and before the charts with a `layer` label (claims, compositions, providers, crossplane) are uninstalled, the script deletes the claim and waits (maximum 60 minutes)
+>    until crossplane deletes the RDS Oracle instance, so the deletion settings of the claim
+>    (`skipFinalSnapshotBeforeDeletion`, `finalDBSnapshotIdentifier`) are honoured; the automated backups of the instance are kept. If the claim cannot be deleted, the script stops.
+> 4. After the charts are uninstalled, the script confirms the RDS Oracle instance is deleted in AWS, then deletes the pre-created option group and parameter group set in the claim
+>    by their names read in 1. (as the Aurora DB cluster parameter group `${CP_RESOURCE_PREFIX}-db-param`; the AWS default groups `default.*`, or groups not set in the claim, are never deleted), and the DB subnet group and security group which crossplane has not deleted yet
+>    (retried while they are still in use; those already deleted, or groups which were never created, are not found and skipped).
+>    When a final DB snapshot is taken (`skipFinalSnapshotBeforeDeletion` is not `true`), the snapshot keeps the option group in use; the option group is skipped, and remains until the snapshot is deleted.
+>    Likewise, when `backupRetentionPeriod` of the claim is greater than 0, the retained automated backups keep the option group in use; the option group is skipped (not retried), and remains until the automated backups are deleted
+>    (`aws rds describe-db-instance-automated-backups --db-instance-identifier "<RDS Oracle DB instance identifier>"`).
+>    Any resources which are not deleted (including a security group whose id was not found; it is named `${CP_RESOURCE_PREFIX}-oracle-sg-<composite uid>`) are listed at the end with the command to delete or look them up manually.
+> 5. When the claim no longer exists in the cluster (e.g. on a re-run, after crossplane is uninstalled, or when the cluster is already deleted), the script does not look up or delete any RDS Oracle resources in AWS by default, including the pre-created groups; it prints a hint only.
+>    Set `TP_ORACLE_CLEANUP_RERUN=true` to look up the leftover RDS Oracle resources in AWS (in the whole account and region) by their tags only.
+>    A DB instance or security group is deleted only when it is tagged with `cluster-name` equal to `${TP_CLUSTER_NAME}` (from `commonTags` of the claim)
+>    and with `tibco-platform-oracle-claim` equal to `${CP_RESOURCE_PREFIX}-oracle`; the chart adds this tag to both of them (it cannot be set in `commonTags` or `resourceTags`). Both tags must match exactly
+>    (e.g. the resources of the prefix `cp1-oracle` never match the prefix `cp1`).
+>    Resources tagged for another cluster are never deleted; resources without the `cluster-name` tag are never deleted either, but are listed at the end for manual deletion after verifying their ownership.
+>    Resources without the `tibco-platform-oracle-claim` tag are never deleted.
+>    The RDS Oracle instance is deleted keeping its automated backups, and without a final snapshot unless `TP_ORACLE_FINAL_DB_SNAPSHOT_IDENTIFIER` is set (then the final snapshot is taken, and the option group remains until the snapshot is deleted).
+>    After the DB instance is deleted (or when no tagged DB instance or security group is found), the option group `${CP_RESOURCE_PREFIX}-oracle-option` and the parameter group `${CP_RESOURCE_PREFIX}-oracle-param` are deleted by these names (recommended above; there is no managed resource left to read the names from).
+>    They are not deleted, but listed at the end for manual deletion, when a DB instance of the claim which is not owned by this installation (e.g. without the `cluster-name` tag) or more than one owned DB instance is found. Nothing is deleted when the lookup of the DB instances fails.
+>    The DB subnet group (`${CP_RESOURCE_PREFIX}-oracle-xxxxx-xxxxx`) is not tagged, so its ownership cannot be verified; it is only listed for manual deletion, also when no tagged resource is found.
+>
+> Deletion of the RDS Oracle instance takes significant time; you can confirm it is deleted when the following command returns a `DBInstanceNotFound` error,
+> using the DB instance identifier printed by the script (or the `EXTERNAL-NAME` of the RDS instance in [Verifying AWS Resources creation](#verifying-aws-resources-creation)).
+> ```bash
+> aws rds describe-db-instances --db-instance-identifier "<RDS Oracle DB instance identifier>"
+> ```

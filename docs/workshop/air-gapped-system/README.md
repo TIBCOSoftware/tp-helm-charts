@@ -124,7 +124,7 @@ export TARGET_REGISTRY_REPO="tibco-platform"           # optional
 ./sync-images.sh
 ```
 
-To sync images for a single capability only, set `CAPABILITY_NAME` to that capability's directory name under [`artifacts/`](../../../artifacts) — for example `control-plane`, `flogo`, or `mcp-gateway`:
+To sync images for a single capability only, set `CAPABILITY_NAME` to that capability's directory name under [`artifacts/`](../../../artifacts) — for example `control-plane`, `flogo`, or `mcp-hub`:
 
 ```bash
 export CAPABILITY_NAME="control-plane"
@@ -132,7 +132,7 @@ export CAPABILITY_NAME="control-plane"
 ```
 
 > [!NOTE]
-> Optional Data Plane capabilities are enumerated the same way and are easy to miss. If you deploy the **MCP Gateway**, mirror [`artifacts/mcp-gateway/mcp-gateway-<RELEASE_VERSION>-images.txt`](../../../artifacts/mcp-gateway) as well — it covers the gateway, its discovery and proxy sidecars, the optional dial-home agent and log-forwarding sidecar, and the bundled PostgreSQL/Redis/MinIO datastores. Leaving `CAPABILITY_NAME` unset syncs every capability and picks these up automatically.
+> Optional Data Plane capabilities are enumerated the same way and are easy to miss. If you deploy the **MCP Hub** or the **MCP Gateway**, mirror [`artifacts/mcp-hub/mcp-hub-<RELEASE_VERSION>-images.txt`](../../../artifacts/mcp-hub) as well — it covers the Hub, the gateway, its discovery and proxy sidecars, the optional dial-home agent and log-forwarding sidecar, and the bundled PostgreSQL/Redis/MinIO datastores. Leaving `CAPABILITY_NAME` unset syncs every capability and picks these up automatically.
 
 ## Option 2: Sync using skopeo (not validated)
 

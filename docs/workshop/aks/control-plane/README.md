@@ -94,6 +94,10 @@ export TP_LOGSERVER_USERNAME=""
 export TP_LOGSERVER_PASSWORD=""
 ```
 
+> [!NOTE]
+> The audit history of the Control Plane is stored in ElasticSearch by default. To store it in a self-managed
+> Quickwit instead, see [Quickwit as the TIBCO Control Plane audit-history store](../../quickwit-audit-store/README.md).
+
 ## Install Ingress Controller, Storage classes
 
 In this section, we will install ingress controller and storage class. We have made a helm chart called `dp-config-aks` that encapsulates the installation of ingress controller and storage class.

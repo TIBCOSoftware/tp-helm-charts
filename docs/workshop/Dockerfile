@@ -19,8 +19,8 @@ RUN apk add --no-cache \
     libc-dev \
     libffi-dev \
     openssl-dev \
-    && curl https://awscli.amazonaws.com/awscli-${AWS_CLI_VERSION:-2.27.31}.tar.gz | tar -xz \
-    && cd awscli-${AWS_CLI_VERSION:-2.27.31} \
+    && curl https://awscli.amazonaws.com/awscli-${AWS_CLI_VERSION:-2.42.3}.tar.gz | tar -xz \
+    && cd awscli-${AWS_CLI_VERSION:-2.42.3} \
     && ./configure --prefix=/opt/aws-cli/ --with-download-deps \
     && make \
     && make install
@@ -35,7 +35,7 @@ WORKDIR /azure
 RUN apk add --no-cache --update python3 py3-pip && \
     apk add --no-cache --update --virtual=build gcc musl-dev python3-dev libffi-dev openssl-dev cargo make && \
     python -m venv .venv && .venv/bin/pip install -U pip && \
-    .venv/bin/pip --no-cache-dir install azure-cli==${AZURE_CLI_VERSION:-2.88.0} && \
+    .venv/bin/pip --no-cache-dir install azure-cli==${AZURE_CLI_VERSION:-2.93.0} && \
     find / -name __pycache__ | xargs -r rm -rf
 
 #---------------------------------------------------------------------------------------------
@@ -57,20 +57,20 @@ RUN ln -s /opt/aws-cli/bin/aws /usr/local/bin/aws
 COPY --from=builder-azure /azure /azure
 RUN ln -s /usr/bin/python3 /usr/local/bin/python && ln -s /azure/.venv/bin/az /usr/local/bin/az
 
-RUN { [ -n "${KUBECTL_VERSION}" ] || KUBECTL_VERSION="1.34.3"; } && \
+RUN { [ -n "${KUBECTL_VERSION}" ] || KUBECTL_VERSION="1.37.2"; } && \
     echo "KUBECTL_VERSION=${KUBECTL_VERSION}" && \
     curl -sLO https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/${TARGETOS}/${TARGETARCH}/kubectl && \
     chmod +x ./kubectl && mv -f ./kubectl /usr/local/bin/kubectl && \
     kubectl version --client=true
 
-RUN { [ -n "${EKSCTL_VERSION}" ] || EKSCTL_VERSION="0.210.0"; } && \
+RUN { [ -n "${EKSCTL_VERSION}" ] || EKSCTL_VERSION="0.232.0"; } && \
     echo "EKSCTL_VERSION=${EKSCTL_VERSION}" && \
     curl --silent --location "https://github.com/eksctl-io/eksctl/releases/download/v${EKSCTL_VERSION}/eksctl_$(uname -s)_${TARGETARCH}.tar.gz" | tar xz -C /tmp && \
     chmod +x /tmp/eksctl && mv /tmp/eksctl /usr/local/bin/eksctl && \
     eksctl version
 
 # OpenShift CLI
-RUN { [ -n "${OC_VERSION}" ] || OC_VERSION="4.18.17"; } && \
+RUN { [ -n "${OC_VERSION}" ] || OC_VERSION="4.18.26"; } && \
     if [ "${TARGETARCH}" == "arm64" ]; then \
         curl --silent --location "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/${OC_VERSION}/openshift-client-$(uname -s | awk '{print tolower($0)}')-${TARGETARCH}-${OC_VERSION}.tar.gz" | tar xz -C /tmp; \
     else \

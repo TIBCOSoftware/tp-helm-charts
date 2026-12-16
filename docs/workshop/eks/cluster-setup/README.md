@@ -40,13 +40,13 @@ In order to deploy TIBCO® Control Plane and/or Data Plane, you need to have a K
 
 The steps mentioned below were run on a Macbook Pro linux/amd64 platform. The following tools are installed using [brew](https://brew.sh/):
 * envsubst (0.24.1, part of homebrew gettext)
-* jq (1.8.0)
-* yq (v4.45.4)
+* jq (1.8.2)
+* yq (v4.47.2)
 * bash (5.2.37)
-* aws (aws-cli/2.27.31)
-* eksctl (0.210.0)
-* kubectl (v1.34.3)
-* helm (v3.18.0)
+* aws (aws-cli/2.42.3)
+* eksctl (0.232.0)
+* kubectl (v1.37.2)
+* helm (v3.18.4)
 
 For reference, [Dockerfile](../../Dockerfile) with [alpine 3.22](https://hub.docker.com/_/alpine) can be used to build a docker image with all the tools mentioned above, pre-installed.
 All the CLI commands in this workshop can be executed inside the container created using the docker image.
@@ -98,7 +98,7 @@ export TP_CLUSTER_REGION="${AWS_REGION}"
 export TP_VPC_CIDR="10.180.0.0/16" # vpc cidr for the cluster
 export TP_SERVICE_CIDR="172.20.0.0/16" # service IPv4 cidr for the cluster
 export TP_CLUSTER_NAME="eks-cluster-${TP_CLUSTER_REGION}" # name of the cluster to be prvisioned, used for chart deployment
-export TP_KUBERNETES_VERSION="1.33" # please refer: https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html; use 1.33 or above
+export TP_KUBERNETES_VERSION="1.37" # please refer: https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html; use 1.35 or above
 export TP_NODEGROUP_INSTANCE_TYPE="m5a.xlarge" # Instance type for the EC2 Machines, please refer https://aws.amazon.com/ec2/instance-types/ 
 export TP_NODEGROUP_INITIAL_COUNT=3 # Number of desired nodes for the EKS cluster
 export KUBECONFIG=`pwd`/${TP_CLUSTER_NAME}.yaml # kubeconfig saved as cluster name yaml
@@ -352,6 +352,7 @@ EOF
 We will create [crossplane composite resource definitions (XRDs)](https://docs.crossplane.io/v1.13/concepts/composite-resource-definitions/) and [crossplane compositions](https://docs.crossplane.io/v1.13/concepts/compositions/) for
 - EFS
 - RDS database instance
+- RDS Oracle instance (security group, DB subnet group and DB instance; the DB parameter group and option group are created before the claim, see [Control Plane README](../control-plane/README.md#install-crossplane-claims-for-rds-oracle-instance-optional))
 - Redis replication group
 - IAM role, policies and role-policy attachments
 - SES email identity
@@ -370,6 +371,10 @@ crossplane-components:
     enabled: true
 EOF
 ```
+
+> [!NOTE]
+> The RDS Oracle instance composition is available only in dp-config-aws chart versions which contain it.
+> A version range such as `^1.0.0` does not match prerelease versions; if you need the RDS Oracle instance composition from a prerelease version, set that version explicitly in `--version`.
 
 # Next Steps
 For Control Plane, follow the steps from [Control Plane README](../control-plane/README.md)
