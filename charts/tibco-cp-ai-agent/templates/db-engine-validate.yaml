@@ -1,0 +1,50 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- /*
+  Render-time guards for the database engine. Emits no manifest.
+  A separate file rather than a block in jobs.yaml because jobs.yaml is gated on
+  manageDbSchema, and these must run on every render. Everything but the allow-list is
+  Oracle-only, so a PostgreSQL install renders exactly as before. The instance-id and alias
+  rules match the Control Plane's own (tp-cp-core jobs.yaml), since the id is shared.
+*/}}
+{{- $engine := include "tibco-cp-ai-agent.db.engine" . }}
+{{- if not (has $engine (list "postgres" "oracle")) }}
+{{- fail (printf "global.external.db_type must be one of [postgres oracle], got %q." $engine) }}
+{{- end }}
+{{- if eq $engine "oracle" }}
+{{- $cpid := .Values.global.tibco.controlPlaneInstanceId | toString }}
+{{- if not $cpid }}
+{{- fail "global.tibco.controlPlaneInstanceId is empty; with global.external.db_type=oracle it must be set. The TESSA schema user is <instanceId>_aiagentuser, so an empty id would start every Oracle name with an underscore." }}
+{{- end }}
+{{- if not (regexMatch "^[A-Za-z][A-Za-z0-9]*$" $cpid) }}
+{{- fail (printf "global.tibco.controlPlaneInstanceId is %q; with global.external.db_type=oracle it must start with a letter and contain only letters and digits (the Control Plane's rule)." $cpid) }}
+{{- end }}
+{{- if gt (len $cpid) 9 }}
+{{- fail (printf "global.tibco.controlPlaneInstanceId is %d characters; with global.external.db_type=oracle it must be 9 or fewer (the Control Plane's rule)." (len $cpid)) }}
+{{- end }}
+{{- if not (.Values.global.external.db_name | toString) }}
+{{- fail "global.external.db_name is empty; with global.external.db_type=oracle it must be the PDB / service name the listener answers for (for example ORCLPDB1). The schema Job connects through it as the database administrator." }}
+{{- end }}
+{{- $aliasMode := dig "external" "oracle_service_alias_mode" "" .Values.global | toString | default "manage" }}
+{{- if not (has $aliasMode (list "manage" "verify" "off")) }}
+{{- fail (printf "global.external.oracle_service_alias_mode must be one of [manage verify off], or empty for manage; got %q. If you wrote `off` unquoted, YAML parsed it as a boolean -- quote it as \"off\"." $aliasMode) }}
+{{- end }}
+{{- /* Oracle speaks plain TCP (disable) or TCPS verified against the CA (verify-full).
+       An explicitly empty value is refused rather than read as disable, as tibco-cp-base does:
+       it must be the same value tibco-cp-base was given. */}}
+{{- $rawSslMode := dig "external" "db_ssl_mode" nil .Values.global }}
+{{- if and (kindIs "string" $rawSslMode) (eq $rawSslMode "") }}
+{{- fail "global.external.db_ssl_mode is an empty string with global.external.db_type=oracle; set it to disable or verify-full, the same value given to tibco-cp-base." }}
+{{- end }}
+{{- $sslMode := include "tibco-cp-ai-agent.db.oracleTls.mode" . }}
+{{- if not (has $sslMode (list "disable" "verify-full")) }}
+{{- fail (printf "global.external.db_ssl_mode must be disable or verify-full with global.external.db_type=oracle; got %q. Oracle connects over plain TCP (disable) or over TCPS, verifying the server certificate and host name against the CA (verify-full); the PostgreSQL modes require, verify-ca and prefer have no Oracle equivalent." $sslMode) }}
+{{- end }}
+{{- if and (eq $sslMode "verify-full") (not (dig "tibco" "db_ssl_root_cert_secretname" "" .Values.global | toString)) }}
+{{- fail "global.tibco.db_ssl_root_cert_secretname is empty; with global.external.db_type=oracle and global.external.db_ssl_mode=verify-full it must name the Secret that holds the database server's CA PEM (key global.tibco.db_ssl_root_cert_filename)." }}
+{{- end }}
+{{- end }}

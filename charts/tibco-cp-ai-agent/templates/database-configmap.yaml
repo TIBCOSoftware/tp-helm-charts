@@ -1,0 +1,37 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- if eq (include "tibco-cp-ai-agent.create.db.resources" .) "true" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-ai-agent.labels" . | nindent 4 }}
+data:
+  # DBHost is local writer host which be same master_writer_host in master region
+  DBHost: {{ .Values.global.external.db_host }}
+  DBName: {{ .Values.global.external.db_name }}
+  DBPort: {{ .Values.global.external.db_port | quote }}
+  DBSSLMode: {{ .Values.global.external.db_ssl_mode | quote }}
+  {{- /* The engine db-helper.bash routes on. Oracle only, so a PostgreSQL install
+         renders this ConfigMap exactly as before (db-helper.bash reads an absent DBType as
+         postgres). The Control Plane's provider-cp-database-config carries its own DBType. */}}
+  {{- if eq (include "tibco-cp-ai-agent.db.engine" .) "oracle" }}
+  DBType: oracle
+  {{- end }}
+  {{- if .Values.global.external.db_master_writer_host }}
+  MasterWriterHost: {{ .Values.global.external.db_master_writer_host }}
+  {{- else }}
+  MasterWriterHost: {{ .Values.global.external.db_host }}
+  {{- end }}
+  {{- if .Values.global.external.db_local_reader_host }}
+  LocalReaderHost: {{ .Values.global.external.db_local_reader_host }}
+  {{- else }}
+  LocalReaderHost: {{ .Values.global.external.db_host }}
+  {{- end }}
+{{- end }}

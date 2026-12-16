@@ -1,0 +1,138 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tibco-cp-ai-agent-ui.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-ai-agent-ui.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.replicaCount }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "tibco-cp-ai-agent-ui.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tibco-cp-ai-agent-ui.labels" . | nindent 8 }}
+        networking.platform.tibco.com/cluster-egress: enable
+        networking.platform.tibco.com/internet-egress: enable
+      {{- if or .Values.podAnnotations (include "tibco-cp-ai-agent-ui.fluentbit.enabled" .) }}
+      annotations:
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if include "tibco-cp-ai-agent-ui.fluentbit.enabled" . }}
+        checksum/fluentbit-config: {{ include (print $.Template.BasePath "/fluentbit-configmap.yaml") . | sha256sum }}
+        {{- end }}
+      {{- end }}
+    spec:
+      {{- if (include "tibco-cp-ai-agent-ui.container-registry.secret" .) }}
+      imagePullSecrets:
+        - name: {{ include "tibco-cp-ai-agent-ui.container-registry.secret" . }}
+      {{- end }}
+      serviceAccountName: {{ include "tibco-cp-ai-agent-ui.service-account-name" . }}
+      {{- if .Values.global.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: ai-agent-ui
+          {{- if .Values.global.containerSecurityContext }}
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          {{- end }}
+          image: {{ include "tibco-cp-ai-agent-ui.image.registry" .}}{{"/"}}{{ include "tibco-cp-ai-agent-ui.image.repository" .}}{{"/"}}{{ .Values.image.name }}:{{ .Values.image.tag }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              protocol: TCP
+              containerPort: 3000
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 1
+            successThreshold: 1
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 1
+            successThreshold: 1
+          {{- if .Values.global.tibco.enableResourceConstraints }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- end }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          volumeMounts:
+            - name: tmp-volume
+              mountPath: /tmp
+            # The web server writes its log to /tmp/logs/tessa-web-server-<date>.log;
+            # mounting the shared folder there is what lets fluentbit read it.
+            - name: logs-share
+              mountPath: /tmp/logs
+{{- if include "tibco-cp-ai-agent-ui.fluentbit.enabled" . }}
+        - name: fluentbit
+          image: {{ include "tibco-cp-ai-agent-ui.image.registry" . }}{{"/"}}{{ include "tibco-cp-ai-agent-ui.image.repository" . }}{{"/"}}{{ .Values.global.tibco.logging.fluentbit.image.name }}:{{ .Values.global.tibco.logging.fluentbit.image.tag }}
+          imagePullPolicy: {{ .Values.global.tibco.logging.fluentbit.image.pullPolicy }}
+          {{- if .Values.global.containerSecurityContext }}
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          {{- end }}
+          {{- if .Values.global.tibco.enableResourceConstraints }}
+          resources:
+            {{- toYaml .Values.global.tibco.logging.fluentbit.resources | nindent 12 }}
+          {{- end }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: CONTAINER_NAME
+              value: ai-agent-ui
+          volumeMounts:
+            - name: logs-share
+              mountPath: /var/log/pods
+            - name: fluentbit-config
+              mountPath: /fluent-bit/etc/
+{{- end }}
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+        - name: logs-share
+          emptyDir: {}
+{{- if include "tibco-cp-ai-agent-ui.fluentbit.enabled" . }}
+        - name: fluentbit-config
+          configMap:
+            name: {{ include "tibco-cp-ai-agent-ui.consts.appName" . }}-fluentbit-config
+{{- end }}
+      nodeSelector:
+        kubernetes.io/os: linux
