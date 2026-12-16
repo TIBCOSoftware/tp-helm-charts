@@ -49,6 +49,17 @@ tpcpidpservice:
     limits:
       cpu: "500m"
       memory: "1024Mi"
+  # Default IdP browser login lockout (PCP-13543). After maxFailedAttempts failed sign-ins the
+  # account is locked for durationMinutes; while locked even the correct password is refused.
+  # A completed password reset (forgot password) unlocks it at once.
+  # Override from tibco-cp-base: tp-cp-core.identity-provider.tpcpidpservice.loginLockout.*
+  # Where to see failed logins: every refused attempt is logged by the IdP, e.g.
+  #   kubectl logs -n <cp-namespace> deploy/tp-cp-identity-provider -c tp-cp-identity-provider | grep "Login refused"
+  # Each line has attempts, locked, client_ip, x_forwarded_for, x_real_ip and user_agent
+  # (also forwarded by fluentbit when global.tibco.logging.fluentbit.enabled is true).
+  loginLockout:
+    maxFailedAttempts: 5   # TP_CP_IDENTITY_PROVIDER_MAX_FAILED_LOGIN_ATTEMPTS, 1-10
+    durationMinutes: 10    # TP_CP_IDENTITY_PROVIDER_LOCKOUT_DURATION_MINUTES, 5-30
 fluentbit:
   resources:
     requests:

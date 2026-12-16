@@ -48,13 +48,15 @@ global:
       disableGdprPurgeHistoryJob: "true"
       disableIdmCleanUpJob: "false"
       disableIdmNotifyCertificatesExpiryJob: "true"
-      # Monitoring trigger jobs (orch-mon merge phase 2)
+      disableLicenseExpiryAlertJob: "false"
+      # Additional override for the token-expiry alert job; the job is primarily gated by
+      # global.tibco.oauth_token_expiration_alert_toggle.
+      disableTokenExpiryAlertJob: "false"
       disableTibTunnelRefreshJob: "false"
       disableResourceRefreshJob: "false"
       disableHomepageMetricsRefreshJob: "false"
       disableTriggerMetricRefreshJob: "false"
       disableDataplaneStatusSyncJob: "false"
-      # Monitoring trigger job schedules (cron.v2 6-field, seconds-first) — match standalone cadences
       schedules:
         tibTunnelRefresh: "0 * * * * *"
         resourceRefresh: "0 * * * * *"
@@ -74,8 +76,23 @@ global:
     db_ssl_root_cert_secretname: "db-ssl-root-cert"
     db_ssl_root_cert_filename: "db_ssl_root.cert"
     bpm_auto_discovery_enabled: false
+    oauth_token_expiration_alert_toggle: true
   external:
     dnsDomain: ""
+    # Kept in step with the umbrella default (charts/tibco-cp-base/values.yaml). A subchart
+    # global that disagrees with its parent's is how DBType shipped empty to two production
+    # Deployments: the parent's value wins the merge, so the disagreement is invisible in the
+    # umbrella render and only surfaces if this chart is ever rendered on its own.
+    db_type: postgres
+    # Intentionally empty: derived from db_type by jobs-configmap.yaml. See the umbrella.
+    db_driver: ""
+    # Also kept in step with the umbrella, which defaults it to "off". Empty means "manage" --
+    # jobs.yaml applies that default and projects nothing, so an empty value and an absent key
+    # render identically.
+    # Declared anyway, for the reason db_type above is: jobs.yaml validates this key against
+    # manage|verify|off, and an undeclared global is indistinguishable from a typo'd one when
+    # this chart is rendered on its own.
+    oracle_service_alias_mode: "off"
     db_host: ""
     db_master_writer_host: ""
     db_local_reader_host: ""

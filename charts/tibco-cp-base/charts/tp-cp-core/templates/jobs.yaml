@@ -4,6 +4,99 @@
   in the license file that is distributed with this file.
 */}}
 
+{{- /*
+  Which database engine the Control Plane schema-management Job drives.
+  Default is postgres, so an install that never sets global.external.db_type renders
+  byte-for-byte what it always did. An unrecognised engine fails the render here
+  rather than silently falling through to postgres and pointing the Job at scripts
+  that do not match the database it is actually talking to.
+  This key lives on global.external alongside db_host / db_name / db_port,
+  because it selects how the rest of that block is interpreted -- db_name in
+  particular is a PostgreSQL database on one arm and an Oracle service name on the
+  other. It was global.tibco.dbEngine while the Oracle arm was being built.
+  NOTE: this is NOT global.tibco.mcpHub.db.type. That key lives in the
+  tibco-cp-mcp-hub chart and picks the MCP Hub application's own backing store
+  (postgres|sqlite); this key picks the engine for the Control Plane platform
+  schema. They are independent and may legitimately disagree.
+  toString runs BEFORE default, the same way it does for oracle_service_alias_mode
+  below and for the same reason: default treats false, 0 and the YAML 1.1 booleans
+  (no, off) as empty, so a bare `db_type: no` would resolve to postgres and never
+  reach the allow-list below -- silently installing the PostgreSQL Job for a value
+  this file promises to refuse. Converted first, it arrives as "no" and is named in
+  the error. An empty string still resolves to postgres, which is the shipped default.
+*/}}
+{{- $engine := .Values.global.external.db_type | toString | default "postgres" }}
+{{- /*
+  The retired selector, refused on MISMATCH only.
+  A presence check would be wrong: the on-prem provisioner recipe emits
+  global.tibco.dbEngine unconditionally and its CP_DB_ENGINE defaults to postgres, so
+  every default install sends dbEngine: postgres -- and the upgrade pipeline replays
+  the stored value forever. Failing on presence would brick all of them. Failing only
+  when the two disagree catches the one case that is actually silent today: a caller
+  asking for oracle through the old key and getting the PostgreSQL Job.
+  dig keeps the lookup total now that the key is declared in no values file, and
+  toString keeps a hand-written `dbEngine: true` or `dbEngine: no` from raising a type
+  error instead of this message.
+*/}}
+{{- $legacyEngine := (dig "tibco" "dbEngine" "" .Values.global) | toString }}
+{{- if and $legacyEngine (ne $legacyEngine $engine) }}
+{{- fail (printf "global.tibco.dbEngine=%q was retired and is no longer read; the engine now comes from global.external.db_type, which resolves to %q. Refusing to render rather than silently installing the %s schema Job while the caller asked for %s. Remove global.tibco.dbEngine and set global.external.db_type=%s." $legacyEngine $engine $engine $legacyEngine $legacyEngine) }}
+{{- end }}
+{{- if not (has $engine (list "postgres" "oracle")) }}
+{{- fail (printf "global.external.db_type must be one of [postgres oracle], got %q. Refusing to render the schema-management Job for an unknown database engine." $engine) }}
+{{- end }}
+{{- /*
+  Oracle-only render guards.
+
+  These live here rather than in templates/_validate.tpl because that file defines
+  tibco-cp-base.validate and nothing includes it -- its guards never run. This template
+  is unconditional (tp-cp-core declares no condition:) and these lines sit outside the
+  is_replica_region and manageDbSchema gates below, so they evaluate on every install.
+
+  Identifier length: every Oracle identifier is <instanceId>_<suffix> and must satisfy the
+  runner's 30-character unquoted-identifier rule. The binding suffix is the LONGEST in the
+  corpus, which is tctadomainserveruser at 20 characters, so the id gets 30 - 1 - 20 = 9.
+  It was 15 while defaultidpuser was the longest; the TAS services made that too permissive
+  by six characters, which would have rendered cleanly and then aborted the Job. RECOMPUTE
+  THIS when a service is added -- the cap is a property of the corpus, not a constant.
+  Nothing else in the chart bounds this value, and on PostgreSQL a longer one installs
+  cleanly, so without the guard an over-long id reaches the Oracle identifier validator.
+
+  BOTH ENDS OF THAT RANGE ARE GUARDED. The chart default for controlPlaneInstanceId is
+  the empty string, and the runner's rule is a LETTER followed by up to 29 more of
+  letter, digit, underscore, dollar or hash -- so an unset id renders DB_PREFIX=_ and
+  hands the validator names like _defaultidpuser, which it refuses for the leading
+  underscore. Unguarded that is a clean render, a clean install and a Job that aborts on
+  its first service; the length guard alone would let it through, because zero is under
+  the cap.
+*/}}
+{{- if eq $engine "oracle" }}
+{{- /* toString is load-bearing: bare `off` is a YAML 1.1 boolean, so it arrives as false and
+       would otherwise raise a type error from `has` instead of this guided message. */}}
+{{- $aliasMode := .Values.global.external.oracle_service_alias_mode | toString | default "manage" }}
+{{- if not (has $aliasMode (list "manage" "verify" "off")) }}
+{{- fail (printf "global.external.oracle_service_alias_mode must be one of [manage verify off], or empty for manage; got %q. If you wrote `off` unquoted, YAML parsed it as a boolean -- quote it as \"off\"." $aliasMode) }}
+{{- end }}
+{{- /* db_ssl_mode: only disable and verify-full exist on this arm, and verify-full needs the CA Secret. */}}
+{{- include "tibco-cp-base.db.oracleTls.validate" . }}
+{{- $cpid := .Values.global.tibco.controlPlaneInstanceId | toString }}
+{{- if not $cpid }}
+{{- fail "global.tibco.controlPlaneInstanceId is empty; with global.external.db_type=oracle it must be set. Every Oracle schema name is <instanceId>_<service>, so an empty id makes DB_PREFIX just \"_\" and every derived name start with an underscore -- and the runner's identifier rule is a letter followed by up to 29 more of letter, digit, underscore, dollar or hash, so it refuses _defaultidpuser and aborts the schema-management Job on its first service." }}
+{{- end }}
+{{- if not (regexMatch "^[A-Za-z][A-Za-z0-9]*$" $cpid) }}
+{{- fail (printf "global.tibco.controlPlaneInstanceId is %q; with global.external.db_type=oracle it must start with a letter and contain only letters and digits. This is STRICTER than the runner, which also accepts _ $ and # -- the id is documented as lowercase alphanumeric and is prefixed onto every Oracle identifier as <instanceId>_<service>, so the narrower rule is the chart contract and the one to satisfy. A leading digit or a hyphen renders cleanly without this guard and then aborts the Job before any schema is created." $cpid) }}
+{{- end }}
+{{- if gt (len $cpid) 9 }}
+{{- fail (printf "global.tibco.controlPlaneInstanceId is %d characters; with global.external.db_type=oracle it must be 9 or fewer. Every Oracle identifier is <instanceId>_<suffix> against the runner's 30-character unquoted-identifier limit, and the longest suffix in the corpus is tctadomainserveruser at 20 characters: 30 - 1 separator - 20 = 9. Recompute this if a service with a longer name is added -- the cap is a property of the corpus, not a constant." (len $cpid)) }}
+{{- end }}
+{{- /* MASTER_ORACLE_SERVICE: the listener only answers for the per-service alias after the schema Job registers it. See global.external.db_name. */}}
+{{- if not (.Values.global.external.db_name | toString) }}
+{{- fail "global.external.db_name is empty; with global.external.db_type=oracle it must be set to the PDB / service name the listener answers for (FREEPDB1 on the stock Oracle Free image). It is projected as MASTER_ORACLE_SERVICE and is the admin target the schema-management Job connects through. Left empty the runner falls back to each service's own alias -- which this Job has not created yet -- and every attempt returns ORA-12514 against a listener that is up and a schema that is fine." }}
+{{- end }}
+{{- if and (ne $aliasMode "off") (ne $aliasMode "verify") (eq .Values.global.tibco.is_replica_region true) }}
+{{- fail "global.external.db_type=oracle with global.tibco.is_replica_region=true is refused while oracle_service_alias_mode manages the aliases. The schema-management Job does not run in a replica region, so the per-service Oracle service aliases are never created there -- but the application pods are still handed //host:port/<service> names to connect through, and every one of them would answer ORA-12514. Set global.external.oracle_service_alias_mode=verify (or off) and have the database administrator create and auto-start the aliases on the replica target." }}
+{{- end }}
+{{- end }}
 {{- if eq .Values.global.tibco.is_replica_region false }}
 {{- if .Values.global.tibco.manageDbSchema }}
 apiVersion: batch/v1
@@ -67,6 +160,61 @@ spec:
         env:
         - name: DB_PREFIX
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+        {{- /* db-helper.bash selects the engine helper from DB_TYPE at RUN time, so this must
+               be projected on BOTH arms -- the router defaults to postgres when it is unset or
+               empty, which on an Oracle install would run psql against the TNS listener. It is
+               read from the ConfigMap rather than rendered from $engine so that the helper the
+               Job runs and the engine the applications were told about cannot disagree: both
+               come from the same DBType key. Identical on both arms, so it adds nothing to the
+               engine-diff assertion in script-tests.yaml. */}}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-core.consts.cp.db.configuration" . }}
+              key: DBType
+        {{- /* The five connection values are the same five sources on both arms -- the
+               ConfigMap keys (DBHost/DBPort/DBName) and the Secret keys (USERNAME/PASSWORD)
+               are already engine-neutral. Only the env NAMES differ, because each helper
+               shells out to its own client (psql / sqlplus) and reads that client's native
+               spelling. Emit exactly one set, never both: postgres-helper.bash does not read
+               ORACLE_*, oracle-helper.bash does not read PG*, and a stray PGHOST on an Oracle
+               Job is the same wrong-engine confusion the version-map guard below refuses.
+               MASTER_ORACLE_SERVICE comes from DBName because that slot carries the admin
+               connection target for whichever engine is selected: a master DATABASE on
+               PostgreSQL, a service name / PDB on Oracle. Setting it here overrides the
+               runner's default of the service's own DB_NAME. */}}
+        {{- if eq $engine "oracle" }}
+        - name: ORACLE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-core.consts.cp.db.configuration" . }}
+              key: DBHost
+        - name: ORACLE_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-core.consts.cp.db.configuration" . }}
+              key: DBPort
+        - name: MASTER_ORACLE_USER
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.global.external.db_secret_name }}
+              key: USERNAME
+        - name: MASTER_ORACLE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.global.external.db_secret_name }}
+              key: PASSWORD
+        - name: MASTER_ORACLE_SERVICE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-core.consts.cp.db.configuration" . }}
+              key: DBName
+        {{- /* Emitted only when explicitly set; the runner applies the same default itself. */}}
+        {{- with .Values.global.external.oracle_service_alias_mode }}
+        - name: ORACLE_SERVICE_ALIAS_MODE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- else }}
         - name: PGHOST
           valueFrom:
             configMapKeyRef:
@@ -92,6 +240,7 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-cp-core.consts.cp.db.configuration" . }}
               key: DBName
+        {{- end }}
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
@@ -102,8 +251,24 @@ spec:
           value: {{ (.Values.global.external.environment | lower) }}
         - name: RERUN_CURRENT_UPGRADE
           value: {{ .Values.global.cp.rerunUpgrade | quote }}
+        {{- /* Each helper reads its OWN variable: postgres-helper.bash reads
+               PSQL_SCRIPTS_LOCATION, oracle-helper.bash reads ORACLE_SCRIPTS_LOCATION.
+               Emit exactly one of them, never both -- oracle-helper.bash deliberately
+               drops the PSQL_SCRIPTS_LOCATION fallback when resolving its version map,
+               because on an Oracle install that variable would point at the Postgres tree.
+               Spell both paths out in full instead of interpolating the engine into one
+               path. The migration corpus invariants pair a chart to its version-map by
+               grepping the raw template text for a literal
+               /opt/tibco/tsc/scripts/(postgres|oracle)/<group>; an interpolated path
+               matches nothing and the invariant fails with "no scripts location could be
+               read". */}}
+        {{- if eq $engine "oracle" }}
+        - name: ORACLE_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/oracle/tibco-cp-base
+        {{- else }}
         - name: PSQL_SCRIPTS_LOCATION
           value: /opt/tibco/tsc/scripts/postgres/tibco-cp-base
+        {{- end }}
         - name: BASE_SCRIPTS_LOCATION
           value: /opt/tibco/base/scripts
         - name: TSC_CONFIG_LOCATION
@@ -142,45 +307,23 @@ spec:
                 fi
               fi
             fi
-            /opt/tibco/tsc/scripts/postgres-helper.bash manageDbSchema $CHART_APP_VERSION
-{{- if semverCompare ">=1.22.0" .Chart.AppVersion }}
-            # PCP-23012 (orch-mon merge): copy historical finops data from monitoringdb into
-            # tscutdb. Runs here rather than as a separate hook so ordering is guaranteed by
-            # sequence - the mon_* tables exist by the time it runs. Read-only on the source,
-            # all-or-nothing, and one-shot via a marker row, so repeated upgrades are harmless;
-            # it exits immediately when monitoringdb is absent, which is the case on any
-            # post-merge fresh install.
-            #
-            # `|| exit $?` is load-bearing: this command block has no `set -e`, so without it a
-            # failed migration would be swallowed and the Job would still report success,
-            # because its exit code is that of the LAST command in the block.
-            #
-            # NOTHING DROPS monitoringdb. PCP-23723 removed drop_monitoringdb.sh and the
-            # global.tibco.dropMonitoringDb flag in favour of the PCP-6689 pattern: the database
-            # is retired by marking it `monitoringdb: -1` in version-map.yaml, which makes
-            # resolve_target_schema_version skip it. A fresh install therefore never creates it;
-            # an existing one keeps it, orphaned but intact. That is deliberate - it is what lets
-            # a rollback find its data still there.
-            #
-            # CAREFUL: inside a subchart, .Chart.AppVersion is THIS chart's appVersion
-            # (charts/tibco-cp-base/charts/tp-cp-core/Chart.yaml), NOT the parent
-            # tibco-cp-base one. They both read 1.20.0 today, which is the only reason these
-            # gates line up with the platform release. Bumping tibco-cp-base to 1.21.0 without
-            # also bumping tp-cp-core leaves the migration silently dormant. Verified by
-            # rendering at 1.20.0 / 1.21.0 / 1.22.0: neither / migrate only / both.
-            #
-            # Both were held at ">=1.19.0" during development so they would run on the 1.20 line
-            # and could be exercised; validated in that configuration on 2026-08-18 against
-            # 1.20.0-alpha.009 (positional copy into the PCP-23429-renamed targets, counts,
-            # marker, homepage MERGE, and the drop). semverCompare is the only thing that
-            # changes here, not the scripts.
-            #
-            # NOTE (learned the hard way): a new N-up.sql is not enough. Since master replaced
-            # `postgres-helper.bash upgrade` with `manageDbSchema <chart_version>`, the target
-            # schema version is resolved from scripts/database/postgres/tibco-cp-base/version-map.yaml,
-            # NOT from the service's metadata.bash. Miss the map entry and the migration silently
-            # never runs, every service's check-sql-schema-version init container blocks, and the
-            # helm install dies on --wait with no error logged anywhere.
+            {{- /* One line on both arms. db-helper.bash reads DB_TYPE (projected above from the
+                   ConfigMap) and execs the engine helper, passing argv through unchanged, so
+                   the verb and argument shape are still the contract the migration invariants
+                   and the sibling mcp-hub Job are written against -- `manageDbSchema
+                   $CHART_APP_VERSION` is unchanged, only the script path in front of it moved.
+                   The router normalises no ENVIRONMENT, which is why the per-engine env block
+                   above still emits one spelling per arm: postgres-helper.bash reads PG*,
+                   oracle-helper.bash reads ORACLE_*, and neither reads the other's. */}}
+            /opt/tibco/tsc/scripts/db-helper.bash manageDbSchema $CHART_APP_VERSION
+{{- /* Postgres only, and the engine gate is load-bearing rather than tidy: migrate_finops.sh
+       opens with `set -euo pipefail` and `: "${PGHOST:?}" "${PGPORT:?}" ... "${MASTER_PGPASSWORD:?}"`,
+       while the Oracle arm of this Job projects only DB_PREFIX / DB_TYPE / ORACLE_* / MASTER_ORACLE_*
+       and has no envFrom. Left engine-blind it exits 1 on its first line and `|| exit $?` fails the
+       whole Job -- AFTER manageDbSchema has already succeeded -- on every Oracle install. There is
+       also nothing for it to do there: the script is psql-only and copies monitoringdb -> tscutdb,
+       and monitoringdb ships no Oracle tree and is retired by the -1 tombstone in the map. */}}
+{{- if and (semverCompare ">=1.22.0" .Chart.AppVersion) (ne $engine "oracle") }}
             /opt/tibco/tsc/scripts/migrate_finops.sh || exit $?
 {{- end }}
         volumeMounts:
@@ -188,12 +331,19 @@ spec:
           mountPath: /tmp
         - name: store-vol
           mountPath: /private
+        {{- /* Oracle verify-full only. DB_SSL_MODE is already projected above, so this adds the CA alone. */}}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volumeMount" . | nindent 8 }}
+        {{- end }}
       volumes:
         - name: tmp-volume
           emptyDir: {}
         - name: store-vol
           persistentVolumeClaim:
             claimName: {{ include "cp-core-configuration.pvc-name" . }}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
 
 {{- end }}
 {{- end }}
@@ -213,7 +363,11 @@ metadata:
     {{- include "tp-control-plane.shared.labels.standard" . | nindent 4 }}
 spec:
   backoffLimit: 2
-  activeDeadlineSeconds: 600 # 3 attempts × ~90s per cert-gen run + buffer
+  # activeDeadlineSeconds counts from Job start, so it includes scheduling and the core-cp-scripts
+  # image pull, not just the ~60s cert run. A cold pull alone measured ~11m (PCP-25472), and a retry
+  # pod may land on another cold node. 45m covers 3 cold attempts and still expires before the 1h
+  # platform-base helm --wait, so a hung run shows up as DeadlineExceeded on this Job.
+  activeDeadlineSeconds: 2700
   ttlSecondsAfterFinished: 3600 # Remove the job 1 hour after completion
   template:
     metadata:

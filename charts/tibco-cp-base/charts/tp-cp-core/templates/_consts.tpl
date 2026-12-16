@@ -40,7 +40,32 @@
     {{- end -}}
 {{ end -}}
 {{- define "tpcontrol-plane.consts.computeServiceName" }}compute-services.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
+{{/* PCP-26412 / PCP-23735: querynode (default, == main) or o11y. With o11y the CP infra services
+(orchestrator, web-server) keep calling TP_CP_QUERYNODE_HOST with master's Hawk DSL; the key points at
+the querynode gateway, which answers their queries from o11y-service. No client image change. */}}
+{{- define "tpcontrol-plane.consts.metricsProvider" }}
+{{- $p := .Values.global.tibco.metricsProvider | default "querynode" | toString | lower }}
+{{- if not (has $p (list "querynode" "o11y")) }}
+{{- fail (printf "global.tibco.metricsProvider must be querynode or o11y, got %q" $p) }}
+{{- end }}
+{{- $p }}
+{{- end -}}
 {{- define "tpcontrol-plane.consts.cpQueryNodeServiceName" }}querynode.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
+{{/* PCP-27125 / PCP-23735: the querynode gateway (tp-cp-o11y qn-gateway.yaml) takes over
+TP_CP_QUERYNODE_HOST while global.tibco.metricsProviderCapabilities is non-empty (validated by
+tibco-cp-base) or global.tibco.metricsProvider=o11y; [] + querynode keeps querynode (== main).
+Must agree with tp-cp-o11y "tp-cp-o11y.qnGateway.enabled". */}}
+{{- define "tpcontrol-plane.consts.qnGatewayServiceName" }}qn-gateway.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
+{{- define "tpcontrol-plane.consts.queryNodeHost" }}
+{{- /* Validate metricsProvider BEFORE the `or`: `or` short-circuits on a non-empty capability list,
+which would skip the validator and let e.g. metricsProvider=bogus render. */}}
+{{- $provider := include "tpcontrol-plane.consts.metricsProvider" . }}
+{{- if or (dig "tibco" "metricsProviderCapabilities" (list) .Values.global) (eq $provider "o11y") }}
+{{- include "tpcontrol-plane.consts.qnGatewayServiceName" . }}
+{{- else }}
+{{- include "tpcontrol-plane.consts.cpQueryNodeServiceName" . }}
+{{- end }}
+{{- end -}}
 {{- define "tpcontrol-plane.consts.tpCpBCCEServiceName" }}tp-cp-bc-webserver.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
 {{- define "tpcontrol-plane.consts.tpCpSBServiceName" }}tp-cp-sb-webserver.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
 {{- define "tpcontrol-plane.consts.tpCpBPMServiceName" }}tp-cp-bpm-webserver.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
@@ -52,7 +77,7 @@
 {{- define "tpcontrol-plane.consts.tpCpBEServiceName" }}tp-cp-be-webserver.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
 {{- define "tpcontrol-plane.consts.tpCpEMSServiceName" }}msg-webserver.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
 {{- define "tpcontrol-plane.consts.tpCpMFTServiceName" }}tp-cp-mft-webserver.{{ include "tp-control-plane.consts.namespace" . }}.svc.cluster.local{{ end -}}
-{{- define "tpcontrol-plane.consts.docBaseUrl" }}https://docs.tibco.com/go/platform-cp/1.22.0/doc/html{{ end -}}
+{{- define "tpcontrol-plane.consts.docBaseUrl" }}https://docs.tibco.com/go/platform-cp/1.23.0/doc/html{{ end -}}
 
 {{- define "cp-core-configuration.service-account-name" }}
 {{- if empty .Values.global.tibco.serviceAccount -}}

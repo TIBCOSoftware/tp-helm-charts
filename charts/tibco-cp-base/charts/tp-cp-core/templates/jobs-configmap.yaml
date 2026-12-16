@@ -16,6 +16,27 @@ data:
   DBHost: {{ .Values.global.external.db_host }}
   DBName: {{ .Values.global.external.db_name }}
   DBPort: {{ .Values.global.external.db_port | quote }}
+{{- /* The same fallback the schema Job applies, for the same reason: the tp-cp-core subchart
+     declares db_type and an explicit "" in a values file would otherwise ship an empty DBType to
+     the applications while DBDriver beside it resolved to postgres. The two keys must agree.
+     toString before default, also matching the Job: default reads false, 0 and the YAML 1.1
+     booleans (no, off) as empty, so a selection the Job's allow-list refuses must not be
+     projected to the applications here as postgres. An empty string still means postgres. */}}
+  DBType: {{ .Values.global.external.db_type | toString | default "postgres" }}
+{{- /* The database/sql driver name. Derived from the engine rather than defaulted to
+     postgres: the registered driver names are exactly "postgres" and "oracle", so on this
+     contract the driver name and the engine name are the same string. Set db_driver only to
+     name a different registered driver for the same engine.
+     The nested default is required because db_driver AND db_type are both "" in the
+     subchart values, and the umbrella declares no db_driver at all -- so the default branch
+     is the branch every install takes.
+     BOTH halves are toString'd, for the same reason the DBType line above is and so that the
+     two keys cannot disagree: default reads false, 0 and the YAML 1.1 booleans as empty, so
+     without it a db_type the Job's allow-list refuses would still be projected here as the
+     postgres driver while DBType beside it carried the refused value.
+     A Go-template comment, not the "#" style above: a "#" comment is emitted into the
+     rendered manifest and would add four lines of noise to every install. */}}
+  DBDriver: {{ .Values.global.external.db_driver | toString | default (.Values.global.external.db_type | toString | default "postgres") }}
   DBSSLMode: {{ .Values.global.external.db_ssl_mode | quote }}
   {{- if .Values.global.external.db_master_writer_host }}
   MasterWriterHost: {{ .Values.global.external.db_master_writer_host }}

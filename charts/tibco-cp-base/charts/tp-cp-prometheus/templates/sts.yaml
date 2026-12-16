@@ -160,6 +160,8 @@ spec:
         {{- else }}
           {{- if .Values.server.prefixURL }}
             - --web.route-prefix={{ .Values.server.prefixURL }}
+          {{- else if (tpl .Values.server.baseURL .) }}
+            - --web.route-prefix=/
           {{- end }}
           {{- if .Values.server.retention }}
             - --storage.tsdb.retention.time={{ .Values.server.retention }}
@@ -168,7 +170,9 @@ spec:
             - --storage.tsdb.retention.size={{ .Values.server.retentionSize }}
           {{- end }}
             - --config.file={{ .Values.server.configPath }}
-          {{- if .Values.server.storagePath }}
+          {{- if .Values.server.persistentVolume.enabled }}
+            - --storage.tsdb.path={{ .Values.server.persistentVolume.mountPath }}
+          {{- else if .Values.server.storagePath }}
             - --storage.tsdb.path={{ .Values.server.storagePath }}
           {{- else }}
             - --storage.tsdb.path={{ .Values.server.persistentVolume.mountPath }}
@@ -185,8 +189,8 @@ spec:
             - --{{ $key }}
             {{- end }}
           {{- end }}
-          {{- if .Values.server.baseURL }}
-            - --web.external-url={{ .Values.server.baseURL }}
+          {{- with (tpl .Values.server.baseURL .) }}
+            - --web.external-url={{ . }}
           {{- end }}
         {{- end }}
           ports:
@@ -272,10 +276,13 @@ spec:
               mountPath: /etc/prometheus-community/o11y/
               readOnly: true
               subPath: o11y/discovery
+            {{- /* TSDB stays on the shared PVC unless a dedicated volume is enabled; rules and discovery always come from the shared PVC */}}
+            {{- if not .Values.server.persistentVolume.enabled }}
             - name: server-ds-vol
               mountPath: /prometheus
               subPath: hawk/prometheus
               readOnly: false
+            {{- end }}
             - name: server-ds-vol
               mountPath: /prometheus/rules
               subPath: alerts/prometheus/rules
@@ -426,7 +433,15 @@ spec:
 {{- if .Values.server.extraVolumes }}
 {{ toYaml .Values.server.extraVolumes | indent 8}}
 {{- end }}
-{{- if .Values.server.persistentVolume.enabled }}
+{{- /* Dedicated TSDB volume: customer-provided PVC (existingClaim) or one created per pod from volumeClaimTemplates */}}
+{{- if and .Values.server.persistentVolume.enabled .Values.server.persistentVolume.existingClaim }}
+{{- if eq .Values.server.persistentVolume.existingClaim (include "tp-cp-prometheus.pvc-name" .) }}
+{{- fail "server.persistentVolume.existingClaim must not be the shared control plane PVC" }}
+{{- end }}
+        - name: {{ .Values.server.persistentVolume.statefulSetNameOverride | default "storage-volume" }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.server.persistentVolume.existingClaim }}
+{{- else if .Values.server.persistentVolume.enabled }}
   volumeClaimTemplates:
     - apiVersion: v1
       kind: PersistentVolumeClaim

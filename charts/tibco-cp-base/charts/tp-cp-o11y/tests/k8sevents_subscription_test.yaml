@@ -1,0 +1,53 @@
+# Copyright (c) 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# KubernetesEventNotify audit events carry the DP's SubscriptionId (DP-asserted, from the
+# DP o11y-service configmap's SUBSCRIPTION_ID), so the AuditTrail SubscriptionId gate can see them.
+suite: tp-cp-o11y k8s_events audit SubscriptionId stamp
+templates:
+  - o11y.yaml
+# Globals the parent tibco-cp-base normally supplies; only image tags are needed to render o11y.yaml.
+set:
+  global.tibco.commonImages.cpScripts.tag: test
+  global.tibco.commonImages.fluentbit.tag: test
+  global.tibco.commonImages.distrolessDebug.tag: test
+tests:
+  - it: stamps the audit.subscription_id resource attribute from the SUBSCRIPTION_ID env
+    documentIndex: 0
+    asserts:
+      - isKind:
+          of: ConfigMap
+      - matchRegex:
+          path: data["recipe.yaml"]
+          pattern: 'set\(resource\.attributes\["audit\.subscription_id"\], "\$\{env:SUBSCRIPTION_ID\}"\)'
+
+  - it: adds a SubscriptionId extra prop (ep13) built from audit.subscription_id
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["recipe.yaml"]
+          pattern: 'set\(cache\["ep13"\]\["prop_name"\], "SubscriptionId"\)'
+      - matchRegex:
+          path: data["recipe.yaml"]
+          pattern: 'set\(cache\["ep13"\]\["prop_value"\], resource\.attributes\["audit\.subscription_id"\]\)'
+
+  - it: places ep13 into extra_props[13] and drops the ep13 staging key
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["recipe.yaml"]
+          pattern: 'append\(body\["extra_props"\], values = \["el0", "el1", "el2", "el3", "el4", "el5", "el6", "el7", "el8", "el9", "el10", "el11", "el12", "el13"\]\)'
+      - matchRegex:
+          path: data["recipe.yaml"]
+          pattern: 'set\(body\["extra_props"\]\[13\], cache\["ep13"\]\)'
+      - matchRegex:
+          path: data["recipe.yaml"]
+          pattern: 'delete_key\(body, "ep13"\)'
+
+  - it: the otel-userapp collector loads the o11y-service configmap (source of SUBSCRIPTION_ID)
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["recipe.yaml"]
+          pattern: 'releaseName: otel-userapp\n(?s:.*?)extraEnvsFrom:\n\s+- secretRef:\n\s+name: o11y-service\n\s+- configMapRef:\n\s+name: o11y-service'

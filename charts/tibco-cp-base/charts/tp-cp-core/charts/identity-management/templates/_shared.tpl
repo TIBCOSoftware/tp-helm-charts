@@ -38,4 +38,37 @@ app.kubernetes.io/version: {{ .Chart.AppVersion }}
 {{- end }}
 {{- end }}
 
+{{/*
+JDBC driver delivery (PCP-21610). The chart ships NO JDBC driver and no default driver image: on an
+Oracle install the customer provides one through global.tibco.jdbcDriver -- an image (name + tag;
+registry/repository default to the CP registry) or a PersistentVolumeClaim -- and it lands on the
+classpath at /ext-driver/drivers/*. Without one the render fails, rather than producing a pod that
+crash-loops at boot with "Failed to load driver class".
+*/}}
+{{- define "tp-identity-management.jdbcDriver.source" -}}
+{{- $d := .Values.global.tibco.jdbcDriver | default dict -}}
+{{- $d.source | default "image" | toString -}}
+{{- end -}}
 
+{{- define "tp-identity-management.jdbcDriver.imageReference" -}}
+{{- $i := (.Values.global.tibco.jdbcDriver | default dict).image | default dict -}}
+{{- $registry := $i.registry | default (include "cp-core-configuration.container-registry" .) -}}
+{{- $repository := $i.repository | default (include "cp-core-configuration.image-repository" .) -}}
+{{- printf "%s/%s/%s:%s" $registry $repository ($i.name | toString) ($i.tag | toString) -}}
+{{- end -}}
+
+{{- define "tp-identity-management.jdbcDriver.validate" -}}
+{{- $source := include "tp-identity-management.jdbcDriver.source" . -}}
+{{- $d := .Values.global.tibco.jdbcDriver | default dict -}}
+{{- $i := $d.image | default dict -}}
+{{- $howTo := "Provide one of: (a) an image -- global.tibco.jdbcDriver.image.name and .image.tag (registry/repository default to the CP registry; the image must carry the jars under /drivers/); or (b) a volume -- global.tibco.jdbcDriver.source=pvc and .pvc.claimName (optional .pvc.subPath)." -}}
+{{- if not (has $source (list "image" "pvc")) -}}
+{{- fail (printf "global.tibco.jdbcDriver.source must be \"image\" or \"pvc\", got %q. %s" $source $howTo) -}}
+{{- end -}}
+{{- if and (eq $source "pvc") (not ($d.pvc | default dict).claimName) -}}
+{{- fail (printf "global.external.db_type=oracle with jdbcDriver.source=pvc needs global.tibco.jdbcDriver.pvc.claimName. %s" $howTo) -}}
+{{- end -}}
+{{- if and (eq $source "image") (or (not $i.name) (not $i.tag)) -}}
+{{- fail (printf "global.external.db_type=oracle needs a JDBC driver, and this chart ships none. %s" $howTo) -}}
+{{- end -}}
+{{- end -}}

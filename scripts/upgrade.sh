@@ -632,15 +632,29 @@ execute_upgrade() {
         fi
         
         print_info "  └─ Output file: ${values_file} (default)"
-        # 1.13.0+ asks for: namespace, bootstrap release, base release, merged output file (press Enter for default)
-        cat > "${step1_input}" << EOF
+        if [[ "${target_version}" == "1.13.0" ]]; then
+            # 1.13.0 prompts: namespace, bootstrap release, base release, output file. Send the base release,
+            # otherwise the per-version script defaults to platform-base.
+            cat > "${step1_input}" << EOF
 1
 2
 ${NAMESPACE}
 
+${PLATFORM_BASE_RELEASE}
+
+EOF
+        else
+            # 1.14.0+ prompts: namespace, control plane release, output file. Send the release,
+            # otherwise the per-version script defaults to platform-base.
+            cat > "${step1_input}" << EOF
+1
+2
+${NAMESPACE}
+${PLATFORM_BASE_RELEASE}
 
 
 EOF
+        fi
     else
         # Pre-1.13.0 asks for: namespace, bootstrap release, base release, base output, bootstrap output
         values_file="platform-base-${target_version}.yaml"

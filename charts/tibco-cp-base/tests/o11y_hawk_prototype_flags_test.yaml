@@ -1,0 +1,70 @@
+# Copyright (c) 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# The two Hawk prototype flags of the o11y-service are OFF unless features.* turns them on, and each maps to its own env.
+suite: tp-cp-o11y Hawk prototype feature flags
+templates:
+  - charts/tp-cp-o11y/templates/deployment.yaml
+set:
+  global.tibco.commonImages.cpScripts.tag: test
+  global.tibco.commonImages.fluentbit.tag: test
+  global.tibco.commonImages.distrolessDebug.tag: test
+tests:
+  - it: defaults all three flags to "false"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_ALERT_ACK
+            value: "false"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_RULES
+            value: "false"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_ALERT_EVENT
+            value: "false"
+
+  - it: turns on only the rules flag
+    set:
+      tp-cp-o11y.features.hawkRulesPrototype: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_RULES
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_ALERT_EVENT
+            value: "false"
+
+  - it: turns on only the alert events flag
+    set:
+      tp-cp-o11y.features.hawkAlertEventPrototype: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_RULES
+            value: "false"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_ALERT_EVENT
+            value: "true"
+
+  - it: turns on the alert acknowledge flag
+    set:
+      tp-cp-o11y.features.hawkAlertAck: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: O11Y_FEATURE_HAWK_ALERT_ACK
+            value: "true"

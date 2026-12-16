@@ -4,11 +4,16 @@
   in the license file that is distributed with this file.
 */}}
 
-{{- $ext := .Values.global.external -}}
-{{- $log := $ext.logserver -}}
-{{- $audit := $ext.logserver -}}
+{{- $log := .Values.global.external.logserver -}}
 {{- $logOK := and $log $log.endpoint $log.username $log.index -}}
-{{- $auditOK := and $audit $audit.endpoint $audit.username $audit.index -}}
+{{- $audit := include "tibco-cp-base.audit.sinks" . | fromJson -}}
+{{- $auditOK := or $audit.esOK $audit.qwOK -}}
+{{- if and $auditOK (not $logOK) (dig "enabled" false (index .Values "otel-collector" | default dict)) -}}
+{{- /* The collector's logs pipeline (elasticsearch/log) is unconditional and needs
+     CP_LOGSERVER_URL, also in Quickwit audit mode. Making it optional for logserver-less
+     installs is an open product decision, not part of the audit-store routing. */ -}}
+{{- fail "otel-collector.enabled=true needs global.external.logserver (endpoint/username/index), also when only the audit sink is configured" -}}
+{{- end -}}
 {{- if or $logOK $auditOK }}
 
 apiVersion: v1
@@ -19,14 +24,23 @@ metadata:
     {{- include "tibco-cp-base.labels" . | nindent 4 }}
 data:
 {{- if $logOK }}
-  CP_LOGSERVER_URL: {{ $log.endpoint }}
-  CP_LOGSERVER_USERNAME: {{ $log.username }}
-  CP_LOGSERVER_INDEX: {{ $log.index }}
+  CP_LOGSERVER_URL: {{ $log.endpoint | quote }}
+  CP_LOGSERVER_USERNAME: {{ $log.username | quote }}
+  CP_LOGSERVER_INDEX: {{ $log.index | quote }}
 {{- end }}
 {{- if $auditOK }}
-  CP_AUDITSERVER_URL: {{ $audit.endpoint }}
-  CP_AUDITSERVER_USERNAME: {{ $audit.username }}
-  CP_AUDITSERVER_INDEX: {{.Values.global.external.auditserver.index }}
-  CP_PROMETHEUS_OTLP_ENDPOINT: http://{{ index .Values "tp-cp-prometheus" "server" "fullnameOverride" }}:{{ index .Values "tp-cp-prometheus" "server" "service" "servicePort" }}/api/v1/otlp
+  CP_AUDITSERVER_MODE: {{ $audit.mode | quote }}
+{{- if $audit.esOK }}
+  CP_AUDITSERVER_URL: {{ $audit.es.endpoint | quote }}
+  CP_AUDITSERVER_USERNAME: {{ $audit.es.username | quote }}
+  CP_AUDITSERVER_INDEX: {{ $audit.es.index | quote }}
+{{- end }}
+{{- if $audit.qwOK }}
+  CP_AUDITSERVER_QUICKWIT_URL: {{ $audit.qw.endpoint | quote }}
+{{- with $audit.qw.index }}
+  CP_AUDITSERVER_QUICKWIT_INDEX: {{ . | quote }}
+{{- end }}
+{{- end }}
+  CP_PROMETHEUS_OTLP_ENDPOINT: {{ printf "http://%v:%v/api/v1/otlp" (index .Values "tp-cp-prometheus" "server" "fullnameOverride") (index .Values "tp-cp-prometheus" "server" "service" "servicePort") | quote }}
 {{- end }}
 {{- end }}
