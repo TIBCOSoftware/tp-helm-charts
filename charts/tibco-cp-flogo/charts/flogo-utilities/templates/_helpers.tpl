@@ -113,3 +113,18 @@ networking.platform.tibco.com/proxy-egress: enable
 {{- define "flogo-utilities.cp-no-proxy" }}
 {{- default "" .Values.global.tibco.proxy.noProxy }}
 {{- end }}
+
+{{/*
+Image volume name: <name>-<tag, dots as dashes>-img-vol, lower case. A volume name must be a DNS-1123 label of at most 63
+characters, so a longer or invalid one keeps its first 46 characters and adds 8 hex characters of its sha256. Takes dict "name" and "tag"
+*/}}
+{{- define "flogo-utilities.imageVolumeName" -}}
+{{- $full := printf "%s-%s-img-vol" (.name | lower) (.tag | replace "." "-" | lower) -}}
+{{- if and (le (len $full) 63) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $full) -}}
+{{- $full -}}
+{{- else -}}
+{{- $stem := regexReplaceAll "[^a-z0-9-]" (trimSuffix "-img-vol" $full) "-" | trunc 46 | trimAll "-" -}}
+{{- $hash := sha256sum $full | trunc 8 -}}
+{{- if $stem }}{{ printf "%s-%s-img-vol" $stem $hash }}{{ else }}{{ printf "%s-img-vol" $hash }}{{ end -}}
+{{- end -}}
+{{- end }}
