@@ -229,8 +229,43 @@ spec:
   wildcardPolicy: None
 {{- end }}
 
+{{- /* alb (AWS Load Balancer Controller): ALB cannot rewrite paths, so the prefix is stripped by a url-rewrite transform */ -}}
+{{- if eq .Values.global.cp.routeResources.ingress.ingressController "alb" }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+  {{- include "dp-bwce-mon.labels" . | nindent 4 }}
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/healthcheck-path: /api/v1/applications/version
+    alb.ingress.kubernetes.io/transforms.{{ $fullName }}: '[{"type": "url-rewrite", "urlRewriteConfig": {"rewrites": [{"regex": "^{{ .Values.global.cp.routeResources.pathPrefix }}/integration/{{ .Values.global.cp.instanceId }}/dp-bwce-mon/(.*)$", "replace": "/$1"}]}}]'
+    {{- with .Values.global.cp.routeResources.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.global.cp.routeResources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.routeResources.ingress.fqdn }}
+    http:
+      paths:
+      - pathType: Prefix
+        path: {{ .Values.global.cp.routeResources.pathPrefix }}/integration/{{ .Values.global.cp.instanceId }}/dp-bwce-mon/
+        backend:
+          service:
+            name: {{ $fullName }}
+            port:
+              number: {{ .Values.service.port }}
+{{- end }}
+
 {{- /*
-gatewayapi. The leading --- is load-bearing: this block is gated independently of the four
+gatewayapi. The leading --- is load-bearing: this block is gated independently of the five
 ingressController blocks above, so an ingressController and a gatewayAPIControllerName can both
 be set. Without the separator the preceding Ingress and this HTTPRoute merge into a single YAML
 document and the Ingress is silently lost - helm template still exits 0.

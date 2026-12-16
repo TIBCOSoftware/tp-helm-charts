@@ -18,10 +18,12 @@ global:
     routeResources:
       pathPrefix: /tibco/agent   # configurable routing prefix; the /integration/... tail is hardcoded in the templates
       ingress:
-        ingressController: ""    # "" (default: bundled haProxy) | "haProxy" | "nginx" | "traefik" | "openshiftRouter"
-        ingressClassName: ""     # required when ingressController is "haProxy", "nginx", or "traefik"
+        ingressController: ""    # "" (default: bundled haProxy) | "haProxy" | "nginx" | "traefik" | "openshiftRouter" | "alb"
+        ingressClassName: ""     # required when ingressController is "haProxy", "nginx", "traefik", or "alb"
         fqdn: ""                 # required when ingressController is set
         annotations: {}          # user-supplied annotations merged on top of controller defaults
+        # For "alb", supply alb.ingress.kubernetes.io/certificate-arn (ACM certificate, required) and
+        # alb.ingress.kubernetes.io/group.name (so every Ingress shares one ALB) via annotations.
       gatewayapi:
         gatewayAPIControllerName: ""
         gatewayName: ""
@@ -78,7 +80,7 @@ global:
         apps:
           enabled: true
         image:
-          tag: 5.1.5
+          tag: 5.2.1
         resources:
           requests:
             cpu: 10m
@@ -269,6 +271,7 @@ config:
   APP_INIT_MEMORY_LIMIT: "400Mi"
   APP_INIT_MEMORY_REQUEST: "100Mi"
   ARTIFACT_MANAGER_PORT: "7813"
+  ENFORCE_APP_INPUT_VALIDATION: "true"
   FLOGO_APP_BASE_IMAGE_TAG: "2.26.8-b714-main"
   # Flogo app-build Job config (consumed by the provisioner + build job); override per install.
   # CPU limit blank = uncapped (faster builds). A memory limit is set so an oversized build is
@@ -289,9 +292,9 @@ config:
   # private GOSUMDB is needed.
   FLOGO_APP_BUILD_MODULE_PROXY_SUMDB_HOSTS: "sum.golang.org"
   FLOGO_APP_BUILD_MODULE_PROXY_URL: "http://flogoprovisioner:7817"
-  FLOGO_APP_BUILD_TIMEOUT_SECONDS: "300"
+  FLOGO_APP_BUILD_TIMEOUT_SECONDS: "600"
   FLOGO_APP_BUILDER_IMAGE_TAG: "1037"
-  INFRA_OAUTH_CLIENT_IMAGE_TAG: "1007"
+  INFRA_OAUTH_CLIENT_IMAGE_TAG: "1048"
 
 publicApi:
   config:
