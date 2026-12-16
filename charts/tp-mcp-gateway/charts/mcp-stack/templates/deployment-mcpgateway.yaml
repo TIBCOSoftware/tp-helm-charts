@@ -24,7 +24,37 @@
        never drift. KEEP IN SYNC with templates/lite-deployment.yaml. */}}
 {{- $proxyExtPort := int (include "mcp-stack.tibcoProxy.port" (dict "root" $ "key" "external"   "default" 8880)) -}}
 {{- $proxyCPPort  := int (include "mcp-stack.tibcoProxy.port" (dict "root" $ "key" "cpInternal" "default" 8881)) -}}
-{{- if $proxyFronts }}{{- include "mcp-stack.tibcoProxy.assertPorts" (dict "ext" $proxyExtPort "cp" $proxyCPPort "gw" .Values.mcpContextForge.containerPort) -}}{{- end -}}
+{{- /* LOCAL TIBCO MOD (PCP-27712): Prometheus multiprocess collection + opt-in scrape annotations. Read with
+       dig so a --reuse-values upgrade from a release that predates the keys renders (multiprocess ON,
+       annotations OFF). Keep on upstream mcp-stack re-sync. */}}
+{{- $metricsOn := .Values.mcpContextForge.metrics.enabled -}}
+{{- $promMultiproc := and $metricsOn (dig "metrics" "multiprocess" "enabled" true .Values.mcpContextForge) -}}
+{{- $scrapeAnn := and $metricsOn (dig "metrics" "scrapeAnnotations" "enabled" false .Values.mcpContextForge) -}}
+{{- /* LOCAL TIBCO MOD (PCP-27732): the proxy's optional THIRD listener, `ext-public`: the only port the FULL
+       `<pp>/servers` OpenShift Route reaches, where the proxy refuses every path but
+       <pp>/servers/<id>/(mcp|sse|message). Opened only under mcp-stack.openshiftFullServersEdge (which includes
+       the parent's gate, so it implies $proxyFronts). A dedicated port, not the shared `external`, ON PURPOSE:
+       the Service resolves the NAMED targetPort per pod, so only pods that declare `ext-public` (this image and
+       this template) are its endpoints. During a rolling upgrade an old pod, whose proxy has no filter, is never
+       reached through it; an operator-pinned older proxy image never binds the port, and the router answers 503
+       (closed, never open). The gate also requires the gateway's EFFECTIVE auth posture to demand a token, so a pod
+       rendered while it was open (a --reuse-values 1.22 trio, an extraEnv override, an operator-replaced
+       extraEnvFrom) never declares the port and is never an endpoint of the Route once the posture is repaired.
+       The probes stay on `external` and are not touched. Not in templates/lite-deployment.yaml
+       on purpose (LITE keeps its unfiltered `<pp>/servers` Route; spin-off), so the KEEP IN SYNC below does not
+       cover this listener. */}}
+{{- $publicEdge := eq (include "mcp-stack.openshiftFullServersEdge" .) "true" -}}
+{{- $proxyPubPort := int (include "mcp-stack.tibcoProxy.port" (dict "root" $ "key" "externalPublic" "default" 8882)) -}}
+{{- if $proxyFronts }}
+{{- if $publicEdge }}{{- include "mcp-stack.tibcoProxy.assertPorts" (dict "ext" $proxyExtPort "cp" $proxyCPPort "gw" .Values.mcpContextForge.containerPort "pub" $proxyPubPort) -}}
+{{- else }}{{- include "mcp-stack.tibcoProxy.assertPorts" (dict "ext" $proxyExtPort "cp" $proxyCPPort "gw" .Values.mcpContextForge.containerPort) -}}{{- end -}}
+{{- end -}}
+{{- /* LOCAL TIBCO MOD (PCP-27259): tool-invocation RED metrics (global.otel.metrics), resolved once for the
+       env, the containerPort and the port-clash check. KEEP IN SYNC with templates/lite-deployment.yaml. */ -}}
+{{- $red := include "mcp-stack.redMetrics" . | fromJson -}}
+{{- if and $red.scrape (or (has (int $red.port) (list (int .Values.mcpContextForge.containerPort) 8080 2020 $proxyExtPort $proxyCPPort)) (and $publicEdge (eq (int $red.port) $proxyPubPort))) -}}
+{{- fail (printf "global.otel.metrics.scrape.port %v collides with a port this pod already listens on (%v gateway, 8080 discovery, 2020 fluentbit, %d/%d proxy%s) (PCP-27259)" $red.port .Values.mcpContextForge.containerPort $proxyExtPort $proxyCPPort (ternary (printf ", %d ext-public (PCP-27732)" $proxyPubPort) "" $publicEdge)) -}}
+{{- end -}}
 {{- /* LOCAL TIBCO MOD (PCP-23125) — re-apply on upstream mcp-stack re-vendor.
        Container-registry indirection: resolve the registry and repository ONCE, file-scoped,
        from global.cp.containerRegistry via the two zero-logic house helpers. Each image site
@@ -60,7 +90,23 @@ metadata:
            do not revert on upstream mcp-stack (github.com/IBM/mcp-context-forge) re-sync. */}}
     {{- include "mcp-stack.capabilityLabels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.mcpContextForge.replicaCount }}
+  {{- /* LOCAL TIBCO MOD (PCP-27159): with the HPA on (hpa-mcpgateway.yaml, same gate) the HPA owns the
+         replica count. Rendering mcpContextForge.replicaCount made every upgrade, a no-op Redeploy
+         included, patch the live count back to it (5 -> 2) until the HPA scaled up again. The count
+         the gateway runs now is rendered instead, so the upgrade changes nothing. Not omitted: under
+         Helm 3's three-way merge, dropping a field the previous release rendered deletes it, and the
+         API defaults it to 1 on the first upgrade after this change. A first install, and a render
+         that cannot see the cluster, keep mcpContextForge.replicaCount, and so does a gateway scaled
+         to 0: an HPA does not scale a target at 0, so keeping 0 would leave it down for good, where
+         a Redeploy used to bring it back. With the HPA off mcpContextForge.replicaCount always wins.
+         Keep on upstream mcp-stack re-sync. */}}
+  {{- $replicas := .Values.mcpContextForge.replicaCount }}
+  {{- if .Values.mcpContextForge.hpa.enabled }}
+  {{- $live := lookup "apps/v1" "Deployment" .Release.Namespace (printf "%s-mcpgateway" (include "mcp-stack.fullname" .)) }}
+  {{- $liveReplicas := dig "spec" "replicas" 0 ($live | default dict) }}
+  {{- if ge (int $liveReplicas) 1 }}{{- $replicas = int $liveReplicas }}{{- end }}
+  {{- end }}
+  replicas: {{ $replicas }}
 
   selector:
     matchLabels:
@@ -75,16 +121,61 @@ spec:
              gate minted a fresh checksum every render and rolled the gateway on every
              upgrade, no-op included, for users this chart's Redis password never touched. */}}
       {{- $bundledRedisAuth := and (eq (include "mcp-stack.bundledRedisEnabled" .) "true") .Values.redis.auth.enabled }}
-      {{- if or (include "mcp-stack.fluentbit.enabled" .) $bundledRedisAuth }}
+      {{- /* LOCAL TIBCO MOD (PCP-26131): the trusted-CA bundle, empty when unset. The ConfigMap is
+             rendered by the parent tp-mcp-gateway chart (trusted-ca-configmap.yaml) in both modes;
+             full mode wires it here. Keep on upstream mcp-stack re-sync. */}}
+      {{- $trustedCa := include "mcp-stack.trustedCaCertificates" . }}
+      {{- /* LOCAL TIBCO MOD (PCP-27732): what the ext-public edge was rendered from (the edge flag and the three
+             EFFECTIVE auth keys), "" while the edge is closed and standalone. Those keys mostly reach the pod
+             from fixed-name sources (this chart's gateway ConfigMap and Secret) that update in place, so without
+             this a posture change that keeps the edge open would not roll the pods. Keep on re-sync. */}}
+      {{- $edgeFp := include "mcp-stack.openshiftFullServersEdgeFingerprint" . }}
+      {{- /* LOCAL TIBCO MOD (PCP-28396): the parent's named waiver global.tpMcpGateway.auth.vsOpenOverridesGlobalAuth.
+             The parent renders it as MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH into the DATA of <release>-gateway-cfg-<sha8>,
+             whose name hashes only the raw shared map (a --reuse-values release keeps the old extraEnvFrom
+             expression), so the ConfigMap changes in place and this annotation is what rolls the pods, on and off.
+             Rendered only while it is on, so every other render is byte-identical. Strict toString == "true", as
+             the parent's tp-mcp-gateway.vsOpenWaiverNamed (which refuses any other value); read from global only,
+             so standalone (no parent) it is absent. Keep on re-sync. */}}
+      {{- $vsOpenWaiver := eq (toString (dig "tpMcpGateway" "auth" "vsOpenOverridesGlobalAuth" false (.Values.global | default dict))) "true" }}
+      {{- /* LOCAL TIBCO MOD (PCP-28566): the plugins ConfigMap is mounted with subPath, which never sees an in-place
+             update, and the gateway reads /app/plugins/config.yaml once at boot. Without this a plugin-config-only
+             upgrade (e.g. OutputLengthGuardPlugin enforce -> disabled) left running pods on the old config. Lite mode
+             has the same annotation (templates/lite-deployment.yaml). Keep on upstream mcp-stack re-sync. */}}
+      {{- $pluginsCfg := .Values.mcpContextForge.pluginConfig.enabled }}
+      {{- if or (include "mcp-stack.fluentbit.enabled" .) $bundledRedisAuth $trustedCa $scrapeAnn $edgeFp $vsOpenWaiver $pluginsCfg }}
       annotations:
+        {{- if $scrapeAnn }}
+        # PCP-27712: opt-in annotation-based discovery (mcp-stack.mcpContextForge.metrics.scrapeAnnotations).
+        # The port is the one clients use: the tp-mcp-gateway-proxy's external port when it fronts the pod.
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics/prometheus
+        prometheus.io/port: {{ ternary $proxyExtPort (int .Values.mcpContextForge.containerPort) $proxyFronts | quote }}
+        {{- end }}
         {{- if include "mcp-stack.fluentbit.enabled" . }}
         # PCP-22768: roll the pod when the fluentbit sidecar config changes.
         checksum/fluentbit-config: {{ include (print $.Template.BasePath "/fluentbit-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if $trustedCa }}
+        # PCP-26131: the gateway loads TLS_EXTRA_CA_CERTS once, at boot, so a new bundle must roll the pod.
+        checksum/trusted-ca: {{ $trustedCa | sha256sum }}
         {{- end }}
         {{- if $bundledRedisAuth }}
         # PCP-25210: roll this pod when the auth password changes (paired with the same
         # annotation on deployment-redis.yaml -- see mcp-stack.redisAuthEffectivePassword).
         checksum/redis-secret: {{ include "mcp-stack.redisAuthEffectivePassword" . | sha256sum }}
+        {{- end }}
+        {{- if $edgeFp }}
+        # PCP-27732: roll the pods when the effective auth posture behind the public servers edge changes.
+        checksum/public-servers-edge: {{ $edgeFp | sha256sum }}
+        {{- end }}
+        {{- if $vsOpenWaiver }}
+        # PCP-28396: roll the pods when the VS-open waiver is turned on, and again when it is turned off.
+        checksum/vs-open-waiver: {{ "MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH=true" | sha256sum }}
+        {{- end }}
+        {{- if $pluginsCfg }}
+        # PCP-28566: roll the pods when the plugin configuration changes (subPath mount, read at boot).
+        checksum/plugins-config: {{ include (print $.Template.BasePath "/configmap-gateway-plugin.yaml") . | sha256sum }}
         {{- end }}
       {{- end }}
       labels:
@@ -124,9 +215,9 @@ spec:
                internet-egress label above), and a `helm upgrade --reuse-values` would NOT merge a new
                value-gated default — so gating it on a value would silently drop the label on upgrade and
                break DB connectivity. Mirrors the plain form in
-               charts/tibco-cp-ai-agent/templates/deployment.yaml. KEEP IN SYNC: cluster-egress is
-               FULL-MODE-ONLY — lite mode uses an in-pod sqlite DB and needs NO cluster egress, so do
-               NOT copy this label to templates/lite-deployment.yaml. Keep on upstream mcp-stack
+               charts/tibco-cp-ai-agent/templates/deployment.yaml. cluster-egress is carried by BOTH
+               modes - lite since PCP-25519, for parity (lite reaches in-cluster Services such as the OTel
+               collector and the Hub, not a database) - KEEP IN SYNC with templates/lite-deployment.yaml. Keep on upstream mcp-stack
                (github.com/IBM/mcp-context-forge) re-sync. */}}
         networking.platform.tibco.com/cluster-egress: enable
         {{- /* LOCAL TIBCO MOD: generic extra pod-template labels passthrough, emitted LAST
@@ -184,6 +275,12 @@ spec:
           # Gateway's internal port
           ports:
             - containerPort: {{ .Values.mcpContextForge.containerPort }}
+            {{- /* LOCAL TIBCO MOD (PCP-27259): the unauthenticated RED-metrics-only scrape listener. */}}
+            {{- if $red.scrape }}
+            - name: monitor-metrics
+              containerPort: {{ $red.port }}
+              protocol: TCP
+            {{- end }}
 
           {{- /* LOCAL TIBCO MOD (PCP-21191): wrap the image CMD in a tiny prelude that
                  rebuilds a URL-encoded DATABASE_URL (and, on any $(VAR)-assembled Redis
@@ -324,6 +421,12 @@ spec:
             - name: METRICS_CUSTOM_LABELS
               value: "{{ range $key, $value := .Values.mcpContextForge.metrics.customLabels }}{{ $key }}={{ $value }},{{ end }}"
             {{- end }}
+            {{- if $promMultiproc }}
+            {{- /* PCP-27712: every gunicorn worker writes its metrics here and /metrics/prometheus sums them,
+                   so one scrape reports the whole pod. The gateway empties it at start (gunicorn.config.py). */}}
+            - name: PROMETHEUS_MULTIPROC_DIR
+              value: /var/run/prometheus-multiproc
+            {{- end }}
             {{- else }}
             - name: ENABLE_METRICS
               value: "false"
@@ -343,8 +446,11 @@ spec:
               value: "true"
             - name: OTEL_SERVICE_NAME
               value: {{ dig "otel" "serviceName" "" (.Values.global | default dict) | default "mcp-gateway" | quote }}
-            - name: OBSERVABILITY_ENABLED
-              value: "true"
+            {{- /* LOCAL TIBCO MOD (PCP-27711): OBSERVABILITY_ENABLED is NOT emitted here. This block is the OTLP
+                   export only. The in-DB recording switch comes from envFrom: the gateway ConfigMap
+                   (templates/configmap-gateway.yaml, which follows global.otel.enabled when
+                   mcpContextForge.config leaves it unset, "" or "auto") and, mounted last, the parent's shared map. An explicit
+                   entry here would beat both, which is the bug PCP-27711 fixed. Keep on upstream re-sync. */}}
             - name: OTEL_TRACES_SERVICE_NAME
               valueFrom:
                 configMapKeyRef:
@@ -359,6 +465,73 @@ spec:
                   optional: true
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "http://$(OTEL_TRACES_SERVICE_NAME).{{ .Release.Namespace }}.svc.cluster.local:$(OTEL_TRACES_SERVICE_PORT)"
+            {{- end }}
+            {{- /* LOCAL TIBCO MOD (PCP-27259): a key the operator already sets in mcpContextForge.extraEnv is NOT
+                   emitted here: extraEnv is appended verbatim below and must keep winning, and two entries with
+                   one name make the Deployment unpatchable. */}}
+            {{- $extraEnvNames := dict }}
+            {{- range .Values.mcpContextForge.extraEnv | default list }}{{- if .name }}{{- $_ := set $extraEnvNames .name true }}{{- end }}{{- end }}
+            {{- /* The scrape port is the one key that cannot be left to extraEnv: the listener would move while the
+                   monitor-metrics containerPort and the dedicated Service stay on global.otel.metrics.scrape.port. */}}
+            {{- if and $red.scrape (hasKey $extraEnvNames "TOOL_RED_METRICS_SCRAPE_PORT") }}
+            {{- fail "mcp-stack.mcpContextForge.extraEnv sets TOOL_RED_METRICS_SCRAPE_PORT while global.otel.metrics.scrape.enabled=true: the listener would move but the monitor-metrics containerPort and Service would not. Set global.otel.metrics.scrape.port instead and drop the extraEnv entry (PCP-27259)" }}
+            {{- end }}
+            {{- if $red.push }}
+            # LOCAL TIBCO MOD (PCP-27259): tool-invocation RED metrics, pushed over OTLP/gRPC to the DP o11y collector
+            # (otel-userapp-metrics), which stamps dataplane_id / capability_instance_id. Independent of the
+            # trace switches above. The resource-attributes env var is NOT set: the metric resource is pinned (design §3.3 rule 3).
+            {{- if not (hasKey $extraEnvNames "OTEL_METRICS_EXPORTER") }}
+            - name: OTEL_METRICS_EXPORTER
+              value: "otlp"
+            {{- end }}
+            {{- if not (hasKey $extraEnvNames "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") }}
+            {{- if $red.endpoint }}
+            - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+              value: {{ $red.endpoint | quote }}
+            {{- else }}
+            {{- if not (hasKey $extraEnvNames "OTEL_METRICS_SERVICE_NAME") }}
+            - name: OTEL_METRICS_SERVICE_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: o11y-service
+                  key: otel-recv-metrics-name
+                  optional: true
+            {{- end }}
+            {{- if not (hasKey $extraEnvNames "OTEL_METRICS_SERVICE_PORT") }}
+            - name: OTEL_METRICS_SERVICE_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: o11y-service
+                  key: otel-recvservice-port
+                  optional: true
+            {{- end }}
+            - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+              value: "http://$(OTEL_METRICS_SERVICE_NAME).{{ .Release.Namespace }}.svc.cluster.local:$(OTEL_METRICS_SERVICE_PORT)"
+            {{- end }}
+            {{- end }}
+            {{- if not (hasKey $extraEnvNames "OTEL_METRIC_EXPORT_INTERVAL") }}
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: {{ $red.interval | int | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if or $red.push $red.scrape }}
+            {{- if not (hasKey $extraEnvNames "TOOL_RED_HISTOGRAM_TOOL_ID_ENABLED") }}
+            - name: TOOL_RED_HISTOGRAM_TOOL_ID_ENABLED
+              value: {{ $red.toolId | quote }}
+            {{- end }}
+            {{- if not (hasKey $extraEnvNames "TOOL_RED_CLIENT_LABEL_ENABLED") }}
+            - name: TOOL_RED_CLIENT_LABEL_ENABLED
+              value: {{ $red.clientLabel | quote }}
+            {{- end }}
+            {{- if and $red.allowlist (not (hasKey $extraEnvNames "TOOL_RED_CLIENT_ALLOWLIST")) }}
+            - name: TOOL_RED_CLIENT_ALLOWLIST
+              value: {{ $red.allowlist | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if $red.scrape }}
+            # PCP-27259: the scrape fallback, a separate unauthenticated listener serving ONLY the RED metrics.
+            - name: TOOL_RED_METRICS_SCRAPE_PORT
+              value: {{ $red.port | int | quote }}
             {{- end }}
 
             # ---------- DERIVED URLS ----------
@@ -455,6 +628,28 @@ spec:
             - name: REDIS_SSL_CA_CERTS
               value: /tls/{{ .Values.redis.serverTls.caKey }}
             {{- end }}
+            {{- /* LOCAL TIBCO MOD (PCP-26131): ADDED to the gateway's system trust for every outbound
+                   client that takes its TLS policy; same value and path as lite mode. Before the
+                   extraEnv block, so an operator override still wins (last-wins). Keep on re-sync. */}}
+            {{- if $trustedCa }}
+            - name: TLS_EXTRA_CA_CERTS
+              value: "/etc/mcp-gateway/trusted-ca/ca.crt"
+            {{- end }}
+
+            {{- /* LOCAL TIBCO MOD (PCP-27135, the keys record, A): each of the five generated keys is ONE
+                   explicit entry with ONE source: the operator's Secret (mcpContextForge.existingSecret) or
+                   the chart's own. An explicit entry wins over every envFrom source, so no ConfigMap or
+                   extraEnvFrom entry can shadow these; the key guard refuses the five in the config maps
+                   and in extraEnv. Not optional: a key missing from the source stops the pod rather than
+                   start it without that key. Keep on upstream re-sync. */}}
+            {{- $gwKeySrc := include "mcp-stack.gatewayOperatorSecret" . | default (printf "%s-gateway-secret" (include "mcp-stack.fullname" .)) }}
+            {{- range $key := splitList " " (include "mcp-stack.gatewayGeneratedKeys" .) }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $gwKeySrc | quote }}
+                  key: {{ $key }}
+            {{- end }}
 
             # ---------- EXTRA ENV (user-defined) ----------
             # Placed last so users can override any variable including derived URLs
@@ -512,6 +707,35 @@ spec:
             - name: PROXY_USER_HEADER
               value: "X-Authenticated-User"
             {{- end }}
+            {{- /* LOCAL TIBCO MOD (PCP-26713): whose X-Forwarded-For the gateway believes, for the
+                   client IP a token's ip_restrictions are checked against. Rendered whether or not
+                   the sidecar fronts the pod, never "*" (the app's own TRUSTED_PROXIES default):
+                     · sidecar fronts → loopback only (the sidecar is the sole inbound path and sends
+                       exactly one client IP);
+                     · no sidecar     → global.tpMcpGateway.gatewayTrustedProxies (default loopback:
+                       no forwarded header is believed, so an IP-restricted token fails CLOSED).
+                   FORWARDED_ALLOW_IPS is gunicorn's --forwarded-allow-ips (run-gunicorn.sh). Explicit
+                   env, so it outranks every envFrom source; the parent chart's
+                   tp-mcp-gateway.assertTrustedProxies refuses both keys in the config maps and in
+                   extraEnv (no duplicate env name) and refuses "*", a /0 CIDR and "". The literal
+                   "127.0.0.1,::1" is tp-mcp-gateway.gateway.defaultTrustedProxies in the parent (a
+                   sub-chart cannot include a parent helper). KEEP IN SYNC with
+                   templates/lite-deployment.yaml in the parent chart. Keep on upstream re-sync. */}}
+            {{- /* LOCAL TIBCO MOD (PCP-27732): while the ext-public edge is open, the gateway's auth trio PINNED as explicit
+                   env (mcp-stack.openshiftFullServersPinnedAuthEnv): explicit env outranks every envFrom source and lives in
+                   this pod template, so a pod that declares the ext-public port never boots with an open posture, even if
+                   the content-addressed <release>-gateway-cfg-<sha8> it was resolved from is deleted by a later upgrade.
+                   Keys already in mcpContextForge.extraEnv are skipped (no duplicate env names). Nothing is emitted while
+                   the edge is closed. Keep on re-sync. */}}
+            {{- range $k, $v := (include "mcp-stack.openshiftFullServersPinnedAuthEnv" . | fromJson) }}
+            - name: {{ $k }}
+              value: {{ $v | toString | quote }}
+            {{- end }}
+            {{- $gwTrusted := ternary "127.0.0.1,::1" (dig "tpMcpGateway" "gatewayTrustedProxies" "127.0.0.1,::1" (.Values.global | default dict)) $proxyFronts }}
+            - name: TRUSTED_PROXIES
+              value: {{ $gwTrusted | quote }}
+            - name: FORWARDED_ALLOW_IPS
+              value: {{ $gwTrusted | quote }}
 
           ################################################################
           # BULK ENV-VARS - pulled from ConfigMap + Secret
@@ -605,6 +829,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $promMultiproc }}
+            {{- /* PCP-27712: per-worker Prometheus metric files (read-only root filesystem). */}}
+            - name: prometheus-multiproc
+              mountPath: /var/run/prometheus-multiproc
+            {{- end }}
             {{- if include "mcp-stack.fluentbit.enabled" . }}
             # PCP-22768: shared dir where the gateway writes its JSON log file and
             # the fluentbit sidecar tails it.
@@ -624,6 +853,12 @@ spec:
               mountPath: /tls
               readOnly: true
             {{- end }}
+            {{- /* LOCAL TIBCO MOD (PCP-26131): the bundle TLS_EXTRA_CA_CERTS names. Keep on re-sync. */}}
+            {{- if $trustedCa }}
+            - name: trusted-ca
+              mountPath: /etc/mcp-gateway/trusted-ca
+              readOnly: true
+            {{- end }}
             {{- /* LOCAL TIBCO MOD (PCP-20275): generic extra volume-mounts passthrough (the ticket's
                    cert-mount gap; also the vehicle for a future operator mTLS client cert). */}}
             {{- with .Values.mcpContextForge.extraVolumeMounts }}
@@ -633,6 +868,44 @@ spec:
                the gateway container (and before the inlined discovery/tp-mcp-gateway-proxy sidecars below) so it
                cannot reorder/shadow the gateway container. tpl-rendered so values may reference release
                scope. Keep on upstream mcp-stack (github.com/IBM/mcp-context-forge) re-sync. */}}
+        {{- /* LOCAL TIBCO MOD (PCP-28208): a deliberate breaking change. While the tp-mcp-gateway-proxy sidecar
+               (or discovery, which it fronts) fronts the pod, the gateway binds loopback and trusts its loopback
+               callers as the proxy (X-Authenticated-User). Any other container in the pod shares that loopback,
+               so it could act as any user, the administrator included. Hence no extra container there. With the
+               proxy and discovery both off the gateway trusts no loopback caller and the hook works as before.
+               Documented at the hook (values.yaml mcpContextForge.extraContainers, and the parent's values.yaml).
+               Keep on upstream re-sync. */}}
+        {{- if and $proxyFronts .Values.mcpContextForge.extraContainers }}
+        {{- fail "mcp-stack.mcpContextForge.extraContainers is not allowed while the tp-mcp-gateway-proxy sidecar or discovery fronts the pod: a container in the pod shares loopback, and the gateway trusts loopback callers as the proxy. Remove or relocate the container, or turn off both global.tpMcpGateway.tibcoProxy.enabled and global.tpMcpGateway.discovery.enabled." }}
+        {{- end }}
+        {{- /* LOCAL TIBCO MOD (PCP-28208, review rounds 1-2): the same hazard without the proxy. An operator who turns
+               TRUST_PROXY_AUTH / TRUST_PROXY_AUTH_DANGEROUSLY on through mcpContextForge.config,
+               mcpContextForge.secret (where the chart's own defaults live), global.tpMcpGateway.config or
+               mcpContextForge.extraEnv makes the gateway trust X-Authenticated-User from whatever reaches it, and an
+               extra container reaches it over loopback. The gateway reads its settings case-insensitively and as a
+               pydantic bool, so the key is compared upper-cased and the value refuses on any pydantic true spelling
+               (true, 1, t, y, yes, on; any case, trimmed). An extraEnv entry with one of these names that takes its
+               value from valueFrom refuses too: the chart cannot see that value. Any one source refuses
+               (conservative: the template does not replay the env precedence). extraEnvFrom names objects the chart
+               never sees, so it is NOT guarded: documented at the hook. Keep on re-sync. */}}
+        {{- if .Values.mcpContextForge.extraContainers }}
+        {{- $xcTrust := list }}
+        {{- $trustKeys := list "TRUST_PROXY_AUTH" "TRUST_PROXY_AUTH_DANGEROUSLY" }}
+        {{- $truthy := list "true" "1" "t" "y" "yes" "on" }}
+        {{- range $src := list (.Values.mcpContextForge.config | default dict) (.Values.mcpContextForge.secret | default dict) (dig "tpMcpGateway" "config" dict (.Values.global | default dict) | default dict) }}
+        {{- range $k, $v := $src }}
+        {{- if and (has (upper (toString $k)) $trustKeys) (has (lower (trim (toString $v))) $truthy) }}{{- $xcTrust = append $xcTrust (upper (toString $k)) }}{{- end }}
+        {{- end }}
+        {{- end }}
+        {{- range $e := .Values.mcpContextForge.extraEnv | default list }}
+        {{- if has (upper (toString $e.name)) $trustKeys }}
+        {{- if or $e.valueFrom (has (lower (trim (toString $e.value))) $truthy) }}{{- $xcTrust = append $xcTrust (upper (toString $e.name)) }}{{- end }}
+        {{- end }}
+        {{- end }}
+        {{- if $xcTrust }}
+        {{- fail (printf "mcp-stack.mcpContextForge.extraContainers is not allowed while the gateway trusts proxy identity headers (%s turned on, or taken from valueFrom, in mcpContextForge.config, mcpContextForge.secret, global.tpMcpGateway.config or mcpContextForge.extraEnv): a container in the pod reaches the gateway over loopback and could act as any user. Remove or relocate the container, or drop that setting." (join ", " (uniq $xcTrust))) }}
+        {{- end }}
+        {{- end }}
         {{- with .Values.mcpContextForge.extraContainers }}
         {{- tpl (toYaml .) $ | nindent 8 }}
         {{- end }}
@@ -695,6 +968,19 @@ spec:
               value: "/mcp,/rest/mcp,/soap/mcp"
             - name: DISCOVERY_PROBE_NEGATIVE_TTL_MS
               value: "450000"
+            {{- /* LOCAL TIBCO MOD (PCP-27121): the discovery sidecar also trusts the bundle in
+                   global.tibco.mcpHub.trustedCA.certificates. Nothing renders while the value is unset.
+                   KEEP IN SYNC with templates/lite-deployment.yaml. Keep on upstream mcp-stack re-sync. */}}
+            {{- if $trustedCa }}
+            - name: NODE_EXTRA_CA_CERTS
+              value: "/etc/mcp-gateway/trusted-ca/ca.crt"
+            {{- end }}
+          {{- if $trustedCa }}
+          volumeMounts:
+            - name: trusted-ca
+              mountPath: /etc/mcp-gateway/trusted-ca
+              readOnly: true
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -756,6 +1042,25 @@ spec:
               containerPort: {{ $proxyExtPort }}
             - name: cp-internal
               containerPort: {{ $proxyCPPort }}
+            {{- /* LOCAL TIBCO MOD (PCP-27732): the filtered listener the FULL `<pp>/servers` Route targets by
+                   this NAME (through the Service port of the same name). See $publicEdge at the top. */}}
+            {{- if $publicEdge }}
+            - name: ext-public
+              containerPort: {{ $proxyPubPort }}
+            {{- end }}
+          {{- /* LOCAL TIBCO MOD (PCP-27732): TIBCO_PROXY_EXT_PUBLIC_PATH_PREFIX, the <pathPrefix> the ext-public
+                 allowlist is anchored on. The sub-chart cannot read publicApi.pathPrefix, so the parent renders it
+                 into <release>-proxy-ext-public (templates/proxy-ext-public-configmap.yaml) under the same gate.
+                 KEEP IN SYNC: that template's metadata.name. optional: false ON PURPOSE: the proxy refuses to start
+                 with the port set and the prefix key absent, and a pod that cannot start fails CLOSED, where an
+                 optional ref to a missing ConfigMap would start it with no prefix. Like <release>-oauth, the name is
+                 fixed, so a pathPrefix change needs `kubectl rollout restart` (NOTES.txt says so). */}}
+          {{- if $publicEdge }}
+          envFrom:
+            - configMapRef:
+                name: {{ .Release.Name }}-proxy-ext-public
+                optional: false
+          {{- end }}
           env:
             # DATAPLANE_NAME from global.cp.dataplaneId (the recipe dpName is a top-level key the
             # sub-chart can't see; dataplaneId is the stable identifier the orchestrator injects).
@@ -778,16 +1083,37 @@ spec:
               value: "cp-proxy.{{ dig "cp" "resources" "serviceaccount" "namespace" "" (.Values.global | default dict) }}.svc.cluster.local"
             - name: PLATFORM_ADMIN_EMAIL
               value: "mcp-hub-admin@platform.local"
-            {{- /* PCP-23986: trust flag is now a VALUE, matching lite. The default is still
-                   true, so behaviour is unchanged — this only makes the safer posture
-                   REACHABLE for an operator whose cp-proxy/IdM exchange is wired. */}}
-            - name: TIBCO_PROXY_TRUST_CP_NETWORK
-              value: {{ dig "tpMcpGateway" "tibcoProxy" "trustCPNetwork" true (.Values.global | default dict) | quote }}
+            {{- /* LOCAL TIBCO MOD (PCP-28208): no TIBCO_PROXY_TRUST_CP_NETWORK. Trust mode was retired and cp-internal always verifies; a leftover global.tpMcpGateway.tibcoProxy.trustCPNetwork is ignored. Do not re-add it on an upstream re-sync. KEEP IN SYNC with the parent's templates/lite-deployment.yaml. */}}
+            {{- /* LOCAL TIBCO MOD (PCP-26713): which peers may tell the sidecar the client IP
+                   (X-Forwarded-For), and how many hops back it walks. Read from
+                   global.tpMcpGateway.tibcoProxy.* (the sub-chart cannot see the parent's top-level
+                   tibcoProxy.trustedProxies/.trustedHops, which lite reads). The default literal is
+                   the parent's tp-mcp-gateway.tibcoProxy.defaultTrustedProxies and the sidecar's own
+                   default. No `| default` on the list: "" (trust nothing) is a legitimate setting.
+                   KEEP IN SYNC with templates/lite-deployment.yaml in the parent chart. */}}
+            - name: TIBCO_PROXY_TRUSTED_PROXIES
+              value: {{ dig "tpMcpGateway" "tibcoProxy" "trustedProxies" "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7" (.Values.global | default dict) | quote }}
+            - name: TIBCO_PROXY_TRUSTED_HOPS
+              value: {{ dig "tpMcpGateway" "tibcoProxy" "trustedHops" 1 (.Values.global | default dict) | toString | quote }}
+            {{- /* LOCAL TIBCO MOD (PCP-27103): this gateway's own data plane and subscription, from the
+                   global.cp values the orchestrator injects for every capability it installs. dig-guarded
+                   like DATAPLANE_NAME above. KEEP IN SYNC with templates/lite-deployment.yaml in the parent
+                   chart. */}}
+            - name: TIBCO_PROXY_DATAPLANE_ID
+              value: {{ dig "cp" "dataplaneId" "" (.Values.global | default dict) | quote }}
+            - name: TIBCO_PROXY_SUBSCRIPTION_ID
+              value: {{ dig "cp" "subscriptionId" "" (.Values.global | default dict) | quote }}
             {{- /* PCP-23986: listen ports. Same values that render the containerPorts above. */}}
             - name: TIBCO_PROXY_EXT_PORT
               value: {{ $proxyExtPort | quote }}
             - name: TIBCO_PROXY_CP_PORT
               value: {{ $proxyCPPort | quote }}
+            {{- /* LOCAL TIBCO MOD (PCP-27732): set ONLY with the listener; unset, the proxy opens no third listener
+                   (its behaviour before PCP-27732, byte-identical on every other edge). */}}
+            {{- if $publicEdge }}
+            - name: TIBCO_PROXY_EXT_PUBLIC_PORT
+              value: {{ $proxyPubPort | quote }}
+            {{- end }}
             # PCP-20569 (Option B): in-pod discovery routing. The proxy path-routes
             # DISCOVERY_PATH_PREFIX to the in-pod discovery upstream on loopback :8080 — no dedicated
             # discovery Ingress / Service. Hardcoded literal "/_discovery" because the sub-chart can't
@@ -799,6 +1125,7 @@ spec:
             {{- if $discoveryOn }}
             - name: DISCOVERY_PATH_PREFIX
               value: "/_discovery"
+            {{- /* PCP-28208: must stay loopback. The discovery sidecar answers in-pod (loopback) callers only. */}}
             - name: DISCOVERY_UPSTREAM
               value: "http://127.0.0.1:8080"
             {{- end }}
@@ -883,6 +1210,11 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $promMultiproc }}
+        {{- /* PCP-27712: the gateway container's only; no sidecar mounts it. */}}
+        - name: prometheus-multiproc
+          emptyDir: {}
+        {{- end }}
         {{- if .Values.mcpContextForge.pluginConfig.enabled }}
         - name: plugin-config-volume
           configMap:
@@ -907,6 +1239,15 @@ spec:
             items:
               - key: {{ .Values.redis.serverTls.caKey }}
                 path: {{ .Values.redis.serverTls.caKey }}
+        {{- end }}
+        {{- /* LOCAL TIBCO MOD (PCP-26131): the parent chart's trusted-CA ConfigMap. Keep on re-sync. */}}
+        {{- if $trustedCa }}
+        - name: trusted-ca
+          configMap:
+            name: {{ .Release.Name }}-mcp-gateway-trusted-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
         {{- end }}
         {{- /* LOCAL TIBCO MOD (PCP-20275): generic extra volumes passthrough. */}}
         {{- with .Values.mcpContextForge.extraVolumes }}

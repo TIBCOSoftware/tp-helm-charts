@@ -1,0 +1,154 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{/*
+  The BCCE capability grant. ONE Role + RoleBinding per Data Plane -- not per
+  BCCE instance -- bound to the single Data Plane service account
+  (global.tibco.serviceAccount).
+
+  This grant serves TWO populations, because the bcce umbrella chart creates no
+  ServiceAccount, Role or RoleBinding of its own in cp mode and every BCCE pod
+  runs as that same Data Plane service account:
+
+    1. the INSTALLER -- provisioner-agent, which runs as this SA and helm
+       installs/upgrades/uninstalls the umbrella chart;
+    2. the RUNTIME  -- every BCCE service pod and the two oauth2 hook Jobs,
+       which authenticate as this SA on every Kubernetes API call.
+
+  LEAST PRIVILEGE. Every rule below, except the OpenShift Route rule and the HPA
+  headroom rule described further down, is either an INSTALLER verb for a kind
+  the umbrella renders in cp mode, or a RUNTIME verb for one of these callers --
+  the complete list, measured over the product source and confirmed live:
+
+    secrets [get, update]        bcce-cms GsTokenSecretPublisher -- reads and
+                                 replaces ONE Secret, <instance>-bcce-gs-config.
+    secrets [get, create,        the two oauth2-client credential hook Jobs
+             delete]             (infra-oauth-client): a pre-check get, then
+                                 create; delete on error and on uninstall.
+                                 They never update.
+    deployments [list]           bcce-cms KubernetesRuntimeReader,
+    pods [list]                  the CMS runtime view behind Services & Health.
+                                 Label-selected LISTs only -- no get, no watch.
+    persistentvolumeclaims       the storage preflight init containers in
+            [get]                bcce-is / bcce-ps / fsrest, pvc mode only;
+                                 fail-soft ("NOT VERIFIED") without it.
+
+  Installer verbs follow Helm 3 without --wait/--force: get + create + patch
+  (upgrade is a three-way patch) + delete, plus list on secrets for the
+  sh.helm.release.v1.* release records, and list/watch on jobs because helm
+  watches hook Jobs to completion. No BCCE pod writes a Deployment: Start/Stop
+  on the Services & Health page is a recipe update applied as a helm upgrade.
+
+  OpenShift Routes (BCCE-5947) are one of the two rules NOT cut to that
+  installer set (the other is the HPA headroom rule, below). The rule is
+  bwce-role.yaml's, copied verbatim -- routes + routes/custom-host
+  with list, get, create, update, delete, patch, gated on
+  rbac.ingressController.openshiftRouter -- for the up-to-3 web-UI Routes
+  (bcce-as, bcce-pmp, bcce-gs) the umbrella renders on an openshiftRouter Data
+  Plane. BW parity was decided at the BCCE-5947 design gate, over a narrower
+  alternative (routes get + create + patch + delete; routes/custom-host
+  create + update -- the two verbs the OpenShift API checks when a Route sets
+  spec.host, openshift/library-go pkg/route/hostassignment). The bwce, bw5ce,
+  devhub, flogo, mcp-gateway and springboot Roles all grant the same rule. It
+  is NOT confirmed live -- no OpenShift cluster is available to this project.
+
+  Dropped because nothing calls them: namespaces get, pods/log,
+  deployments/scale, gateway.networking.k8s.io/httproutes, and every
+  update/watch/list verb not named above. horizontalpodautoscalers is kept as
+  headroom although the umbrella renders no HPA today.
+
+  Consequences worth knowing before editing:
+  * On a stock Data Plane this Role is not the only grant: <dataPlaneId>-infra
+    (rendered unconditionally) already gives this SA the deployments, pods and
+    secrets verbs above, and the other capability Roles overlap the rest. This
+    file states BCCE's need explicitly so BCCE keeps working if those shared
+    grants are narrowed -- it is not what makes the runtime endpoint work today.
+  * There is no per-service or per-instance scoping. All BCCE services, in
+    every BCCE instance in the namespace, are one identity, shared with the
+    installer and with every other capability's RoleBinding on this SA.
+  * Subresources are NOT covered by their parent resource. pods/log is not
+    implied by pods, and deployments/scale is not implied by deployments.
+    Adding a caller of either needs its own rule, or it 403s silently.
+
+  ORDERING HAZARD: this file grants no serviceaccounts, roles or rolebindings,
+  because the chart no longer creates them. Applying it against a BCCE umbrella
+  chart that still ships per-service RBAC makes helm install fail with an RBAC
+  escalation error, and upgrading an instance that already owns such objects
+  ORPHANS them (helm cannot delete them, logs and continues). The orphans need
+  their own cleanup path.
+*/}}
+
+{{- if .Values.rbac.bcce -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "dp-configure-namespace.dataPlaneId" . }}-bcce
+  labels:
+    {{- include "dp-configure-namespace.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["configmaps", "services"]
+  verbs: ["get", "create", "patch", "delete"]
+
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "create", "patch", "delete"]
+# RUNTIME-ONLY: CMS lists the instance's pods. Nothing creates a pod directly.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "create", "patch", "delete"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "create", "delete"]
+# HEADROOM -- the umbrella renders no HorizontalPodAutoscaler today.
+- apiGroups: ["autoscaling"]
+  resources: ["horizontalpodautoscalers"]
+  verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+# INSTALLER-ONLY: up to 4 Ingresses -- the 3 web-UI Ingresses (bcce-as, bcce-pmp,
+# bcce-gs; nginx, traefik or haProxy) and the bcce-cms CP agent-route Ingress.
+- apiGroups: ["networking.k8s.io"]
+  resources: ["ingresses"]
+  verbs: ["get", "create", "patch", "delete"]
+{{- if .Values.rbac.ingressController.traefik }}
+- apiGroups: ["traefik.io"]
+  resources: ["middlewares"]
+  verbs: ["get", "create", "patch", "delete"]
+{{- end }}
+{{- if .Values.rbac.ingressController.openshiftRouter }}
+# INSTALLER-ONLY: up to 3 web-UI Routes (bcce-as, bcce-pmp, bcce-gs) on an
+# openshiftRouter Data Plane (BCCE-5947). Verbs copied verbatim from
+# bwce-role.yaml (BW parity, BCCE-5947 gate) -- wider than the installer set;
+# see the header. routes/custom-host is what authorizes each Route's spec.host.
+- apiGroups: ["route.openshift.io"]
+  resources: ["routes", "routes/custom-host"]
+  verbs: ["list", "get", "create", "update", "delete", "patch"]
+{{- end }}
+
+---
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "dp-configure-namespace.dataPlaneId" . }}-bcce
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "dp-configure-namespace.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "dp-configure-namespace.dataPlaneId" . }}-bcce
+subjects:
+- kind: ServiceAccount
+  name: {{ include "dp-configure-namespace.serviceAccount" . | quote }}
+  namespace: {{ include "dp-configure-namespace.primaryNamespaceName" . | quote }}
+
+{{- end -}}

@@ -30,6 +30,12 @@ against. Only its `if` guard gained the two `empty` clauses that make the six ro
 
 Path composition is NOT the sibling "prefix + literal tail" — see tp-mcp-gateway.privateRoutePath
 in _helpers.tpl for why this chart re-anchors the Hub-composed path instead.
+
+PCP-25655: every object here carries platform.tibco.com/private-route-exposure
+("shared" | "possible" | "not-detected"), plus a platform.tibco.com/private-route-warning annotation
+when shared or possible — see tp-mcp-gateway.privateRouteExposure. Reporting only; a shared class is
+legal and never fails. The operator's routeResources.ingress.annotations are merged WITHOUT that
+warning key, so a supplied value cannot duplicate it or silence it.
 */ -}}
 {{- if .Values.haproxy.enabled -}}
 {{- $svcName := include "tp-mcp-gateway.serviceName" . -}}
@@ -50,12 +56,16 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+    {{- include "tp-mcp-gateway.privateRouteExposureLabel" (dict "ctx" $ "selector" "ingress") | nindent 4 }}
   annotations:
+    {{- with include "tp-mcp-gateway.privateRouteExposureWarning" (dict "ctx" $ "selector" "ingress") }}
+    {{- . | nindent 4 }}
+    {{- end }}
     haproxy.org/cors-enable: "true"
     haproxy.org/load-balance: leastconn
     haproxy.org/src-ip-header: X-Real-IP
     ingress.kubernetes.io/path-rewrite: {{ $path }}/(.*) /\1
-    {{- with $rr.ingress.annotations }}
+    {{- with omit ($rr.ingress.annotations | default dict) "platform.tibco.com/private-route-warning" }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
@@ -85,13 +95,17 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+    {{- include "tp-mcp-gateway.privateRouteExposureLabel" (dict "ctx" $ "selector" "ingress") | nindent 4 }}
   annotations:
+    {{- with include "tp-mcp-gateway.privateRouteExposureWarning" (dict "ctx" $ "selector" "ingress") }}
+    {{- . | nindent 4 }}
+    {{- end }}
     nginx.ingress.kubernetes.io/use-regex: "true"
     nginx.ingress.kubernetes.io/rewrite-target: /$1
     nginx.ingress.kubernetes.io/x-forwarded-prefix: {{ $path }}
     nginx.ingress.kubernetes.io/proxy-buffer-size: 16k
     nginx.ingress.kubernetes.io/proxy-body-size: "200m"
-    {{- with $rr.ingress.annotations }}
+    {{- with omit ($rr.ingress.annotations | default dict) "platform.tibco.com/private-route-warning" }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
@@ -120,6 +134,11 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+    {{- include "tp-mcp-gateway.privateRouteExposureLabel" (dict "ctx" $ "selector" "ingress") | nindent 4 }}
+  {{- with include "tp-mcp-gateway.privateRouteExposureWarning" (dict "ctx" $ "selector" "ingress") }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   stripPrefix:
     prefixes:
@@ -132,9 +151,13 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+    {{- include "tp-mcp-gateway.privateRouteExposureLabel" (dict "ctx" $ "selector" "ingress") | nindent 4 }}
   annotations:
+    {{- with include "tp-mcp-gateway.privateRouteExposureWarning" (dict "ctx" $ "selector" "ingress") }}
+    {{- . | nindent 4 }}
+    {{- end }}
     traefik.ingress.kubernetes.io/router.middlewares: {{ $ns }}-{{ $svcName }}-private-stripprefix@kubernetescrd
-    {{- with $rr.ingress.annotations }}
+    {{- with omit ($rr.ingress.annotations | default dict) "platform.tibco.com/private-route-warning" }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
@@ -167,9 +190,13 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+    {{- include "tp-mcp-gateway.privateRouteExposureLabel" (dict "ctx" $ "selector" "ingress") | nindent 4 }}
   annotations:
+    {{- with include "tp-mcp-gateway.privateRouteExposureWarning" (dict "ctx" $ "selector" "ingress") }}
+    {{- . | nindent 4 }}
+    {{- end }}
     haproxy.router.openshift.io/rewrite-target: /
-    {{- with $rr.ingress.annotations }}
+    {{- with omit ($rr.ingress.annotations | default dict) "platform.tibco.com/private-route-warning" }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
@@ -195,6 +222,11 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+    {{- include "tp-mcp-gateway.privateRouteExposureLabel" (dict "ctx" $ "selector" "gwapi") | nindent 4 }}
+  {{- with include "tp-mcp-gateway.privateRouteExposureWarning" (dict "ctx" $ "selector" "gwapi") }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   parentRefs:
     - name: {{ $rr.gatewayapi.gatewayName }}

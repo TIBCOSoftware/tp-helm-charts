@@ -10,6 +10,142 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Security
 
+#### **An image tag and a digest from different builds no longer compose** ([PCP-28528])
+
+- `mcp-stack.image` compares an effective `tag`/`digest` pair to the pair the tp-mcp-gateway parent ships, read from
+  the parent's generated `tp-mcp-gateway.imagePins` define (named templates are shared with sub-charts, and the
+  parent's definition wins). A shipped digest beside a tag that is not its own was inherited from the defaults (Helm
+  merges values key by key) and is dropped: the image renders tag-only, the build the tag names, unpinned. The
+  parent's own tag beside a digest it does not ship fails the render, naming the image's values keys and the
+  remedies (pin-preserving first).
+- **Breaking** (under the parent): a mirror's digest kept beside the chart's own tag now fails; set the mirror's own
+  tag beside its digest, or `tag: ""` for digest-only.
+- New `templates/_image-pins-fallback.tpl` defines `tp-mcp-gateway.imagePins` as `{}`, so a standalone mcp-stack
+  install checks nothing and renders as before. It and the pairing block in `templates/_helpers.tpl` are LOCAL TIBCO
+  MODs: re-apply both on an upstream re-vendor.
+
+#### **The tp-mcp-gateway-proxy sidecar never runs in network trust; no extra container beside it** ([PCP-28208])
+
+- `TIBCO_PROXY_TRUST_CP_NETWORK` is no longer rendered: the sidecar's cp-internal listener always verifies Control
+  Plane tokens (or answers 503 without `global.cp.dataplaneId`, `global.cp.subscriptionId` and
+  `global.cp.resources.serviceaccount.namespace`). A leftover `global.tpMcpGateway.tibcoProxy.trustCPNetwork` is
+  ignored and never fails the render.
+- **Breaking:** `mcpContextForge.extraContainers` now fails the render while the sidecar or discovery fronts the pod
+  (`global.tpMcpGateway.tibcoProxy.enabled` or `global.tpMcpGateway.discovery.enabled`; the parent chart turns
+  discovery on by default). The gateway then binds loopback and trusts its loopback callers as the sidecar, and any
+  container in the pod shares that loopback. Move such a container to its own pod, or turn both flags off. It also
+  fails while `TRUST_PROXY_AUTH` or `TRUST_PROXY_AUTH_DANGEROUSLY` is on (any key case; `true`, `1`, `t`, `y`, `yes`
+  or `on`, any case) in `mcpContextForge.config`, `mcpContextForge.secret`, `global.tpMcpGateway.config` or
+  `mcpContextForge.extraEnv`, or is an `extraEnv` entry using `valueFrom` (`extraEnvFrom` is not checked).
+- The fluent-bit OTel output (`global.tibco.logging.fluentbit.otel.host` / `.port`), rendered raw into fluent-bit's
+  config, is validated: no whitespace or line break in the host, a port 1-65535, and no loopback host while the
+  sidecar fronts the pod (a best-effort check of the literal, alternate spellings, `*.localhost` names and an IPv6
+  zone suffix included; a DNS name that resolves
+  to loopback cannot be seen at render time).
+
+#### **A render that cannot see the cluster no longer generates secrets or certificates** ([PCP-27135])
+
+The gateway's five secrets (the empty `mcpContextForge.secret` keys `JWT_SECRET_KEY`,
+`AUTH_ENCRYPTION_SECRET`, `PLATFORM_ADMIN_PASSWORD`, `BASIC_AUTH_PASSWORD` and
+`DEFAULT_USER_PASSWORD`), the bundled Redis password, the bundled Redis server certificate and the
+nginx certificate are generated on the first install and reused on every upgrade, which needs a
+render that can see the cluster. A render that cannot (`helm template`, a client-side `--dry-run`, a
+GitOps tool that renders with `helm template`) generated new values instead, and applying its output
+replaced the installed ones; `AUTH_ENCRYPTION_SECRET` protects what the gateway stores in its
+database. Such a render now fails, naming every option still to set, each a Secret you create and
+keep (for an installed release, copy the current values into it first):
+
+- `mcpContextForge.existingSecret` (new): a Secret holding the five gateway keys. The chart then
+  neither generates nor renders them, and the gateway and its migration Job read them from it.
+- `redis.auth.existingSecret` (or `redis.auth.password`), `redis.serverTls.existingSecret` and
+  `tls.certificate.existingSecret`, as before.
+
+Naming the Secret the chart generates is refused while that site is on (with the site off, e.g. a
+cert-manager Certificate under the default name with `selfSigned.enabled: false`, the name is free).
+Diff steps that render without the cluster (the helm-diff plugin, `helmfile diff`/`apply`) stop on
+this refusal too. A render that can see the cluster (`helm install`, `helm upgrade`,
+`--dry-run=server`) is unchanged, with one new read: a first install reads the release namespace's
+`kube-root-ca.crt` ConfigMap (failing that, its `default` ServiceAccount, the release Namespace or the
+`default` Namespace) to tell a live cluster from a blind render. An installer that may not read it stops
+on Helm's Forbidden error; naming the Secrets avoids the read.
+
+**The gateway's keys come from one source, and an upgrade keeps the values the pods read.** The gateway
+and its migration Job read each of the five keys through one explicit `env` entry, from
+`<fullname>-gateway-secret` or from the Secret named in `mcpContextForge.existingSecret`, so no config map
+or `extraEnvFrom` source can shadow them. The option together with an inline `mcpContextForge.secret`
+value refuses, and so does any of the five in `mcpContextForge.config`, the parent's
+`global.tpMcpGateway.config` or `mcpContextForge.extraEnv`: remove it from there and set it under
+`mcpContextForge.secret` (or in the option's Secret). An upgrade reads, per key, the values the gateway's
+pods read now from the live gateway Deployment of either mode, or, with no Deployment (a reinstall), from
+the chart's own Secret, else the other mode's. Between the chart's own Secrets the chart writes those
+values into the one it uses, so a lite/full switch never brings back keys the other mode's Secret kept.
+With a value the operator owns on either side, the chart never copies it, and the render refuses until
+the Secret it uses holds the same five values; naming an option whose Secret holds other values refuses
+too. A key the pods read no value for, or one shorter than 32 characters, refuses rather than be
+generated or replaced (PCP-20165's replacement now applies only with no Deployment). Two chart Secrets
+that disagree with no Deployment, a value kubelet computes (`$(`, a `valueFrom` other than `secretKeyRef`
+and `configMapKeyRef`), two gateway Deployments that disagree and a `pre-*` `migration.hookPhase` on a
+render that changes the source all refuse, each naming a remedy; both live gateway Deployments are
+checked for a value the render cannot compute before they are compared. A chart Secret without
+`AUTH_ENCRYPTION_SECRET` (with no Deployment) refuses: a new at-rest key would make data stored under the
+old one unreadable. Full mode rolls its pods once, on the upgrade that moves the keys to `env`.
+
+**The keys record, on by default since PCP-27253.** `global.tpMcpGateway.experimentalKeysRecord`
+(default `true`) turns on ConfigMap `<release>-mcp-gateway-secret-keys-record` (written by every render, no
+data, kept on `helm uninstall`, annotation `platform.tibco.com/keys-held-in`), which carries the Secret the
+keys are held in across a release with no Deployment. `false` turns it off: no render then reads or writes
+it, and a record a render left with it on is ignored. On:
+- a reinstall reads the Secret the record names, and a live Deployment that disagrees with the record
+  refuses, naming both;
+- a record naming a Secret that is gone refuses, with a live Deployment only for a Secret that is not one
+  of the chart's two (it can come back with other content: re-create it with the values the data uses, or
+  delete the record);
+- with no Deployment, a record naming one of the chart's Secrets while the Secret the render uses holds
+  other values refuses, naming both, and copies neither over the other;
+- a key does not change while the keys move between Secrets: a render that moves them (a lite/full switch)
+  refuses a `mcpContextForge.secret` value other than the one the pods read, or than the one the record's
+  Secret holds (set that key there first); switch first, then set the new value in a separate upgrade;
+- pods that read the keys from both chart Secrets, with no record yet, refuse until the Secret the render
+  uses holds the values they read;
+- a reinstall that removes `mcpContextForge.existingSecret` while the chart's Secret from before the option
+  holds other values refuses (the record names the option's Secret).
+
+**A render after a `helm rollback` never writes older keys over newer ones** ([PCP-27253]). The gateway
+Secret (and the lite one) now carries `platform.tibco.com/keys-generation`, an integer the render that
+writes it sets: unchanged when it writes the same values and is already the newer of the two chart
+Secrets, else one above the greater; none when it holds none of the keys or the render cannot see the
+cluster. A rollback re-applies an older revision's Secret with its older number, while the other mode's
+kept Secret keeps its newer one, so the next render refuses when the values in use come from one chart
+Secret while the other carries a greater number and another value, naming both and the remedies. A
+rollback within one mode, with no newer copy left, still brings the older keys back (a known limit).
+
+**With the option named and no Deployment and no record, kept chart Secrets are compared** ([PCP-27253]).
+Each is classified as a whole: one holding none of the five keys is not compared (a GitOps reinstall
+renders); one holding any carries all five, this mode's first. Two such Secrets must agree on every key,
+the carrier must hold `AUTH_ENCRYPTION_SECRET`, and `mcpContextForge.existingSecret`'s Secret must exist and
+hold the carrier's values; otherwise the render refuses, naming the remedies.
+
+**A `pre-*` `migration.hookPhase` refuses when its Job would run on other keys** ([PCP-27253]): when the
+chart's Secret does not already hold, for a key, the value the gateway is given (a first install, a key
+generated or rotated in that render, a render that cannot see the cluster), or that value differs from the
+one the gateway ran with (on every live Deployment; a key read from a source the chart cannot compute, such
+as a `fieldRef`, counts as possibly rotated). With `mcpContextForge.existingSecret` named the Job reads the
+operator's Secret, and the rule does not apply, except that a Secret it names that cannot be found refuses
+(the Job would run with none of the keys). Only the phase of the operation counts: `pre-install` on an
+install, `pre-upgrade` on an upgrade.
+
+**The nginx certificate is no longer replaced on every upgrade.** With `tls.enabled` and
+`tls.certificate.selfSigned.enabled`, `tls-stack.yaml` generated a new certificate on every render, so
+every `helm upgrade` replaced it. It is now generated on the first install and reused while it is
+valid and its `selfSigned` settings are unchanged: the Secret records both (annotations
+`mcp-stack.tibco.com/selfsigned-inputs` and `mcp-stack.tibco.com/not-after`), and an upgrade with half
+the lifetime or less left, or after a settings change (its host names, IP addresses, common name or
+lifetime), generates a new one. The nginx Deployment
+carries a `checksum/nginx-tls-cert` annotation of the certificate, so a renewal restarts nginx on it. A
+certificate stored by an older chart carries no record and is regenerated once. It is kept on `helm uninstall`
+(`helm.sh/resource-policy: keep`), like the bundled Redis certificate. To rotate it at any time, delete
+`<fullname>-nginx-tls-cert`, then upgrade.
+
 #### **Bundled Redis no longer ships a hardcoded default password** ([PCP-25210])
 
 `redis.auth.password` defaulted to the literal `"change-me-redis"`, so any full-mode install
@@ -40,6 +176,15 @@ the bundled Redis at all. This affects only a standalone full-mode install of th
 chart.
 
 ### Added
+
+#### **The gateway pod rolls when the parent's VS-open waiver is flipped** ([PCP-28396], LOCAL TIBCO MOD)
+
+`templates/deployment-mcpgateway.yaml` adds a `checksum/vs-open-waiver` pod-template annotation while the
+parent tp-mcp-gateway chart's `global.tpMcpGateway.auth.vsOpenOverridesGlobalAuth` is `true`. The parent puts
+`MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH` into the data of its `<release>-gateway-cfg-<sha8>` ConfigMap without
+changing that ConfigMap's name, so without the annotation a flip would update it in place and running pods
+would keep the old setting. Read from `global` only; absent when the value is off and when this chart renders
+on its own, so those renders are unchanged. Re-apply on upstream re-sync.
 
 #### **`postgres.backup.preUpgrade.enabled` — a pre-upgrade `pg_dump` on ordinary chart upgrades, opt-in** ([PCP-23832])
 
@@ -98,6 +243,55 @@ Both triggering conditions are false by default, so **no ConfigMap appears on a 
 the default render is unchanged.
 
 ### Fixed
+
+#### **A plugin-config change rolls the gateway pods** (PCP-28566, LOCAL TIBCO MOD)
+
+`templates/deployment-mcpgateway.yaml` mounts the plugins ConfigMap at `/app/plugins/config.yaml` with
+`subPath`, which never receives an in-place update, and the gateway reads that file once at boot. The pod
+template had no checksum of it, so an upgrade that changed only the plugin configuration (for example
+OutputLengthGuardPlugin `enforce` -> `disabled`) updated the ConfigMap and left every running pod on the old
+config. The pod template now carries `checksum/plugins-config` (the rendered
+`configmap-gateway-plugin.yaml`) while `mcpContextForge.pluginConfig.enabled`, as lite mode already does.
+First render after upgrade adds the annotation, so it rolls the pods once.
+
+#### **`OBSERVABILITY_ENABLED` follows configuration; `global.otel.enabled` controls only the OTLP export** ([PCP-27711], LOCAL TIBCO MOD)
+
+`OBSERVABILITY_ENABLED` turns the gateway's in-database recording of per-call traces and metrics on or
+off. `templates/deployment-mcpgateway.yaml` hard-coded it to `"true"` as an explicit container `env`
+entry inside the `global.otel.enabled` block, and an explicit entry beats every `envFrom` source, so a
+value set in `mcpContextForge.config` (or in the parent's shared `<release>-gateway-cfg-<sha8>` map)
+was rendered into its ConfigMap and then ignored: recording could not be turned off while OTLP export
+was on. The entry is removed, and the value comes from `envFrom` like every other setting.
+
+- `values.yaml` defaults the key to `""` (upstream ships `"false"`), meaning "follow
+  `global.otel.enabled`". `"auto"` (any case, trimmed) means the same.
+- `templates/configmap-gateway.yaml` renders `global.otel.enabled` (`"true"` / `"false"`, read with
+  the same `dig` and default as the deployment) when `mcpContextForge.config` leaves the key unset,
+  empty or `"auto"`. The parent resolves the same sentinel in its shared map and in lite, so the
+  gateway never receives `""` / `"auto"` (pydantic rejects them for its bool field).
+  An install that configures nothing therefore records exactly as before.
+- **Upgrade note:** `helm upgrade --reuse-values` replays the previous release's coalesced values,
+  which carry the old `"false"` default. With the hard-coded entry gone, such an upgrade stops
+  recording even with OTLP export on (the parent's NOTES warn). Set the parent's
+  `global.tpMcpGateway.config.OBSERVABILITY_ENABLED` to `"auto"` (follow otel) or `"true"` on the
+  upgrade to keep it. MCP Hub's recipe pins the shared key to `"auto"` for the gateways it installs,
+  which keeps their old behaviour, otel-off gateways included. Any explicit value already in an
+  override file now takes effect (before, it was ignored); check override files on upgrade.
+- `templates/job-migration.yaml` sets `OBSERVABILITY_ENABLED: "false"` as explicit env (it beats both
+  envFrom maps), so the migration Job keeps recording off, as it ran before, whatever the gateway pods
+  resolve.
+- A null value (Helm 3 keeps one) is UNSET in every path: a null shared key falls through to the
+  per-mode map, then to `global.otel.enabled`.
+- MCP Hub's recipe emits its `"auto"` pin only for a pinned gateway chart that resolves it
+  (`>= 1.23.0-alpha.94`, the first tp-mcp-gateway chart a release-alpha cut can publish with it, held in the
+  recipe's `mcpGateway.observabilityAutoMinChartVersion`); an older chart would hand `"auto"` to a FULL otel-off gateway, which
+  fails. A `helmChartVersion` that is not GA `X.Y.Z`, numeric `X.Y.Z-alpha.N` or a feature-lane `X.Y.Z-0.<lane>.<N>`
+  (empty, `latest`, a range, a branch-tail alpha) gets no pin and never fails the Hub render.
+- A change to `mcpContextForge.config` alone rewrites a fixed-name ConfigMap and does not roll the
+  pods; the parent's shared map is content-addressed and does.
+
+Guards: `dev/mcp-gateway-render-tests/observability-recording-assert.sh` and the helm-unittest suites
+`unittest/{mcp-stack,parent}/observability_recording_test.yaml`.
 
 #### **One backup window, five agreeing gates — the drift that could HANG a pg17 → pg18 upgrade** ([PCP-23832])
 

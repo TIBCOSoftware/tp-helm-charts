@@ -230,14 +230,32 @@ spec:
             port:
               number: 80
         # The authorize leg. `[^/]+` is the GATEWAY id: the gateway advertises
-        # `<APP_ROOT_PATH>/oauth/authorize/<gw_id>` to clients (tp-mcp-gateway
-        # tool_service.py:2042-2046). It cannot span a `/`, so this admits exactly one id
+        # `/oauth/authorize/<gw_id>` to clients — ROOT-relative, NOT APP_ROOT_PATH-prefixed
+        # (PCP-25555). It cannot span a `/`, so this admits exactly one id
         # segment and cannot walk into another route. Shapes confirmed against PCP-25403's
         # measured traefik rules: `Path <pp>/oauth/callback` and
         # `PathRegexp ^<pp>/oauth/authorize/[^/%]+/?$`.
         # `[^/%]+`, excluding `%` for the same reason as the servers rule above (PCP-25403's
         # percent-encoded traversal finding) — see that rule's comment for why it is defence in
         # depth on nginx specifically rather than a fix for a reachable bypass.
+        {{- /* ⚠️ PCP-25555 CORRECTION, measured, kept non-rendered so it costs no manifest bytes.
+               This comment used to say the gateway advertises `<APP_ROOT_PATH>/oauth/authorize/
+               <gw_id>`, citing tp-mcp-gateway tool_service.py:2042-2046. BOTH halves were wrong.
+               The citation has drifted (those lines are content-security scanning on the pinned
+               image branch), and the real emission sites are in mcpgateway/main.py (lines 11489 and 12279 when measured
+               on image releases-1.22-000f704; line numbers drift, so grep for the string
+               `authorization_endpoint="/oauth/authorize/` instead), both `WWW-Authenticate:
+               OAuth realm="mcp-gateway",
+               authorization_endpoint="/oauth/authorize/{gateway_id}"` — a hardcoded ROOT-RELATIVE
+               literal with NO app_root_path interpolation. So the advertised authorize URL does not
+               depend on APP_ROOT_PATH, and the RFC 9728 PRM document URL was the ONLY public URL
+               that ever carried APP_ROOT_PATH — which is the one PCP-25555 fixed. Do not re-derive
+               a prefixed authorize URL from this file.
+               ⚠️ SCOPE OF THAT CLAIM: the rule below is `<pp>/oauth/authorize/...`, so it matches the
+               root-relative advertised URL ONLY when publicApi.pathPrefix is EMPTY. With a non-empty
+               prefix (e.g. a Hub-deployed /tibco/mcp-gateway/<id>) the edge routes the PREFIXED path
+               while the gateway still advertises the root-relative one -- a pre-existing mismatch that
+               PCP-25555 neither causes nor fixes, and is outside this change. */}}
         path: {{ $ppRe }}/oauth/authorize/[^/%]+/?$
         pathType: ImplementationSpecific
 {{- else }}

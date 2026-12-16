@@ -19,7 +19,8 @@ ONE path, matched as an element-boundary prefix — openshift/router util.go Gen
 annotation and no config snippet. So the exact `/servers/<id>/(mcp|sse|message)` rule the traefik/nginx
 edges carry is not expressible, and this renders the Gateway API Core-tier shape (gateway-public.yaml
 TIER 2), one Route per path:
-    <pp>/servers                 the MCP client transports (LITE ONLY, see PCP-26950 below)
+    <pp>/servers                 the MCP client transports (LITE; FULL only on the filtered ext-public
+                                 listener, see PCP-26950 / PCP-27732 below)
     <pp>/oauth/callback          the OAuth redirect target (OAUTH_REDIRECT_URI points here)
     <pp>/oauth/authorize         the OAuth authorize entry point
     <wellKnownPrefix><pp>        RFC 9728 discovery, well-known-first (PCP-19809)
@@ -31,19 +32,34 @@ inside a published prefix reach the gateway un-normalised. No escape hatch: the 
 a route each of them used to ship, and this edge never had one. An operator who needs more adds a Route of
 their own.
 
-PCP-26950 — A FULL GATEWAY IS PUBLISHED ONLY ON THE PRIVATE PATH ON THIS EDGE. A Route cannot express the
-exact per-server path (above), so a `<pp>/servers` Route would publish the gateway's registry paths along
-with its MCP transports, and those belong to the private CP->DP route (private-route.yaml, which is what
-the Hub's Try it uses, never this edge). So on FULL the `<pp>/servers` Route is not rendered at all; OAuth
-and discovery stay, and LITE is unchanged. The cost is real: a FULL gateway has no public MCP endpoint
-behind the OpenShift router. For public MCP access use a LITE gateway, or an Ingress controller that can
-express the exact per-server path (traefik, nginx, haProxy). Gated on lite.enabled, the one switch
-mode-validate.yaml makes exclusive. Do not add the Route back on FULL without an edge that can refuse the
-registry paths; dev/mcp-gateway-render-tests/full-gw-public-edge-assert.sh is the guard.
+PCP-26950 / PCP-27732 — A FULL GATEWAY'S `<pp>/servers` ROUTE EXISTS ONLY ON THE FILTERED `ext-public` LISTENER.
+A Route cannot express the exact per-server path (above), so a `<pp>/servers` Route to the shared `external`
+port would publish the gateway's registry paths along with its MCP transports, and those belong to the
+private CP->DP route (private-route.yaml, which is what the Hub's Try it uses, never this edge). PCP-26950
+therefore rendered no FULL `<pp>/servers` Route at all. PCP-27732 supplies the edge that can refuse the
+registry paths: the tp-mcp-gateway-proxy sidecar's third listener, `ext-public`, which refuses (404, never
+proxied) every path but ^<pp>/servers/<id>/(mcp/?|sse|message)$ on the decoded path, after refusing any
+percent-encoding or non-pchar byte. On FULL the `<pp>/servers` Route renders ONLY under
+tp-mcp-gateway.openshiftFullServersRoute and then targets that listener by NAME, never `external`:
+  * the gate is a strict subset of tp-mcp-gateway.openshiftFullServersEdge, the one template that also opens
+    the listener, sets its env and Service port (mcp-stack) and renders <release>-proxy-ext-public: a Route
+    without the filter behind it cannot render. Off when no proxy fronts the pod (the Route would reach the
+    raw gateway), with global.tpMcpGateway.tibcoProxy.extAllowlist=off (the PCP-26950 posture), when the
+    gateway's EFFECTIVE auth posture does not demand a token or cannot be resolved at render time (an operator
+    mcp-stack.mcpContextForge.extraEnvFrom, an extraEnv valueFrom; that closes the listener too), and with the
+    effective APP_ROOT_PATH drifting from publicApi.pathPrefix or unresolvable (NOTES.txt says which);
+  * the named targetPort resolves per pod, so an old pod (no filter) is never an endpoint during a rollout,
+    and a pinned older proxy image never binds the port: the router answers 503, closed, never open.
+The four other Routes stay on `external`, byte-identical. LITE is unchanged (its `<pp>/servers` Route is on
+`external` with no filter: the documented TIER 2 residual). Guards:
+dev/mcp-gateway-render-tests/openshift-full-servers-edge-assert.sh (the gate matrix),
+full-gw-public-edge-assert.sh and openshift-public-route-assert.sh (the Route composed with the proxy policy:
+the registry paths stay refused).
 
 TARGET PORT. Read tp-mcp-gateway.publicRouteTargetPort before touching it: a Route selects an endpoint
 by Service port NAME or POD port number, never by Service port number, so the literal `80` the Ingress
-templates use would serve 503 here.
+templates use would serve 503 here. The FULL `<pp>/servers` Route alone names `ext-public` (the Service port of
+that name, whose targetPort is the proxy's container port of that name; PCP-27732).
 
 NO REWRITE. The gateway serves the full path, exactly as every other public edge forwards it. An
 operator-supplied rewrite-target is refused rather than merged: on the <pp>/servers Route it would map
@@ -86,16 +102,19 @@ traffic keeps flowing to the same Service — until it is deleted, which re-acti
 {{- end -}}
 {{- $ann := merge (deepCopy $opAnn) (dict "haproxy.router.openshift.io/timeout" "300s") -}}
 {{- $targetPort := include "tp-mcp-gateway.publicRouteTargetPort" . -}}
-{{- /* PCP-26950: the `<pp>/servers` Route is LITE-only (see the header). A FULL gateway keeps the four below. */ -}}
+{{- /* PCP-26950 / PCP-27732: the `<pp>/servers` Route renders on LITE, and on FULL only behind the filtered
+       ext-public listener (see the header). Each entry is (name suffix, path, targetPort). */ -}}
 {{- $routes := list -}}
 {{- if .Values.lite.enabled -}}
-{{- $routes = append $routes (list "" (printf "%s/servers" $pp)) -}}
+{{- $routes = append $routes (list "" (printf "%s/servers" $pp) $targetPort) -}}
+{{- else if eq (include "tp-mcp-gateway.openshiftFullServersRoute" .) "true" -}}
+{{- $routes = append $routes (list "" (printf "%s/servers" $pp) "ext-public") -}}
 {{- end -}}
-{{- $routes = append $routes (list "-oauth-callback" (printf "%s/oauth/callback" $pp)) -}}
-{{- $routes = append $routes (list "-oauth-authorize" (printf "%s/oauth/authorize" $pp)) -}}
-{{- $routes = append $routes (list "-wellknown" (printf "%s%s" $wk $pp)) -}}
+{{- $routes = append $routes (list "-oauth-callback" (printf "%s/oauth/callback" $pp) $targetPort) -}}
+{{- $routes = append $routes (list "-oauth-authorize" (printf "%s/oauth/authorize" $pp) $targetPort) -}}
+{{- $routes = append $routes (list "-wellknown" (printf "%s%s" $wk $pp) $targetPort) -}}
 {{- if $pp -}}
-{{- $routes = append $routes (list "-wellknown-pathfirst" (printf "%s%s" $pp $wk)) -}}
+{{- $routes = append $routes (list "-wellknown-pathfirst" (printf "%s%s" $pp $wk) $targetPort) -}}
 {{- end -}}
 {{- range $routes }}
 ---
@@ -119,7 +138,7 @@ spec:
     name: {{ $svcName }}
     weight: 100
   port:
-    targetPort: {{ $targetPort }}
+    targetPort: {{ index . 2 }}
   tls:
     termination: edge
   wildcardPolicy: None

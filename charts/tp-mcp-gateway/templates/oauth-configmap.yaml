@@ -8,15 +8,37 @@ to the gateway via `mcp-stack.mcpContextForge.extraEnvFrom` (set in values.yaml)
 extraEnvFrom entry is ordered AFTER the sub-chart's own gateway-config ConfigMap in `envFrom`,
 its keys override the sub-chart placeholders.
 
-Keys (each rendered only when its source resolves, so this is additive / no-regression):
+Keys. APP_DOMAIN and OAUTH_REDIRECT_URI render only when their source resolves (additive /
+no-regression); APP_ROOT_PATH renders UNCONDITIONALLY — see why below, it is not the same case:
   APP_DOMAIN     — bare public origin (scheme://host). Overrides the sub-chart placeholder
                    (https://gateway.local). Lite mode sets this inline instead.
-  APP_ROOT_PATH  — the PUBLIC mount prefix (publicApi.pathPrefix). The sub-chart hardcodes
-                   APP_ROOT_PATH to the INTERNAL CP->DP HAProxy prefix
-                   (/tibco/agent/integration/mcp-gateway), which is NOT the public mount and makes
-                   the advertised RFC 9728 resource non-routable. We override it ONLY when
-                   publicApi.pathPrefix is set, so the default-root full deployment keeps the
-                   sub-chart value unchanged.
+  APP_ROOT_PATH  — the PUBLIC mount prefix (publicApi.pathPrefix), emitted UNCONDITIONALLY,
+                   INCLUDING the empty string (PCP-25555).
+                   ⚠️ IT IS NOT A SUB-CHART HARDCODE, whatever this comment used to claim. The
+                   vendored sub-chart's own default is `APP_ROOT_PATH: ""`
+                   (charts/mcp-stack/values.yaml, APP_ROOT_PATH). The INTERNAL CP->DP HAProxy literal
+                   /tibco/agent/integration/mcp-gateway is a PARENT overlay —
+                   mcp-stack.mcpContextForge.config.APP_ROOT_PATH, in values.yaml — copied from
+                   haproxy.pathPrefix (values.yaml). Anyone who greps the vendored
+                   sub-chart to confirm the defect finds "" and wrongly concludes there is none.
+                   WHY UNCONDITIONAL: in full mode an ABSENT key is NOT neutral — it lets that
+                   parent pin win by envFrom last-wins (charts/mcp-stack/templates/
+                   deployment-mcpgateway.yaml; order: sub-chart secret -> <rel>-mcp-stack-gateway-
+                   config -> <rel>-oauth -> <rel>-gateway-cfg-<sha8>, and APP_ROOT_PATH is NOT an
+                   explicit container env, so envFrom alone decides). The pod then ran at
+                   /tibco/agent/integration/mcp-gateway while every public edge routes ROOT-anchored
+                   paths, so the advertised RFC 9728 resource was non-routable. An EMPTY prefix
+                   means the gateway is mounted at the public ROOT: "" is the CORRECT value there,
+                   so it has to be WRITTEN, not omitted.
+                   OPERATOR OVERRIDE — unchanged; it MOVES rather than disappears.
+                   global.tpMcpGateway.config.APP_ROOT_PATH renders into <rel>-gateway-cfg-<sha8>,
+                   mounted LAST (values.yaml, extraEnvFrom), so it still outranks this key AND, being
+                   content-addressed, rolls the pods. Pin it to the old literal BEFORE upgrading if
+                   you need to keep the current enforced OAuth audience.
+                   SCOPE BOUNDARY, deliberate: with NO public ORIGIN and no prefix the outer guard
+                   below is still false, <rel>-oauth is absent and the parent pin survives. Latent
+                   by construction (no public edge, nothing advertised externally), and it is what
+                   keeps the pure-default render byte-identical for the base-parity render tests.
 
 Rendered for full mode only (lite sets these inline). Name is RELEASE-SCOPED (<release>-oauth) so
 multiple gateways can co-exist per Data Plane without a Helm ownership collision (PCP-20591); the
@@ -38,11 +60,15 @@ data:
   # Bare origin (scheme://host); the gateway appends APP_ROOT_PATH + /servers/<id>/mcp.
   APP_DOMAIN: {{ $appDomain | quote }}
   {{- end }}
-  {{- if $rootPath }}
-  # Public mount prefix — overrides the sub-chart's internal-HAProxy literal so enforced/advertised
-  # OAuth resource is routable. Only set when publicApi.pathPrefix is configured (no-regression).
+  # Public mount prefix, emitted UNCONDITIONALLY — including "": an empty publicApi.pathPrefix means
+  # the gateway is at the public ROOT, so "" is CORRECT and must beat the values.yaml pin (PCP-25555).
+  {{- /* ⚠️ `| quote` IS LOAD-BEARING — do not "simplify" it away. With the guard gone this line
+         also renders for an EMPTY $rootPath, and a bare `APP_ROOT_PATH:` is a NULL ConfigMap
+         value, which the API server rejects: every full-mode install with a public origin would
+         fail to apply. The quoted empty string is what the app expects (mcpgateway/config.py
+         `app_root_path: str = ""`). dev/mcp-gateway-render-tests/app-root-path-prm-routable-assert.sh
+         pins the quoted form per edge so this cannot regress silently. */}}
   APP_ROOT_PATH: {{ $rootPath | quote }}
-  {{- end }}
   {{- if $appDomain }}
   # Upstream OAuth proxy (PCP-18426) callback — full-mode parity with lite. Full mode sets
   # DCR_ENABLED but otherwise has NO OAUTH_REDIRECT_URI (it would fall back to a wrong default).

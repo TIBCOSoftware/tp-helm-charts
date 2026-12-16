@@ -28,6 +28,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- if .Values.global.tibco.hybridConnectivity.enabled }}
   - host: "cpdpproxy" # tibtunnel probes the provisioner agent via haproxy hence the host is the HAProxy service name.
     http:
       paths:
@@ -38,6 +39,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- end }}
 {{- end }}
 
 {{- /* custom haProxy (user-managed HAProxy ingress controller, not the bundled one) */ -}}
@@ -57,7 +59,7 @@ metadata:
 spec:
   ingressClassName: {{ .Values.global.tibco.routeResources.ingress.ingressClassName }}
   rules:
-  - host: {{ tpl .Values.global.dpUrl.host . }}
+  - host: {{ .Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .) | quote }}
     http:
       paths:
       - pathType: Prefix
@@ -67,6 +69,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- if and .Values.global.tibco.hybridConnectivity.enabled (ne .Values.global.tibco.routeResources.controllerServiceDNS (.Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .))) }}
   - host: "{{ .Values.global.tibco.routeResources.controllerServiceDNS }}"
     http:
       paths:
@@ -77,6 +80,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- end }}
 {{- end }}
 
 {{- /* nginx */ -}}
@@ -98,7 +102,7 @@ metadata:
 spec:
   ingressClassName: {{ .Values.global.tibco.routeResources.ingress.ingressClassName }}
   rules:
-  - host: {{ tpl .Values.global.dpUrl.host . }}
+  - host: {{ .Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .) | quote }}
     http:
       paths:
       - pathType: ImplementationSpecific
@@ -108,6 +112,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- if and .Values.global.tibco.hybridConnectivity.enabled (ne .Values.global.tibco.routeResources.controllerServiceDNS (.Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .))) }}
   - host: "{{ .Values.global.tibco.routeResources.controllerServiceDNS }}"
     http:
       paths:
@@ -118,6 +123,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- end }}
 {{- end }}
 
 {{- /* traefik */ -}}
@@ -149,7 +155,7 @@ metadata:
 spec:
   ingressClassName: {{ .Values.global.tibco.routeResources.ingress.ingressClassName }}
   rules:
-  - host: {{ tpl .Values.global.dpUrl.host . }}
+  - host: {{ .Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .) | quote }}
     http:
       paths:
       - pathType: Prefix
@@ -159,6 +165,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- if and .Values.global.tibco.hybridConnectivity.enabled (ne .Values.global.tibco.routeResources.controllerServiceDNS (.Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .))) }}
   - host: "{{ .Values.global.tibco.routeResources.controllerServiceDNS }}"
     http:
       paths:
@@ -169,6 +176,7 @@ spec:
             name: {{ include "tp-provisioner-agent.consts.appName" . }}
             port:
               number: 80
+  {{- end }}
 {{- end }}
 
 {{- /* openshiftRouter */ -}}
@@ -186,7 +194,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
-  host: {{ tpl .Values.global.dpUrl.host . | quote }}
+  host: {{ .Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .) | quote }}
   path: {{ .Values.global.tibco.routeResources.pathPrefix }}/infra/provisioner-agent/
   to:
     kind: Service
@@ -195,6 +203,7 @@ spec:
   port:
     targetPort: provisioner # named service port so the OpenShift router targets the pod's container port (3124), not :80
   wildcardPolicy: None
+{{- if and .Values.global.tibco.hybridConnectivity.enabled (ne .Values.global.tibco.routeResources.controllerServiceDNS (.Values.global.tibco.routeResources.ingress.fqdn | default (tpl .Values.global.dpUrl.host .))) }}
 ---
 {{- /* second Route for the controller service DNS host; a Route is single-host so this mirrors the second ingress rule other controllers emit */ -}}
 apiVersion: route.openshift.io/v1
@@ -220,6 +229,78 @@ spec:
     targetPort: provisioner # named service port so the OpenShift router targets the pod's container port (3124), not :80
   wildcardPolicy: None
 {{- end }}
+{{- end }}
+
+{{- /* alb (AWS Load Balancer Controller) */ -}}
+{{- /* Generic ALB annotations are baked in below (scheme, target-type, backend-protocol, */ -}}
+{{- /* healthcheck-path, success-codes). Users must supply the following via                */ -}}
+{{- /* global.tibco.routeResources.ingress.annotations during DP registration:             */ -}}
+{{- /*   alb.ingress.kubernetes.io/certificate-arn: <ACM certificate ARN>  (required)      */ -}}
+{{- /*   alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'             */ -}}
+{{- /*   alb.ingress.kubernetes.io/ssl-redirect: "443"                                     */ -}}
+{{- /*   alb.ingress.kubernetes.io/group.name: <group>  (optional, to share one ALB)      */ -}}
+{{- if eq .Values.global.tibco.routeResources.ingress.ingressController "alb" }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "tp-provisioner-agent.consts.appName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+  {{- include "tp-provisioner-agent.shared.labels.standard" . | nindent 4 }}
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/healthcheck-path: /version
+    alb.ingress.kubernetes.io/success-codes: "200-499"
+    {{- /* Strip the path prefix before forwarding to provisioner-agent, since ALB does not natively rewrite paths. */ -}}
+    {{- /* Without this, provisioner-agent receives the full prefixed path (e.g. /tibco/agent/infra/provisioner-agent/version) and returns 404. */ -}}
+    {{- $albTransform := printf "[{\"type\":\"url-rewrite\",\"urlRewriteConfig\":{\"rewrites\":[{\"regex\":\"^%s/infra/provisioner-agent/(.*)$\",\"replace\":\"/$1\"}]}}]" .Values.global.tibco.routeResources.pathPrefix }}
+    alb.ingress.kubernetes.io/transforms.{{ include "tp-provisioner-agent.consts.appName" . }}: {{ $albTransform | quote }}
+    {{- $albCfg := .Values.global.tibco.routeResources.ingress.alb | default dict }}
+    {{- $httpPort := $albCfg.httpPort | default 80 | int }}
+    {{- $httpsPort := $albCfg.httpsPort | default 443 | int }}
+    {{- $sslRedirect := $albCfg.sslRedirect | default true }}
+    {{- $ports := list }}
+    {{- if gt $httpPort 0 }}
+    {{- $ports = append $ports (printf "{\"HTTP\":%d}" $httpPort) }}
+    {{- end }}
+    {{- if gt $httpsPort 0 }}
+    {{- $ports = append $ports (printf "{\"HTTPS\":%d}" $httpsPort) }}
+    {{- end }}
+    {{- if $ports }}
+    alb.ingress.kubernetes.io/listen-ports: '[{{ join "," $ports }}]'
+    {{- end }}
+    {{- if and $sslRedirect (gt $httpsPort 0) (gt $httpPort 0) }}
+    alb.ingress.kubernetes.io/ssl-redirect: "{{ $httpsPort }}"
+    {{- end }}
+    {{- with .Values.global.tibco.routeResources.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.global.tibco.routeResources.ingress.ingressClassName }}
+  rules:
+  - host: {{ tpl .Values.global.dpUrl.host . }}
+    http:
+      paths:
+      - pathType: Prefix
+        path: {{ .Values.global.tibco.routeResources.pathPrefix }}/infra/provisioner-agent/
+        backend:
+          service:
+            name: {{ include "tp-provisioner-agent.consts.appName" . }}
+            port:
+              number: 80
+  - host: "{{ .Values.global.tibco.routeResources.controllerServiceDNS }}"
+    http:
+      paths:
+      - pathType: Prefix
+        path: {{ .Values.global.tibco.routeResources.pathPrefix }}/infra/provisioner-agent/
+        backend:
+          service:
+            name: {{ include "tp-provisioner-agent.consts.appName" . }}
+            port:
+              number: 80
+{{- end }}
 
 {{- /* gatewayapi */ -}}
 {{- if not (empty .Values.global.tibco.routeResources.gatewayapi.gatewayAPIControllerName) }}
@@ -238,8 +319,10 @@ spec:
     sectionName: {{ . }}
     {{- end }}
   hostnames:
-  - {{ tpl .Values.global.dpUrl.host . | quote }}
+  - {{ .Values.global.tibco.routeResources.gatewayapi.gatewayHostOrDomainName | default (tpl .Values.global.dpUrl.host .) | quote }}
+  {{- if and .Values.global.tibco.hybridConnectivity.enabled (ne .Values.global.tibco.routeResources.controllerServiceDNS (.Values.global.tibco.routeResources.gatewayapi.gatewayHostOrDomainName | default (tpl .Values.global.dpUrl.host .))) }}
   - "{{ .Values.global.tibco.routeResources.controllerServiceDNS }}"
+  {{- end }}
   rules:
   - matches:
     - path:

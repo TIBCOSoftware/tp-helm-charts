@@ -34,17 +34,6 @@ spec:
             port:
               number: 7831
 
-  # Host-based rule for traffic from HAProxy (used by tibtunnel)
-  - host: "cpdpproxy"
-    http:
-      paths:
-      - pathType: Prefix
-        path: {{ .Values.ingress.pathPrefix }}
-        backend:
-          service:
-            name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
-            port:
-              number: 7831
 {{- end }}
 
 {{- /* custom haProxy (user-managed HAProxy ingress controller, not the bundled one) */ -}}
@@ -65,16 +54,6 @@ spec:
   ingressClassName: {{ .Values.global.cp.routeResources.ingress.ingressClassName }}
   rules:
   - host: {{ .Values.global.cp.routeResources.ingress.fqdn }}
-    http:
-      paths:
-      - pathType: Prefix
-        path: {{ .Values.global.cp.routeResources.pathPrefix }}/infra/tp-dp-monitor-agent/
-        backend:
-          service:
-            name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
-            port:
-              number: 7831
-  - host: "{{ .Values.global.cp.routeResources.controllerServiceDNS }}"
     http:
       paths:
       - pathType: Prefix
@@ -115,11 +94,54 @@ spec:
             name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
             port:
               number: 7831
-  - host: "{{ .Values.global.cp.routeResources.controllerServiceDNS }}"
+{{- end }}
+
+{{- /* AWS ALB */ -}}
+{{- if eq .Values.global.cp.routeResources.ingress.ingressController "alb" }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tp-dp-monitor-agent.shared.labels.standard" . | nindent 4 }}
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/healthcheck-path: /api/v1/version
+    alb.ingress.kubernetes.io/success-codes: "200-499"
+    {{- /* ALB cannot strip the path prefix itself, so rewrite <pathPrefix>/infra/tp-dp-monitor-agent/<x> to /<x> */ -}}
+    {{- $albTransform := printf "[{\"type\":\"url-rewrite\",\"urlRewriteConfig\":{\"rewrites\":[{\"regex\":\"^%s/infra/tp-dp-monitor-agent/(.*)$\",\"replace\":\"/$1\"}]}}]" .Values.global.cp.routeResources.pathPrefix }}
+    alb.ingress.kubernetes.io/transforms.{{ include "tp-dp-monitor-agent.consts.appName" . }}: {{ $albTransform | quote }}
+    {{- $albCfg := .Values.global.cp.routeResources.ingress.alb | default dict }}
+    {{- $httpPort := $albCfg.httpPort | default 80 | int }}
+    {{- $httpsPort := $albCfg.httpsPort | default 443 | int }}
+    {{- $sslRedirect := $albCfg.sslRedirect | default true }}
+    {{- $ports := list }}
+    {{- if gt $httpPort 0 }}
+    {{- $ports = append $ports (printf "{\"HTTP\":%d}" $httpPort) }}
+    {{- end }}
+    {{- if gt $httpsPort 0 }}
+    {{- $ports = append $ports (printf "{\"HTTPS\":%d}" $httpsPort) }}
+    {{- end }}
+    {{- if $ports }}
+    alb.ingress.kubernetes.io/listen-ports: '[{{ join "," $ports }}]'
+    {{- end }}
+    {{- if and $sslRedirect (gt $httpsPort 0) (gt $httpPort 0) }}
+    alb.ingress.kubernetes.io/ssl-redirect: "{{ $httpsPort }}"
+    {{- end }}
+    {{- with .Values.global.cp.routeResources.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.global.cp.routeResources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.routeResources.ingress.fqdn }}
     http:
       paths:
-      - pathType: ImplementationSpecific
-        path: {{ .Values.global.cp.routeResources.pathPrefix }}/infra/tp-dp-monitor-agent/(.*)
+      - pathType: Prefix
+        path: {{ .Values.global.cp.routeResources.pathPrefix }}/infra/tp-dp-monitor-agent/
         backend:
           service:
             name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
@@ -166,16 +188,6 @@ spec:
             name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
             port:
               number: 7831
-  - host: "{{ .Values.global.cp.routeResources.controllerServiceDNS }}"
-    http:
-      paths:
-      - pathType: Prefix
-        path: {{ .Values.global.cp.routeResources.pathPrefix }}/infra/tp-dp-monitor-agent/
-        backend:
-          service:
-            name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
-            port:
-              number: 7831
 {{- end }}
 
 {{- /* openshiftRouter */ -}}
@@ -204,30 +216,6 @@ spec:
   port:
     targetPort: server # named service port (best practice; router resolves via the service port list, stays correct if ports change)
   wildcardPolicy: None
----
-{{- /* second Route for the controller service DNS host; a Route is single-host so this mirrors the second ingress rule other controllers emit */ -}}
-apiVersion: route.openshift.io/v1
-kind: Route
-metadata:
-  name: {{ include "tp-dp-monitor-agent.consts.appName" . }}-controller-dns
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "tp-dp-monitor-agent.shared.labels.standard" . | nindent 4 }}
-  annotations:
-    haproxy.router.openshift.io/rewrite-target: /
-    {{- with .Values.global.cp.routeResources.ingress.annotations }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-spec:
-  host: "{{ .Values.global.cp.routeResources.controllerServiceDNS }}"
-  path: {{ .Values.global.cp.routeResources.pathPrefix }}/infra/tp-dp-monitor-agent/
-  to:
-    kind: Service
-    name: {{ include "tp-dp-monitor-agent.consts.appName" . }}
-    weight: 100
-  port:
-    targetPort: server # named service port (best practice; router resolves via the service port list, stays correct if ports change)
-  wildcardPolicy: None
 {{- end }}
 
 {{- /* gatewayapi */ -}}
@@ -248,7 +236,6 @@ spec:
     {{- end }}
   hostnames:
   - {{ .Values.global.cp.routeResources.gatewayapi.gatewayHostOrDomainName | quote }}
-  - "{{ .Values.global.cp.routeResources.controllerServiceDNS }}"
   rules:
   - matches:
     - path:

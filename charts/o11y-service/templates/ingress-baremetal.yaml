@@ -98,6 +98,36 @@ spec:
     targetPort: 4318
   wildcardPolicy: None
 ---
+{{- else if eq .Values.global.cp.resources.ingress.ingressController "alb" }}
+{{- $albTransformLogs := printf "[{\"type\":\"url-rewrite\",\"urlRewriteConfig\":{\"rewrites\":[{\"regex\":\"^/tibco/agent/o11y/%s/logs(.*)$\",\"replace\":\"/v1/logs$1\"}]}}]" $.Values.global.cp.dataplaneId }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bm-logs
+  labels:
+    app.kubernetes.io/component: load-balancer
+    {{- include "o11y-service.labels" . | nindent 4 }}
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/transforms.bm-logs: {{ $albTransformLogs | quote }}
+    {{- with .Values.global.cp.resources.ingress.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.global.cp.resources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.resources.ingress.fqdn | quote }}
+    http:
+      paths:
+      - path: /tibco/agent/o11y/{{ $.Values.global.cp.dataplaneId }}/logs
+        pathType: Prefix
+        backend:
+          service:
+            name: otel-userapp-logs
+            port:
+              number: 4318
 {{- else }}
 {{- if semverCompare ">=1.19-0" .Capabilities.KubeVersion.GitVersion -}}
 apiVersion: networking.k8s.io/v1
@@ -257,6 +287,36 @@ spec:
     targetPort: 4318
   wildcardPolicy: None
 ---
+{{- else if eq .Values.global.cp.resources.ingress.ingressController "alb" }}
+{{- $albTransformTraces := printf "[{\"type\":\"url-rewrite\",\"urlRewriteConfig\":{\"rewrites\":[{\"regex\":\"^/tibco/agent/o11y/%s/traces(.*)$\",\"replace\":\"/v1/traces$1\"}]}}]" $.Values.global.cp.dataplaneId }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bm-traces
+  labels:
+    app.kubernetes.io/component: load-balancer
+    {{- include "o11y-service.labels" . | nindent 4 }}
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/transforms.bm-traces: {{ $albTransformTraces | quote }}
+    {{- with .Values.global.cp.resources.ingress.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.global.cp.resources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.resources.ingress.fqdn | quote }}
+    http:
+      paths:
+      - path: /tibco/agent/o11y/{{ $.Values.global.cp.dataplaneId }}/traces
+        pathType: Prefix
+        backend:
+          service:
+            name: otel-userapp-traces
+            port:
+              number: 4318
 {{- else }}
 {{- if semverCompare ">=1.19-0" .Capabilities.KubeVersion.GitVersion -}}
 apiVersion: networking.k8s.io/v1
@@ -416,6 +476,36 @@ spec:
     targetPort: 4318
   wildcardPolicy: None
 ---
+{{- else if eq .Values.global.cp.resources.ingress.ingressController "alb" }}
+{{- $albTransformMetrics := printf "[{\"type\":\"url-rewrite\",\"urlRewriteConfig\":{\"rewrites\":[{\"regex\":\"^/tibco/agent/o11y/%s/metrics(.*)$\",\"replace\":\"/v1/metrics$1\"}]}}]" $.Values.global.cp.dataplaneId }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bm-metrics
+  labels:
+    app.kubernetes.io/component: load-balancer
+    {{- include "o11y-service.labels" . | nindent 4 }}
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/transforms.bm-metrics: {{ $albTransformMetrics | quote }}
+    {{- with .Values.global.cp.resources.ingress.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.global.cp.resources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.resources.ingress.fqdn | quote }}
+    http:
+      paths:
+      - path: /tibco/agent/o11y/{{ $.Values.global.cp.dataplaneId }}/metrics
+        pathType: Prefix
+        backend:
+          service:
+            name: otel-userapp-metrics
+            port:
+              number: 4318
 {{- else }}
 {{- if semverCompare ">=1.19-0" .Capabilities.KubeVersion.GitVersion -}}
 apiVersion: networking.k8s.io/v1
@@ -575,6 +665,36 @@ spec:
     targetPort: 4319
   wildcardPolicy: None
 ---
+{{- else if eq .Values.global.cp.resources.ingress.ingressController "alb" }}
+{{- $albTransformMetricsExport := printf "[{\"type\":\"url-rewrite\",\"urlRewriteConfig\":{\"rewrites\":[{\"regex\":\"^/tibco/agent/o11y/%s/exporter/metrics(.*)$\",\"replace\":\"/metrics$1\"}]}}]" $.Values.global.cp.dataplaneId }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bm-metrics-export
+  labels:
+    app.kubernetes.io/component: load-balancer
+    {{- include "o11y-service.labels" . | nindent 4 }}
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/transforms.bm-metrics-export: {{ $albTransformMetricsExport | quote }}
+    {{- with .Values.global.cp.resources.ingress.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.global.cp.resources.ingress.ingressClassName }}
+  rules:
+  - host: {{ .Values.global.cp.resources.ingress.fqdn | quote }}
+    http:
+      paths:
+      - path: /tibco/agent/o11y/{{ $.Values.global.cp.dataplaneId }}/exporter/metrics
+        pathType: Prefix
+        backend:
+          service:
+            name: otel-userapp-metrics
+            port:
+              number: 4319
 {{- else }}
 {{- if semverCompare ">=1.19-0" .Capabilities.KubeVersion.GitVersion -}}
 apiVersion: networking.k8s.io/v1

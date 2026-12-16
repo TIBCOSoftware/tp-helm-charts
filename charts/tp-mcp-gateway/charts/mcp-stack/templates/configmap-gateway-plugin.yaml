@@ -27,7 +27,25 @@ data:
      to that branch alone and it would be undefined below -- `=` re-assigns the outer one. */}}
   {{- $rateLimiterBackend := "backend: \"memory\"" }}
   {{- if or .Values.redis.enabled .Values.redis.external.enabled }}
-  {{- $rateLimiterBackend = .Values.rateLimiterRedisBlock | trim | indent 6 | trimPrefix "      " }}
+  {{- /* LOCAL TIBCO MOD (PCP-26923): when the BUNDLED Redis serves TLS (redis.serverTls.enabled) the rate
+     limiter has to be told which CA signed its cert. The plugin is the cpex_rate_limiter wheel, not the
+     gateway's redis-py client: its own rustls client takes its roots from the OS store and does not read the
+     REDIS_SSL_CA_CERTS env the gateway container gets (measured on stock 1.22.0), so against the self-signed
+     bundled cert it fails UnknownIssuer -- fail_mode open: no limit is ever enforced; closed: every call is
+     refused. The wheel's `redis_ssl_ca_certs` key takes the same file the gateway already mounts at
+     /tls/<caKey> (volume redis-tls-ca: the generated Secret, or serverTls.existingSecret), so the key is
+     appended to the block HERE rather than written into rateLimiterRedisBlock: the Hub recipe carries its own
+     literal copy of that block and a customer overlay may replace it. Only for the bundled TLS server, the
+     one case where the file is known to be there: for an external Redis the chart mounts no CA, and a key
+     naming a missing file makes the wheel refuse the plugin (cpex then drops it, and every limit stops
+     applying). A block that already sets the key (an operator's own CA) is left as it is; the match is on a
+     key at the start of a line, so a comment that merely mentions it does not suppress the chart's.
+     Keep on upstream mcp-stack (github.com/IBM/mcp-context-forge) re-sync. */}}
+  {{- $rlBlock := .Values.rateLimiterRedisBlock | trim }}
+  {{- if and (eq (include "mcp-stack.bundledRedisServerTls" .) "true") (not (regexMatch `(?m)^[ \t]*["']?redis_ssl_ca_certs["']?[ \t]*:` $rlBlock)) }}
+  {{- $rlBlock = printf "%s\nredis_ssl_ca_certs: %s" $rlBlock (printf "/tls/%s" .Values.redis.serverTls.caKey | quote) }}
+  {{- end }}
+  {{- $rateLimiterBackend = $rlBlock | indent 6 | trimPrefix "      " }}
   {{- end }}
   config.yaml: |
     {{- .Values.mcpContextForge.pluginConfig.plugins | replace "RATE_LIMITER_BACKEND_BLOCK_PLACEHOLDER" $rateLimiterBackend | nindent 4 }}

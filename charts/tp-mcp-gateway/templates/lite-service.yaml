@@ -12,7 +12,8 @@ spec:
   ports:
     {{- /* PCP-20569 (Option B): the tp-mcp-gateway-proxy sidecar fronts the pod whenever the proxy is on
            OR discovery is on (discovery is now path-routed IN-POD by tp-mcp-gateway-proxy). In that case the
-           proxy's external(:80)+cp-internal(:81) listeners replace the direct gateway :80->:4444 port.
+           proxy's external(:80)+cp-internal(:81) listeners replace the direct gateway :80->:4444 port
+           (cp-internal only with a CP->DP route, PCP-25915 — see below).
            There is NO dedicated discovery :8080 Service port anymore — the discovery upstream is reached
            only in-pod via the proxy (the :8080 containerPort stays for kubelet probes + the proxy target). */}}
     {{- if (or .Values.tibcoProxy.enabled .Values.discovery.enabled) }}
@@ -23,9 +24,13 @@ spec:
     - name: external
       port: 80
       targetPort: external
+    {{- /* PCP-25915: published only where a CP->DP route can call it (tp-mcp-gateway.cpInternalRouted).
+           A routed render is byte-identical to before. */}}
+    {{- if include "tp-mcp-gateway.cpInternalRouted" . }}
     - name: cp-internal
       port: 81
       targetPort: cp-internal
+    {{- end }}
     {{- else }}
     - port: 80
       targetPort: 4444

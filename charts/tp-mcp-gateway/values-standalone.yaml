@@ -16,17 +16,23 @@
 # react/.../register/RegisterGatewayPage.tsx helmCmd):
 #     --set lite.enabled=true        --set mcp-stack.enabled=false
 #     --set haproxy.enabled=false    --set discovery.enabled=false
-#     --set tibcoProxy.enabled=true  --set tibcoProxy.trustCPNetwork=true
-#     --set lite.config.ALLOW_UNAUTHENTICATED_ADMIN=true
-#     --set lite.ingress.enabled=false
+#     --set tibcoProxy.enabled=true  --set lite.ingress.enabled=false
+# (PCP-25915: the list used to carry lite.config.ALLOW_UNAUTHENTICATED_ADMIN=true. It no longer
+#  does: this profile requires authentication, see lite below. PCP-28208: it also used to carry
+#  tibcoProxy.trustCPNetwork=true; trust mode was removed in 1.23 and a leftover value is ignored.)
 #
 # It does NOT (and cannot) absorb the DYNAMIC per-install leaves — keep
 # these as --set on the command line, since they vary per deployment:
 #     - global.imagePullSecrets[0]=<pull-secret>          (every install)
 #     - dialHome.enabled / dialHome.hub.url /
 #       dialHome.hub.bootstrapTokenSecret.name /
-#       dialHome.image.tag                                (dial-home install)
-#     - lite.image.tag                                    (dev / pinned image)
+#       dialHome.image.tag + dialHome.image.digest        (dial-home install)
+#     - lite.image.tag + lite.image.digest                (dev / pinned image)
+#   An image tag and its digest are ONE build: set them together, never the tag alone
+#   (PCP-28528). A tag alone runs that tag unpinned (the chart drops the digest it would
+#   otherwise have paired with another build); this chart's own tag beside another build's digest
+#   fails the render. For lite (not dialHome) `tag: ""` + a digest runs digest-only, still
+#   pinned.
 #     - lite.ingress.className / host / tls.*             (cp-standalone https)
 # (The pre-created dial-home bootstrap-token Secret must still exist in the
 #  namespace — it is NEVER passed via --set.)
@@ -34,16 +40,30 @@
 # -- lite mode ON (single pod, SQLite, memory cache); full mcp-stack OFF.
 lite:
   enabled: true
+  # PCP-20564 / PCP-25915: the auth posture is CLOSED — a request with no credential is never the
+  # administrator. These are the lite defaults (values.yaml lite.config), stated explicitly so this
+  # profile cannot be read as re-opening them; until PCP-25915 it set the opposite three values.
+  # They sit in lite.config, the lowest layer of lite-deployment.yaml's merge; the chart's
+  # global.tpMcpGateway.config default carries none of them, so nothing re-opens them unless an
+  # operator sets them there on purpose. Pinned on the RENDERED env by
+  # dev/mcp-hub-render-tests/gateway-auth-posture-assert.sh (profile matrix) and
+  # dev/mcp-gateway-render-tests/lite-secure-auth-assert.sh [C2].
+  #
+  # The ONLY documented way to run this gateway without authentication is the named switch
+  # `--set lite.insecureLocalDev=true` (values.yaml), for genuine local development. It overrides
+  # every layer. Never use it on a gateway anything else can reach.
+  #
+  # ⚠ Keep lite.secret.PLATFORM_ADMIN_EMAIL (the admin the gateway bootstraps) equal to
+  # tibcoProxy.platformAdminEmail (the identity the sidecar presents as X-Authenticated-User; the
+  # in-pod dial-home agent presents the same default): with authentication required, an identity
+  # missing from the gateway's user DB is refused with 401 "User not found".
+  insecureLocalDev: false
   config:
-    # PCP-20564: MIRROR of the standalone --set list applied by the REAL deploy path
-    # (tp-mcp-hub scripts/deploy-gateway.sh COMMON_SET + register useDialhomeConfig.ts).
-    # This profile file is NOT consumed by that path — kept for parity / self-documentation.
-    # The standalone posture is PRESERVED (anonymous + wildcard CORS) after the lite secure-by-
-    # default flip; hardening standalone is deferred (its real protection is
-    # tibcoProxy.trustCPNetwork network trust — the TT-* family, not app-auth).
-    ALLOW_UNAUTHENTICATED_ADMIN: "true"
-    AUTH_REQUIRED: "false"
-    MCP_REQUIRE_AUTH: "false"
+    ALLOW_UNAUTHENTICATED_ADMIN: "false"
+    AUTH_REQUIRED: "true"
+    MCP_REQUIRE_AUTH: "true"
+    # Kept as-is to mirror the Hub-rendered standalone install command; with auth now required on every
+    # request, a wildcard origin no longer admits an unauthenticated caller.
     ALLOWED_ORIGINS: '["*"]'
 
 mcp-stack:
@@ -59,8 +79,39 @@ haproxy:
 discovery:
   enabled: false
 
-# -- tp-mcp-gateway-proxy sidecar ON: terminates Path A auth + anti-spoofing.
-# trustCPNetwork restated (same as the chart default true) for parity.
+# -- tp-mcp-gateway-proxy sidecar ON: the external front (it strips client identity headers) and
+# the loopback proxy-trust dial-home relies on. With no CP->DP route (haproxy.enabled=false) the
+# chart publishes no cp-internal port and switches that listener off (PCP-25915,
+# TIBCO_PROXY_CP_INTERNAL_ENABLED=false; honoured by tibco-proxy images that include
+# tp-mcp-gateway#470). Where a cp-internal listener does run, it always verifies Control Plane
+# tokens (trustCPNetwork was removed in 1.23, PCP-28208; a leftover value is ignored).
 tibcoProxy:
   enabled: true
-  trustCPNetwork: true
+
+# -- PCP-23208: a registry HOST for the standalone profile.
+#
+# Outside a Data Plane there is no orchestrator to inject
+# global.cp.containerRegistry, so the chart default (values.yaml:367-370) leaves
+# `url` EMPTY and every image renders with no registry host. Without a host here the
+# profile rendered "/tibco-platform-docker-prod/tp-mcp-gateway:<tag>", which the
+# kubelet rejects outright as InvalidImageName; with the helper fix but still no
+# host it would instead render "tibco-platform-docker-prod/tp-mcp-gateway:<tag>",
+# whose first path component has no "." or ":", so clients resolve it against
+# Docker Hub. Neither is a usable default, hence the host below.
+#
+# WHY THIS HOST/REPO PAIRING. .github/workflows/sync-images-prod-to-dev.yaml:41-46
+# declares SOURCE_REGISTRY=csgprdusw2repoedge.jfrog.io with
+# SOURCE_REGISTRY_REPO=tibco-platform-docker-prod (and the SaaS node paired with
+# tibco-platform-docker-dev). So the promoted -prod content lives on the EDGE node,
+# which is the pairing the chart's existing `repository` default belongs to.
+#
+# HONEST LIMITATION — read before relying on it. This default is NOT verified
+# pullable from the development environment: no credential for
+# csgprdusw2repoedge.jfrog.io is held here, and -prod carries PROMOTED content, so
+# it is not expected to resolve the branch-lane tags (releases-1.22-<sha>) the chart
+# pins today. It becomes correct at GA promotion. Customers on an internal mirror or
+# an air-gapped site must still override global.cp.containerRegistry.url/.repository.
+global:
+  cp:
+    containerRegistry:
+      url: csgprdusw2repoedge.jfrog.io

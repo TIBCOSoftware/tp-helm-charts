@@ -6,7 +6,8 @@
        gateway container's loopback-rewire env (HOST/TRUST_PROXY_AUTH/…) AND the gateway probe ports,
        so they can never drift. KEEP IN SYNC with charts/mcp-stack/templates/deployment-mcpgateway.yaml
        ($proxyFronts) and the service/ingress port gating. */}}
-{{- $proxyFronts := (or .Values.tibcoProxy.enabled .Values.discovery.enabled) -}}
+{{- /* PCP-28208: the predicate lives in tp-mcp-gateway.liteProxyFronts so NOTES.txt reads the same one. */}}
+{{- $proxyFronts := eq (include "tp-mcp-gateway.liteProxyFronts" .) "true" -}}
 {{- /* PCP-23986: operator-configurable proxy listen ports, defaulting ABOVE 1024.
        Resolved ONCE so containerPort, all three probes and the proxy env cannot drift.
        KEEP IN SYNC with charts/mcp-stack/templates/deployment-mcpgateway.yaml.
@@ -36,6 +37,39 @@
        through its own mcp-stack.* twins. */}}
 {{- $reg := include "tp-mcp-gateway.image.registry" $ -}}
 {{- $rrepo := include "tp-mcp-gateway.image.repository" $ -}}
+{{- /* PCP-26131: the trusted-CA bundle, empty when unset (see trusted-ca-configmap.yaml). */ -}}
+{{- $trustedCa := include "tp-mcp-gateway.trustedCaCertificates" . -}}
+{{- /* PCP-27259: tool-invocation RED metrics (global.otel.metrics), resolved once for the env, the
+       containerPort and the port-clash check. KEEP IN SYNC with charts/mcp-stack/templates/deployment-mcpgateway.yaml. */ -}}
+{{- $red := include "tp-mcp-gateway.redMetrics" . | fromJson -}}
+{{- if and $red.scrape (has (int $red.port) (list 4444 8080 2020 $proxyExtPort $proxyCPPort)) -}}
+{{- fail (printf "global.otel.metrics.scrape.port %v collides with a port this pod already listens on (4444 gateway, 8080 discovery, 2020 fluentbit, %d/%d proxy) (PCP-27259)" $red.port $proxyExtPort $proxyCPPort) -}}
+{{- end -}}
+{{- /* [PCP-25060] ONE replica count for the whole file. `replicas:` below and the forced
+       GATEWAY_REPLICAS env far below are the SAME claim — "how many SQLite writers exist" — and
+       they used to be computed from two different expressions: `.Values.lite.replicas` RAW at
+       `replicas:`, and this normalisation (PCP-24264) only at the env var. They disagree for every
+       spelling the normalisation exists to handle: `--set lite.replicas=null` and
+       `--set-string lite.replicas=` both rendered `replicas:` with an EMPTY value (a YAML null)
+       beside GATEWAY_REPLICAS="1".
+       RENDER THE NUMBER, NEVER OMIT THE FIELD. `replicas: null` and `replicas: 1` both reconcile a
+       manual `kubectl scale --replicas=2` back to 1, but an ABSENT `replicas` does NOT — the
+       Deployment keeps the 2, i.e. a real second SQLite writer. So this is normalised to an integer
+       and the field is always emitted; a `with`-wrapped / omit-when-nil spelling would convert a
+       cosmetic defect into exactly the failure PCP-24264 exists to prevent. (Measured on k8s
+       v1.34.1 during PCP-25060 triage; this chart renders YAML and cannot re-assert it, so treat the
+       ticket as the citation, not this comment.)
+       An explicit 0 is PRESERVED, never defaulted: `lite.replicas: 0` is the deliberate escape hatch
+       that disarms the stale-dotlock reaper and the offline WAL header flip (mode-validate.yaml:67-71
+       and the GATEWAY_REPLICAS note below). `| default 1` would turn it into 1 — sprig's `default`
+       treats 0 as empty — and re-arm a writer on a customer database. Hence the explicit nil/blank
+       test rather than `default`; note `toString nil` is "<nil>", NOT "", so the `kindIs "invalid"`
+       leg is what catches the null spelling and a blank-only test would miss it. */}}
+{{- $rawReps := .Values.lite.replicas }}
+{{- $reps := 1 }}
+{{- if not (or (kindIs "invalid" $rawReps) (eq (toString $rawReps) "")) }}
+{{- $reps = int $rawReps }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -43,7 +77,7 @@ metadata:
   labels:
     {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.lite.replicas }}
+  replicas: {{ $reps }}
   # PCP-22882: k8s defaults this to 600s, which is INSIDE the cold-start budget the
   # startupProbe below now grants (~20 min). Left at the default, `kubectl rollout status`
   # and `helm --wait` would report ProgressDeadlineExceeded for a pod that is doing exactly
@@ -64,6 +98,10 @@ spec:
         # PCP-22768: roll the pod when the fluentbit sidecar config changes.
         checksum/fluentbit-config: {{ include (print $.Template.BasePath "/lite-fluentbit-configmap.yaml") . | sha256sum }}
         {{- end }}
+        {{- if $trustedCa }}
+        # PCP-26131: the gateway loads TLS_EXTRA_CA_CERTS once, at boot, so a new bundle must roll the pod.
+        checksum/trusted-ca: {{ $trustedCa | sha256sum }}
+        {{- end }}
       labels:
         {{- include "tp-mcp-gateway.labels" . | nindent 8 }}
         {{- /* Unique per-workload label so the gateway Service selects ONLY
@@ -83,6 +121,20 @@ spec:
         {{- if .Values.discovery.enabled }}
         networking.platform.tibco.com/kubernetes-api: enable
         {{- end }}
+        {{- /* [PCP-25519] cluster-egress NetworkPolicy label, emitted in BOTH modes (parity with
+               charts/mcp-stack/templates/deployment-mcpgateway.yaml - KEEP IN SYNC). Unconditional, no
+               value gate: the recipe-provisioned DP gateway never sets dialHome.enabled, and lite reaches
+               in-cluster Services (OTel collector, discovery targets, the Hub), not just a database.
+               WHAT THIS IS NOT: it is not what lets lite dial the Hub. Measured on k3s (tibco-cp-base
+               1.22.0-alpha.102): a pod in cp1-ns, or in a namespace carrying the platform policy set,
+               reaches the Hub Service with or without it, because the platform `default` policy already
+               allows pods in cp-instance-labelled namespaces. A gateway in ANOTHER namespace is refused
+               by the Hub namespace's INGRESS rule until THAT (source) namespace is labelled
+               networking.platform.tibco.com/non-cp-ns=enable - no pod label can supply that.
+               Grants node+service+pod CIDR on ALL ports where the cluster-egress policy exists (a union
+               with dialHome.egress, see values.yaml); inert where it does not
+               (dp-configure-namespace ships createClusterScopePolicies=false). */}}
+        networking.platform.tibco.com/cluster-egress: enable
     spec:
       # [PCP-20234] Pod-level seccomp parity with mcp-stack (covers the mcpgateway,
       # discovery and tp-mcp-gateway-proxy containers; lite previously had no pod securityContext)
@@ -127,6 +179,12 @@ spec:
           imagePullPolicy: {{ .Values.lite.image.pullPolicy }}
           ports:
             - containerPort: 4444
+            {{- if $red.scrape }}
+            # PCP-27259: the unauthenticated RED-metrics-only scrape listener (global.otel.metrics.scrape).
+            - name: monitor-metrics
+              containerPort: {{ $red.port }}
+              protocol: TCP
+            {{- end }}
           env:
             {{- /* PCP-20564: lite auth is SECURE-BY-DEFAULT. insecureLocalDev re-opens the auth posture
                    for genuine local dev — merge the open values over a DEEP COPY (mergeOverwrite mutates
@@ -146,7 +204,12 @@ spec:
                    which by construction are never in (2). (4) is not an override layer at all: it
                    is a value this template computes, and it is applied after (3) only because a
                    forced value must not be reachable by anything above it. */}}
-            {{- $liteConfig := mergeOverwrite (deepCopy .Values.lite.config) (dig "tpMcpGateway" "config" dict .Values.global) }}
+            {{- /* PCP-28396: layer (2) is the EFFECTIVE shared map (tp-mcp-gateway.sharedConfigEffectiveInto): the raw
+                   map plus MCP_VS_OPEN_OVERRIDES_GLOBAL_AUTH when global.tpMcpGateway.auth.vsOpenOverridesGlobalAuth
+                   is true, the same map FULL renders into <release>-gateway-cfg-<sha8>. */}}
+            {{- $sharedEff := dict }}
+            {{- $_ := include "tp-mcp-gateway.sharedConfigEffectiveInto" (dict "global" .Values.global "out" $sharedEff) }}
+            {{- $liteConfig := mergeOverwrite (deepCopy .Values.lite.config) $sharedEff }}
             {{- if eq (toString .Values.lite.insecureLocalDev) "true" }}
             {{- $liteConfig = mergeOverwrite $liteConfig (dict "MCP_REQUIRE_AUTH" "false" "AUTH_REQUIRED" "false" "ALLOW_UNAUTHENTICATED_ADMIN" "true") }}
             {{- end }}
@@ -169,10 +232,11 @@ spec:
                    with int() and a bare `printf "%v"` emits whatever YAML happened to hold:
                    `lite.replicas: null` (or `--set-string lite.replicas=`) renders "<nil>" / "",
                    which is not a number and crashes the pod in bootstrap_db.py on FIRST BOOT, on
-                   ANY filesystem. Only ABSENT/BLANK is defaulted to 1, and only because that is
-                   what the cluster itself does with the Deployment's own `replicas:` field, which
-                   this same value renders above (an omitted replicas is 1) — so the env var and
-                   the number of pods agree.
+                   ANY filesystem. Only ABSENT/BLANK is defaulted to 1, and the Deployment's own
+                   `replicas:` field above renders THE SAME $reps, so the env var and the pod count
+                   are one value by construction (PCP-25060). That field is ALWAYS emitted and ALWAYS
+                   an integer — never omitted, never null. An ABSENT `replicas` is NOT equivalent to
+                   a null one: see the hoisted normalisation block at the top of this file.
                    An explicit 0 is deliberately NOT defaulted: it renders "0", the runtime reads
                    that as "not the single writer" and DISARMS the reaper and the offline header
                    flip. That is the safe direction for a value whose only job is to authorise
@@ -181,12 +245,10 @@ spec:
                    Anything `int` cannot parse — notably the --set string "1.0", which Helm keeps
                    as a STRING — would silently collapse to "0" here, i.e. a half-disabled fix on
                    a volume that needs it; mode-validate.yaml therefore fails the RENDER on a
-                   non-integer lite.replicas rather than letting this line paper over it. */}}
-            {{- $rawReps := .Values.lite.replicas }}
-            {{- $reps := 1 }}
-            {{- if not (or (kindIs "invalid" $rawReps) (eq (toString $rawReps) "")) }}
-            {{- $reps = int $rawReps }}
-            {{- end }}
+                   non-integer lite.replicas rather than letting this line paper over it.
+                   [PCP-25060] $reps is computed ONCE at the top of this file and is the SAME
+                   variable the Deployment's own `replicas:` field renders, so the env var and the
+                   pod count can no longer disagree. Do not recompute it here. */}}
             {{- $liteConfig = mergeOverwrite $liteConfig (dict "GATEWAY_REPLICAS" (printf "%d" $reps)) }}
             {{- /* Skips: APP_ROOT_PATH (owned by publicApi.pathPrefix, PCP-20050); ALLOWED_ORIGINS
                    (rendered explicitly below so it tracks the public origin / opt-out with no duplicate
@@ -224,12 +286,15 @@ spec:
             {{- /* DERIVED — computed by this template from other values (public origin, path
                    prefix, o11y wiring). A config entry for one of these was never going to take
                    effect, so excluding it unconditionally removes the duplicate without removing
-                   any working override. */}}
+                   any working override.
+                   PCP-27711: OBSERVABILITY_ENABLED is NOT in this set any more. It is the gateway's
+                   in-DB recording switch, not part of the OTLP export wiring, so it renders from
+                   $liteConfig (below) and a configured value takes effect. */}}
             {{- $selfManaged := dict "APP_ROOT_PATH" true "ALLOWED_ORIGINS" true "APP_DOMAIN" true "OAUTH_REDIRECT_URI" true
                                      "OTEL_ENABLE_OBSERVABILITY" true "OTEL_TRACES_EXPORTER" true "OTEL_EXPORTER_OTLP_PROTOCOL" true
-                                     "OTEL_EXPORTER_OTLP_INSECURE" true "OTEL_SERVICE_NAME" true "OBSERVABILITY_ENABLED" true
+                                     "OTEL_EXPORTER_OTLP_INSECURE" true "OTEL_SERVICE_NAME" true
                                      "OTEL_TRACES_SERVICE_NAME" true "OTEL_TRACES_SERVICE_PORT" true "OTEL_EXPORTER_OTLP_ENDPOINT" true
-                                     "HOST" true }}
+                                     "HOST" true "TRUSTED_PROXIES" true "FORWARDED_ALLOW_IPS" true }}
             {{- /* CONDITIONAL — emitted explicitly only while the feature is on, so they are
                    excluded only then; with the feature off, a config entry is the operator's and
                    must still render. */}}
@@ -242,6 +307,46 @@ spec:
             {{- if include "tp-mcp-gateway.fluentbit.enabled" . }}
             {{- $selfManaged = merge $selfManaged (dict "LOG_TO_FILE" true "LOG_FOLDER" true "LOG_FILE" true) }}
             {{- end }}
+            {{- if $trustedCa }}
+            {{- $selfManaged = merge $selfManaged (dict "TLS_EXTRA_CA_CERTS" true) }}
+            {{- end }}
+            {{- /* PCP-27259: the RED metrics keys, excluded only while this template emits them. */}}
+            {{- if $red.push }}
+            {{- $selfManaged = merge $selfManaged (dict "OTEL_METRICS_EXPORTER" true "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT" true
+                                                         "OTEL_METRIC_EXPORT_INTERVAL" true "OTEL_METRICS_SERVICE_NAME" true
+                                                         "OTEL_METRICS_SERVICE_PORT" true) }}
+            {{- end }}
+            {{- if or $red.push $red.scrape }}
+            {{- $selfManaged = merge $selfManaged (dict "TOOL_RED_HISTOGRAM_TOOL_ID_ENABLED" true "TOOL_RED_CLIENT_LABEL_ENABLED" true) }}
+            {{- if $red.allowlist }}
+            {{- $selfManaged = merge $selfManaged (dict "TOOL_RED_CLIENT_ALLOWLIST" true) }}
+            {{- end }}
+            {{- end }}
+            {{- if $red.scrape }}
+            {{- $selfManaged = merge $selfManaged (dict "TOOL_RED_METRICS_SCRAPE_PORT" true) }}
+            {{- end }}
+            {{- /* PCP-27711: OBSERVABILITY_ENABLED (the gateway's in-DB recording of traces and metrics)
+                   renders EXACTLY ONCE, from this range, and never as "": global.tpMcpGateway.config
+                   when it names the key (any value, the "" / "auto" sentinel included, the same as the
+                   FULL shared map, which is mounted last), else lite.config, and an absent, "" or "auto"
+                   value resolves to global.otel.enabled ("true" / "false",
+                   tp-mcp-gateway.observabilityEnabled). That fallback is what the pod ran while the OTEL
+                   block below hard-coded "true" (otel off rendered nothing, and the gateway's own default
+                   is off), so an install that configures nothing, including a `helm upgrade
+                   --reuse-values` (lite.config never carried the key), keeps its behaviour. Both maps
+                   are read directly, not from the merge above: mergeOverwrite can skip an empty source
+                   value (a shared "" would leave lite.config's value in place) or copy a null one (a
+                   shared null would hide lite.config's value). A null shared value is UNSET, the same
+                   rule as the FULL shared map and NOTES.
+                   No lite.config default on purpose: the Hub's env-key list stays unchanged. Never add the
+                   key back to the OTEL block or to $selfManaged: the block would beat the configured
+                   value, and an explicit entry beside this one duplicates the name (see above). */}}
+            {{- $obsShared := dig "tpMcpGateway" "config" dict .Values.global | default dict }}
+            {{- $obs := get (.Values.lite.config | default dict) "OBSERVABILITY_ENABLED" }}
+            {{- if and (hasKey $obsShared "OBSERVABILITY_ENABLED") (not (kindIs "invalid" (get $obsShared "OBSERVABILITY_ENABLED"))) }}
+            {{- $obs = get $obsShared "OBSERVABILITY_ENABLED" }}
+            {{- end }}
+            {{- $_ := set $liteConfig "OBSERVABILITY_ENABLED" (include "tp-mcp-gateway.observabilityEnabled" (dict "value" $obs "global" .Values.global)) }}
             {{- range $key, $val := $liteConfig }}
             {{- if not (hasKey $selfManaged $key) }}
             - name: {{ $key }}
@@ -310,8 +415,8 @@ spec:
               value: "true"
             - name: OTEL_SERVICE_NAME
               value: {{ .Values.global.otel.serviceName | quote }}
-            - name: OBSERVABILITY_ENABLED
-              value: "true"
+            {{- /* PCP-27711: no OBSERVABILITY_ENABLED here. This block is the OTLP export only; the
+                   recording switch renders once from $liteConfig above. */}}
             - name: OTEL_TRACES_SERVICE_NAME
               valueFrom:
                 configMapKeyRef:
@@ -327,11 +432,68 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "http://$(OTEL_TRACES_SERVICE_NAME).{{ .Release.Namespace }}.svc.cluster.local:$(OTEL_TRACES_SERVICE_PORT)"
             {{- end }}
-            {{- range $key, $val := .Values.lite.secret }}
+            {{- if $red.push }}
+            # PCP-27259: tool-invocation RED metrics, pushed over OTLP/gRPC to the DP o11y collector
+            # (otel-userapp-metrics), which stamps dataplane_id / capability_instance_id. Independent of the
+            # trace switches above. The resource-attributes env var is NOT set: the metric resource is pinned (design §3.3 rule 3).
+            - name: OTEL_METRICS_EXPORTER
+              value: "otlp"
+            {{- if $red.endpoint }}
+            - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+              value: {{ $red.endpoint | quote }}
+            {{- else }}
+            - name: OTEL_METRICS_SERVICE_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-mcp-gateway.o11yservice.configmap" . }}
+                  key: otel-recv-metrics-name
+                  optional: true
+            - name: OTEL_METRICS_SERVICE_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "tp-mcp-gateway.o11yservice.configmap" . }}
+                  key: otel-recvservice-port
+                  optional: true
+            - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+              value: "http://$(OTEL_METRICS_SERVICE_NAME).{{ .Release.Namespace }}.svc.cluster.local:$(OTEL_METRICS_SERVICE_PORT)"
+            {{- end }}
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: {{ $red.interval | int | quote }}
+            {{- end }}
+            {{- if or $red.push $red.scrape }}
+            - name: TOOL_RED_HISTOGRAM_TOOL_ID_ENABLED
+              value: {{ $red.toolId | quote }}
+            - name: TOOL_RED_CLIENT_LABEL_ENABLED
+              value: {{ $red.clientLabel | quote }}
+            {{- if $red.allowlist }}
+            - name: TOOL_RED_CLIENT_ALLOWLIST
+              value: {{ $red.allowlist | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if $red.scrape }}
+            # PCP-27259: the scrape fallback, a separate unauthenticated listener serving ONLY the RED metrics.
+            - name: TOOL_RED_METRICS_SCRAPE_PORT
+              value: {{ $red.port | int | quote }}
+            {{- end }}
+            {{- /* PCP-27135 (the keys record, A): each of the five generated keys is ONE explicit entry with
+                   ONE source: the operator's Secret (lite.existingSecret) or the chart's own. Always all
+                   five, so the key guard can read every one of them back from this Deployment. The key
+                   guard refuses a key set in lite.config or global.tpMcpGateway.config, so the config
+                   range above never emits one. Not optional: a key missing from the source stops the pod
+                   rather than start it without that key. Every other lite.secret key comes from the
+                   chart's own Secret, as before. */}}
+            {{- $liteOperator := include "tp-mcp-gateway.liteOperatorSecret" . }}
+            {{- $liteGenerated := splitList " " (include "tp-mcp-gateway.liteGeneratedKeys" .) }}
+            {{- $liteSecret := .Values.lite.secret | default dict }}
+            {{- range $key := concat (keys $liteSecret) $liteGenerated | uniq | sortAlpha }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:
+                  {{- if and $liteOperator (has $key $liteGenerated) }}
+                  name: {{ $liteOperator | quote }}
+                  {{- else }}
                   name: {{ $.Release.Name }}-mcp-gateway-secret
+                  {{- end }}
                   key: {{ $key }}
             {{- end }}
             {{- if include "tp-mcp-gateway.fluentbit.enabled" . }}
@@ -365,6 +527,29 @@ spec:
             - name: HOST
               value: {{ dig "HOST" "0.0.0.0" $liteConfig | quote }}
             {{- end }}
+            {{- /* PCP-26713: whose X-Forwarded-For the gateway believes, for the client IP a token's
+                   ip_restrictions are checked against. Rendered in BOTH branches, never "*":
+                     · sidecar fronts → loopback only (the sidecar is the sole inbound path and sends
+                       exactly one client IP, decided from tibcoProxy.trustedProxies/.trustedHops);
+                     · no sidecar     → global.tpMcpGateway.gatewayTrustedProxies (default loopback,
+                       i.e. no forwarded header is believed: an IP-restricted token is checked against
+                       the ingress controller's pod IP and fails CLOSED rather than spoofable).
+                   TRUSTED_PROXIES is the app setting (an unset one defaults to "*"); FORWARDED_ALLOW_IPS
+                   is gunicorn's --forwarded-allow-ips (run-gunicorn.sh). Both are in $selfManaged above and
+                   tp-mcp-gateway.assertTrustedProxies refuses them in any config map, so neither can render
+                   twice. KEEP IN SYNC with charts/mcp-stack/templates/deployment-mcpgateway.yaml. */}}
+            {{- $gwTrusted := ternary (include "tp-mcp-gateway.gateway.defaultTrustedProxies" .) (dig "tpMcpGateway" "gatewayTrustedProxies" (include "tp-mcp-gateway.gateway.defaultTrustedProxies" .) (.Values.global | default dict)) $proxyFronts }}
+            - name: TRUSTED_PROXIES
+              value: {{ $gwTrusted | quote }}
+            - name: FORWARDED_ALLOW_IPS
+              value: {{ $gwTrusted | quote }}
+            {{- if $trustedCa }}
+            # PCP-26131: ADDED to the gateway's system trust for every outbound client that takes its
+            # TLS policy (MCP server register/health/tools/calls over SSE and streamable HTTP, OAuth,
+            # SMTP, SOAP); a bundle the gateway cannot use stops it at startup.
+            - name: TLS_EXTRA_CA_CERTS
+              value: "/etc/mcp-gateway/trusted-ca/ca.crt"
+            {{- end }}
           volumeMounts:
             - name: data
               mountPath: /data
@@ -382,6 +567,12 @@ spec:
             - name: plugins-config
               mountPath: /app/plugins/config.yaml
               subPath: config.yaml
+            {{- end }}
+            {{- if $trustedCa }}
+            # PCP-26131: the bundle TLS_EXTRA_CA_CERTS names (trusted-ca-configmap.yaml).
+            - name: trusted-ca
+              mountPath: /etc/mcp-gateway/trusted-ca
+              readOnly: true
             {{- end }}
           {{- /* PCP-22882: a cold start on a FRESH volume runs the whole alembic revision set
                  (120 revisions) against sqlite:////data/mcp.db inside the single worker's
@@ -425,7 +616,7 @@ spec:
                    - the failure modes are asymmetric: undersizing reproduces PCP-22882, a
                      self-perpetuating CrashLoopBackOff where every restart re-enters the same
                      cold path; oversizing costs one slow restart before steady-state liveness
-                     (150s) takes over.
+                     (~70-100s from a wedge, PCP-28559) takes over.
                  More samples arrive for free once deployments converge on this chart. Re-size
                  then, from slow storage and an exhausted burst balance -- not from this one.
 
@@ -454,6 +645,11 @@ spec:
             # connection open rather than answering, so a 1s ceiling would fail every tick for
             # the wrong reason. Full mode uses 15s on its equivalent probe.
             timeoutSeconds: {{ dig "startupProbe" "timeoutSeconds" 5 .Values.lite }}
+          {{- /* PCP-28559: normalise both maps first. `--set lite.readinessProbe=null` is a nil under Helm 3
+                 (the key is absent from chart defaults, so the null is not removed), and `dig` on a nil map
+                 aborts the render; a field set to null (or 0, never valid here) falls back the same way. */}}
+          {{- $rp := .Values.lite.readinessProbe | default dict }}
+          {{- $lp := .Values.lite.livenessProbe | default dict }}
           readinessProbe:
             httpGet:
               path: /health
@@ -466,7 +662,26 @@ spec:
               port: 4444
               {{- end }}
             initialDelaySeconds: 30
-            periodSeconds: 10
+            {{- /* PCP-28559: readiness/liveness timeouts. The k8s default timeoutSeconds is 1s, but
+                   the gateway is ONE uvicorn event loop (GUNICORN_WORKERS=1) and a synchronous
+                   SQLite commit on that loop waits up to busy_timeout (DB_SQLITE_BUSY_TIMEOUT,
+                   5000ms) for the write lock, so a /health answer can sit behind it for ~5s under
+                   10-50 concurrent tool calls. With 1s every such tick failed: NotReady, and in
+                   single-replica lite readiness failure IS the outage (Traefik 503 "no available
+                   server" for every caller). Hence:
+                     - timeoutSeconds 10 on both > 5s busy_timeout (leg [2] of
+                       lite-probe-timeout-assert.sh pins timeout x 1000 > DB_SQLITE_BUSY_TIMEOUT);
+                     - readiness no stricter than liveness: 6 x 10s = ~60s of CONSECUTIVE failures
+                       before NotReady, so a load burst does not pull the only endpoint;
+                     - liveness still catches a truly wedged loop: restart ~70-100s after the wedge
+                       = (0..30s to the next probe) + 2 x 30s period + 10s timeout.
+                   Read through $rp/$lp (normalised with `default dict` above), not a bare
+                   .Values.lite.readinessProbe.* walk: `--set lite.readinessProbe=null` and
+                   --reuse-values installs whose coalesced values lack these keys must still get the
+                   defaults. */}}
+            periodSeconds: {{ $rp.periodSeconds | default 10 }}
+            timeoutSeconds: {{ $rp.timeoutSeconds | default 10 }}
+            failureThreshold: {{ $rp.failureThreshold | default 6 }}
           livenessProbe:
             httpGet:
               path: /health
@@ -476,10 +691,12 @@ spec:
               port: 4444
               {{- end }}
             initialDelaySeconds: 60
-            periodSeconds: 30
+            periodSeconds: {{ $lp.periodSeconds | default 30 }}
+            # PCP-28559: 10s, not the 1s k8s default -- see the readinessProbe note above.
+            timeoutSeconds: {{ $lp.timeoutSeconds | default 10 }}
             # PCP-22882: was inherited (k8s default 3). Stated explicitly so the steady-state
             # restart budget is a deliberate choice rather than an implicit one.
-            failureThreshold: 3
+            failureThreshold: {{ $lp.failureThreshold | default 3 }}
           resources:
             {{- toYaml .Values.lite.resources | nindent 12 }}
           # [PCP-20209] harden the gateway container — mirrors the discovery sidecar below.
@@ -502,6 +719,20 @@ spec:
             - name: {{ $key }}
               value: {{ $val | quote }}
             {{- end }}
+            {{- /* PCP-27121: the discovery sidecar also trusts the bundle in
+                   global.tibco.mcpHub.trustedCA.certificates. An explicit discovery.config.NODE_EXTRA_CA_CERTS
+                   takes precedence. Nothing renders while the value is unset. KEEP IN SYNC with
+                   charts/mcp-stack/templates/deployment-mcpgateway.yaml. */}}
+            {{- if and $trustedCa (not (hasKey (.Values.discovery.config | default dict) "NODE_EXTRA_CA_CERTS")) }}
+            - name: NODE_EXTRA_CA_CERTS
+              value: "/etc/mcp-gateway/trusted-ca/ca.crt"
+            {{- end }}
+          {{- if $trustedCa }}
+          volumeMounts:
+            - name: trusted-ca
+              mountPath: /etc/mcp-gateway/trusted-ca
+              readOnly: true
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -535,8 +766,11 @@ spec:
           ports:
             - name: external
               containerPort: {{ $proxyExtPort }}
+            {{- /* PCP-25915: only where a CP->DP route can call it (tp-mcp-gateway.cpInternalRouted). */}}
+            {{- if include "tp-mcp-gateway.cpInternalRouted" . }}
             - name: cp-internal
               containerPort: {{ $proxyCPPort }}
+            {{- end }}
           env:
             - name: DATAPLANE_NAME
               value: {{ .Values.dpName | quote }}
@@ -544,13 +778,43 @@ spec:
               value: {{ include "tp-mcp-gateway.cp.domain" . }}
             - name: PLATFORM_ADMIN_EMAIL
               value: {{ .Values.tibcoProxy.platformAdminEmail | quote }}
-            - name: TIBCO_PROXY_TRUST_CP_NETWORK
-              value: {{ .Values.tibcoProxy.trustCPNetwork | quote }}
+            {{- /* PCP-28208: no TIBCO_PROXY_TRUST_CP_NETWORK. Trust mode was retired and cp-internal always
+                   verifies Control Plane tokens; a leftover tibcoProxy.trustCPNetwork is ignored (NOTES names it).
+                   KEEP IN SYNC with charts/mcp-stack/templates/deployment-mcpgateway.yaml. */}}
+            {{- /* PCP-26713: which peers may tell the sidecar the client IP (X-Forwarded-For), and how
+                   many hops back it walks. dig-with-default (not `.Values.tibcoProxy.trustedProxies`)
+                   so a --reuse-values upgrade from a release without these keys renders the default
+                   rather than "" (trust nothing). "" stays legal when set on purpose.
+                   KEEP IN SYNC with charts/mcp-stack/templates/deployment-mcpgateway.yaml. */}}
+            - name: TIBCO_PROXY_TRUSTED_PROXIES
+              value: {{ dig "trustedProxies" (include "tp-mcp-gateway.tibcoProxy.defaultTrustedProxies" .) .Values.tibcoProxy | quote }}
+            - name: TIBCO_PROXY_TRUSTED_HOPS
+              value: {{ dig "trustedHops" 1 .Values.tibcoProxy | toString | quote }}
+            {{- /* PCP-27103: this gateway's own data plane and subscription, from the global.cp values the
+                   orchestrator injects for every capability it installs.
+                   KEEP IN SYNC with charts/mcp-stack/templates/deployment-mcpgateway.yaml. */}}
+            - name: TIBCO_PROXY_DATAPLANE_ID
+              value: {{ dig "cp" "dataplaneId" "" (.Values.global | default dict) | quote }}
+            - name: TIBCO_PROXY_SUBSCRIPTION_ID
+              value: {{ dig "cp" "subscriptionId" "" (.Values.global | default dict) | quote }}
             {{- /* PCP-23986: listen ports. Same values that render the containerPorts above. */}}
             - name: TIBCO_PROXY_EXT_PORT
               value: {{ $proxyExtPort | quote }}
             - name: TIBCO_PROXY_CP_PORT
               value: {{ $proxyCPPort | quote }}
+            {{- /* PCP-25915: with no CP->DP route this tells the proxy to start no cp-internal listener
+                   (and so build no token validator and read no CP_DOMAIN); the Service port and the
+                   containerPort above are gone too. Emitted only in that case: unset means enabled, so a
+                   routed render is byte-identical to before. Honoured by tibco-proxy images that include
+                   tp-mcp-gateway#470; an older image ignores it and still listens. */}}
+            {{- if not (include "tp-mcp-gateway.cpInternalRouted" .) }}
+            - name: TIBCO_PROXY_CP_INTERNAL_ENABLED
+              value: "false"
+            {{- end }}
+            {{- /* PCP-27732: INTENTIONAL DIVERGENCE from the full-mode twin. The mcp-stack proxy container also
+                   gets the filtered ext-public listener (TIBCO_PROXY_EXT_PUBLIC_PORT, envFrom
+                   <release>-proxy-ext-public) behind an OpenShift router; lite does not, and its `<pp>/servers`
+                   Route stays on `external` (the documented TIER 2 residual). Hardening lite is a spin-off. */}}
             {{- /* PCP-20569 (Option B): in-pod discovery routing. The proxy path-routes
                    DISCOVERY_PATH_PREFIX (relative to the gateway haproxy.pathPrefix) to the in-pod
                    discovery upstream on loopback :8080 — no dedicated discovery Ingress / Service.
@@ -559,6 +823,7 @@ spec:
             {{- if .Values.discovery.enabled }}
             - name: DISCOVERY_PATH_PREFIX
               value: {{ include "tp-mcp-gateway.discoverySubPath" . | quote }}
+            {{- /* PCP-28208: must stay loopback. The discovery sidecar answers in-pod (loopback) callers only. */}}
             - name: DISCOVERY_UPSTREAM
               value: "http://127.0.0.1:8080"
             {{- end }}
@@ -598,6 +863,21 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.dialHome.hub.bootstrapTokenSecret.name | quote }}
                   key: {{ .Values.dialHome.hub.bootstrapTokenSecret.key | quote }}
+            {{- /* PCP-25936 — the identity the agent presents to the gateway on loopback
+                   (X-Authenticated-User) must be the gateway's OWN platform admin, which the
+                   gateway bootstraps from PLATFORM_ADMIN_EMAIL. Read from the SAME Secret key the
+                   gateway container reads (lite.secret -> <release>-mcp-gateway-secret, see the
+                   lite.secret range above), so the two are equal by construction. Before this the
+                   chart set nothing here: the agent always used its built-in default, a customised
+                   admin email stopped at the gateway, and dial-home pushes and syncs answered 403.
+                   optional: an install whose Secret has no such key keeps today's behaviour (the
+                   agent's built-in default) instead of a container that cannot start. */}}
+            - name: PLATFORM_ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-mcp-gateway-secret
+                  key: PLATFORM_ADMIN_EMAIL
+                  optional: true
             {{- /* PCP-24482 — what this deployment reports about itself on the dial-home
                    `hello`, so the Hub can answer "is an upgrade available?".
 
@@ -707,5 +987,13 @@ spec:
         - name: fluentbit-config
           configMap:
             name: {{ .Release.Name }}-mcp-gateway-fluentbit-config
+        {{- end }}
+        {{- if $trustedCa }}
+        - name: trusted-ca
+          configMap:
+            name: {{ .Release.Name }}-mcp-gateway-trusted-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
         {{- end }}
 {{- end }}

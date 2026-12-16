@@ -1,0 +1,171 @@
+{{/*
+  Copyright (c) 2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+{{- if .Values.enabled }}
+{{- include "oracledb.validate" . }}
+{{- $preset := include "oracledb.preset" . | fromYaml }}
+{{- $lineage := include "oracledb.lineage" . | fromYaml }}
+{{- $memory := include "oracledb.memory" . | fromYaml }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "oracledb.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oracledb.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "oracledb.fullname" . }}-hl
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "oracledb.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "oracledb.labels" . | nindent 8 }}
+      {{- if .Values.serviceAutoStart.enabled }}
+      annotations:
+        # The script is mounted with subPath, which never sees a ConfigMap
+        # update, so a changed script has to roll the pod.
+        checksum/startup-sql: {{ include "oracledb.startupSql" . | sha256sum }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- /* Kubernetes grants no supplementary group from the image, so a lineage
+             that needs one (official: dba) contributes it here - but only when
+             the caller has not declared its own list, which always wins. */}}
+      {{- $podSecurityContext := deepCopy (.Values.podSecurityContext | default dict) }}
+      {{- if not (hasKey $podSecurityContext "supplementalGroups") }}
+      {{- with $lineage.supplementalGroups }}
+      {{- $_ := set $podSecurityContext "supplementalGroups" . }}
+      {{- end }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $podSecurityContext | nindent 8 }}
+      containers:
+        - name: oracle
+          image: {{ include "oracledb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            # Fixed at the image's own listener ports. service.ports.* only changes the
+            # port the Services expose; the database itself always listens on 1521/5500.
+            - name: listener
+              containerPort: 1521
+            {{- if $preset.emExpress }}
+            - name: oem-express
+              containerPort: 5500
+            {{- end }}
+          env:
+            - name: {{ include "oracledb.pwEnvName" . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "oracledb.secretName" . }}
+                  key: {{ .Values.auth.secretKeys.adminPasswordKey }}
+            - name: ORACLE_CHARACTERSET
+              value: {{ .Values.database.characterSet | quote }}
+            {{- if $lineage.sidSettable }}
+            # SID/PDB only settable on EE/SE images; fixed by the image otherwise.
+            - name: ORACLE_SID
+              value: {{ include "oracledb.sid" . | quote }}
+            - name: ORACLE_PDB
+              value: {{ include "oracledb.pdb" . | quote }}
+            {{- end }}
+            {{- if and $lineage.initMemorySettable $memory.sgaTargetMB }}
+            # Without these the image sizes the database to the whole container
+            # limit and overruns it. Read by dbca on FIRST BOOT only; later
+            # starts use the spfile it wrote.
+            - name: INIT_SGA_SIZE
+              value: {{ $memory.sgaTargetMB | quote }}
+            - name: INIT_PGA_SIZE
+              value: {{ $memory.pgaTargetMB | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml (mergeOverwrite (deepCopy $preset.resources) (.Values.resources | default dict)) | nindent 12 }}
+          volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
+            {{- if .Values.persistence.enabled }}
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            {{- end }}
+            {{- if .Values.serviceAutoStart.enabled }}
+            # subPath, so nothing the image ships in that directory is hidden.
+            - name: startup-sql
+              mountPath: {{ printf "%s/%s" $lineage.startupScriptsDir (include "oracledb.startupSqlFile" .) }}
+              subPath: {{ include "oracledb.startupSqlFile" . }}
+              readOnly: true
+            {{- end }}
+          {{- if .Values.startupProbe.enabled }}
+          startupProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - {{ include "oracledb.healthCheckCommand" . | quote }}
+            periodSeconds: {{ .Values.startupProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.startupProbe.failureThreshold | default $preset.startupFailureThreshold }}
+          {{- end }}
+          {{- if .Values.readinessProbe.enabled }}
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - {{ include "oracledb.healthCheckCommand" . | quote }}
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.livenessProbe.enabled }}
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - {{ include "oracledb.healthCheckCommand" . | quote }}
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          {{- end }}
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.shm.sizeLimit | default $preset.shmSize }}
+        {{- if .Values.serviceAutoStart.enabled }}
+        - name: startup-sql
+          configMap:
+            name: {{ include "oracledb.fullname" . }}-startup-sql
+            # 0644: readable by the database user (54321).
+            defaultMode: 420
+        {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "oracledb.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- $sc := include "oracledb.storageClass" . }}
+        {{- if $sc }}
+        storageClassName: {{ $sc | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | default $preset.persistenceSize | quote }}
+  {{- end }}
+{{- end }}

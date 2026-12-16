@@ -81,21 +81,102 @@
        Deliberately STRICTER than _helpers.tpl:160 rather than identical to it -- being stricter
        can only ever make the guard FIRE on a pin that names nothing, which is the safe
        direction; matching it exactly would import its tab blind spot into a safety gate. */}}
-{{- $pgPinned := trim (toString (dig "postgres" "persistence" "storageClassName" "" $ms)) }}
-{{- if and (eq $classKind "shared") $full $inClusterPg (not $externalPg) $pgPersist (not (and $pgPinned (eq $pgPinKind "block"))) }}
-{{- /* Resolve the class the PostgreSQL PVC will actually get, so the message names it.
-       Uses the parent-chart twin of mcp-stack.storageClassName (identical precedence, see
-       tp-mcp-gateway.storageClassName in _helpers.tpl) rather than the sub-chart define —
-       a sub-chart template is not a dependable call target from the parent. The local leg
-       is the PIN, which can now reach this fail (an undeclared pin no longer short-circuits
-       the guard), so passing "" here would name the wrong class in the message.
-       The "-" sentinel makes the helper return the two-char literal `""`; that string is
+{{- $pgPinRaw := dig "postgres" "persistence" "storageClassName" "" $ms }}
+{{- $pgPinned := trim (toString $pgPinRaw) }}
+{{- /* Resolve the class the PostgreSQL PVC will actually get. Uses the parent-chart twin of
+       mcp-stack.storageClassName (identical precedence, see tp-mcp-gateway.storageClassName in
+       _helpers.tpl) rather than the sub-chart define — a sub-chart template is not a dependable
+       call target from the parent. The local leg is the RAW TRIMMED PIN, deliberately: that same
+       value is what the fail message below names, so resolving anything else here would make the
+       message describe a class the PVC does not get.
+       HOISTED ABOVE THE PREDICATE (PCP-25060). The lines below already KNEW that the `-` sentinel
+       resolves to the two-character literal `""` — they discriminate it for the MESSAGE — but the
+       predicate was never given the same knowledge, so `-` was TRUTHY as a raw pin, pgClassKind=block
+       spent escape hatch (c) on it, and the render went clean while the PVC emitted
+       `storageClassName: ""`: dynamic provisioning DISABLED, binding whatever class-less
+       pre-provisioned PV the cluster happens to offer. Same fails-open shape, and the same rule the
+       comment above already states for the whitespace case: A PIN THAT RENDERS TO NOTHING MUST NOT
+       EXCUSE ANYTHING. */}}
+{{- /* What the PVC template really hands the helper is the RAW typed value, and the helper tests it with
+       `if $local`. A typed `0` or `false` (only reachable with --skip-schema-validation: the mcp-stack
+       values.schema.json declares this key a string and rejects both) is FALSY there, so the helper
+       ignores it and falls back to the global class or omits the key — while toString turns it into the
+       TRUTHY strings "0" / "false" for this guard. Mirror the PVC: hand the helper the raw value
+       whenever it is falsy, and the trimmed string (which the whitespace and TAB spellings rely on)
+       otherwise. */}}
+{{- $pgLocal := $pgPinned }}
+{{- if not $pgPinRaw }}{{- $pgLocal = $pgPinRaw }}{{- end }}
+{{- $pgClass := include "tp-mcp-gateway.storageClassName" (dict "local" $pgLocal "ctx" $) }}
+{{- /* DOES THE PIN NAME A CLASS AT ALL? Decided STRUCTURALLY, never by a list of spellings.
+       PCP-24264 round 2 closed "the one spelling someone could think of" (whitespace) and that is
+       exactly how PCP-25060 came to exist; an enumeration here would close "the five spellings
+       someone could think of" and rot the same way, silently, with nothing to report it.
+       So the pin is YAML-DECODED the way the API server will decode the PVC field, and the hatch is
+       spent only on a pin that still carries a name afterwards. Six conjuncts:
+         $pgPinRaw                     the RAW typed value is truthy, which is the test the PVC
+                                       helper itself applies. $pgPinned below is its toString, and
+                                       toString turns a falsy typed `0` / `false` into the truthy
+                                       strings "0" / "false"; without this term the guard believes a
+                                       pin exists that the PVC will ignore.
+         $pgPinned                     there is a pin AT ALL. NOT redundant with the decode: with no
+                                       pin the helper falls back to the orchestrator-injected
+                                       global.cp.resources.storage.storageClassName and returns a
+                                       real, truthy class name, so a decode-only test would let a
+                                       bare pgClassKind=block with NO pin satisfy the hatch.
+         $pgClass / ne $pgClass "\"\"" the RESOLUTION leg. `-` is the platform-wide
+                                       no-dynamic-provisioning sentinel and the helper maps it to the
+                                       two-character literal `""` (_helpers.tpl:161-162); this is the
+                                       one term that stays correct if that forbidden-to-edit twin
+                                       helper ever changes what `-` maps to.
+         fromYaml decode               the TOTALITY leg. A pin is a YAML scalar, so `v: <pin>` decodes
+                                       to exactly what the PVC field will hold. nil (kindIs
+                                       "invalid") covers EVERY YAML null spelling — `null`, `Null`,
+                                       `NULL`, `~`, `!!null`, a comment-only pin — without naming any
+                                       of them; the trim-to-empty test covers every empty-string
+                                       spelling — `""`, `''`, `!!str`, the block indicators `>`,
+                                       `>-`, `|`, `|-`. A malformed pin makes helm's fromYaml return
+                                       an {Error: …} map with no `v` key, so `dig` yields its ""
+                                       default and the guard FIRES — the safe direction.
+                                       `dig` rather than sprig's `get` deliberately: `dig` is already
+                                       used seven times in this very file, so CI's helm 3.17.1
+                                       exercises it today, whereas `get` is exercised nowhere in this
+                                       chart. Both behave identically here (key present with a nil
+                                       value returns nil; key absent returns the default).
+         no line break                 a StorageClass name is a single DNS-1123 subdomain and can never
+                                       contain one, so a pin that spans lines names no class. This is
+                                       not a spelling list: the decode above runs at column 0, but the
+                                       PVC renders the pin after `storageClassName:` at an indent of
+                                       two, where a block scalar's continuation line is no longer
+                                       indented past its key. `"|-\n  #x"` therefore decodes here to
+                                       `#x` (a name) yet renders as an EMPTY scalar followed by a
+                                       comment (no class). Refusing line breaks closes that whole
+                                       family without modelling every indentation the PVC uses.
+       Why nulls are the WORST spelling and not a cosmetic one: `storageClassName: null` on a *string
+       field decodes as ABSENT, not as the empty string, so the default-StorageClass admission
+       controller assigns the CLUSTER DEFAULT — on a site that just declared classKind=shared, that is
+       the very share this guard exists to refuse. (Reasoned from the K8s API contract; the rendered
+       YAML was measured, the live-cluster assignment was not.)
+       Deliberately NOT folded into $pgPinned itself: the message below must keep naming what the PVC
+       really gets, so neutralising the sentinel into the raw variable would print "<cluster default>"
+       for a `-` pin — factually wrong — and make the $pgClassLabel discrimination dead code. */}}
+{{- $pgDecoded := dig "v" "" (fromYaml (printf "v: %s" $pgPinned)) }}
+{{- $pgPinNamesClass := and $pgPinRaw $pgPinned $pgClass (ne $pgClass "\"\"") (not (kindIs "invalid" $pgDecoded)) (ne (trim (toString $pgDecoded)) "") (not (regexMatch "[\r\n]" $pgPinned)) }}
+{{- if and (eq $classKind "shared") $full $inClusterPg (not $externalPg) $pgPersist (not (and $pgPinNamesClass (eq $pgPinKind "block"))) }}
+{{- /* The "-" sentinel makes the helper return the two-char literal `""`; that string is
        TRUTHY, so `default "<cluster default>"` would print a bare `""` and read as a class
-       whose name is two quote marks. Discriminate it explicitly. */}}
-{{- $pgClass := include "tp-mcp-gateway.storageClassName" (dict "local" $pgPinned "ctx" $) }}
+       whose name is two quote marks. Discriminate it explicitly — and likewise the two classes
+       of name-less pin the decode above refuses, which would otherwise read as a class literally
+       NAMED `null` / `>` / `''`. Keyed on the DECODE, not on a spelling list, for the same
+       no-rot reason. */}}
 {{- $pgClassLabel := default "<cluster default>" $pgClass }}
 {{- if eq $pgClass "\"\"" }}
 {{- $pgClassLabel = "\"\" (no dynamic provisioning — the PVC binds a pre-provisioned PV)" }}
+{{- else if regexMatch "[\r\n]" $pgPinned }}
+{{- $pgClassLabel = printf "%q (names no class — a StorageClass name cannot span lines, and the PVC renders a multi-line pin at a different indentation than this guard decodes it, so a block scalar can come out EMPTY and the PVC then gets no class)" $pgPinned }}
+{{- else if and $pgPinned (kindIs "invalid" $pgDecoded) }}
+{{- $pgClassLabel = printf "%s (a YAML null — per the Kubernetes API contract the field is read as ABSENT, so the default-StorageClass admission controller is expected to assign the CLUSTER DEFAULT)" $pgClass }}
+{{- else if and $pgPinned (eq (trim (toString $pgDecoded)) "") }}
+{{- $pgClassLabel = printf "%s (names no class — it YAML-decodes to the empty string, or does not decode at all; either way there is no dynamic provisioning and the PVC binds a pre-provisioned PV)" $pgClass }}
 {{- end }}
 {{- fail (printf "tp-mcp-gateway: global.tpMcpGateway.storage.classKind=shared declares a SHARED-filesystem (SMB/CIFS/NFS) StorageClass, but this render places the IN-CLUSTER PostgreSQL data directory on it (mcp-stack.enabled=true, mcp-stack.postgres.enabled=true, postgres.external.enabled=false, postgres.persistence.enabled=true; the PVC resolves to StorageClass %s). PostgreSQL needs POSIX byte-range locking and fsync semantics a share does not provide, and unlike the lite SQLite volume the runtime CANNOT convert it. Pick one: (a) if the class is really block-backed, declare it — global.tpMcpGateway.storage.classKind=block; (b) use a managed/external database — mcp-stack.postgres.external.enabled=true; or (c) pin just this PVC to a block-backed class — mcp-stack.postgres.persistence.storageClassName=<block-class> TOGETHER WITH global.tpMcpGateway.storage.pgClassKind=block (the pin is only a NAME; the second key is you asserting what backs it, and without it a pin to the shared class itself would silence this guard). See PCP-24264." $pgClassLabel) }}
 {{- end }}

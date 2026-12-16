@@ -1,0 +1,30 @@
+{{/*
+  Copyright (c) 2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+{{- if .Values.enabled }}
+{{- $preset := include "oracledb.preset" . | fromYaml }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "oracledb.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "oracledb.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "oracledb.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: listener
+      port: {{ .Values.service.ports.listener }}
+      targetPort: listener
+      protocol: TCP
+    {{- if $preset.emExpress }}
+    - name: oem-express
+      port: {{ .Values.service.ports.oemExpress }}
+      targetPort: oem-express
+      protocol: TCP
+    {{- end }}
+{{- end }}

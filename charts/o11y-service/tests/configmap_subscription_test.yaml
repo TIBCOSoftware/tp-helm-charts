@@ -1,0 +1,27 @@
+# Copyright (c) 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# The DP o11y-service configmap exposes the owning subscription to the otel-userapp
+# collector, whose k8s_events recipe stamps it as SubscriptionId on KubernetesEventNotify events.
+suite: o11y-service configmap SUBSCRIPTION_ID
+templates:
+  - configmap.yaml
+tests:
+  - it: carries global.cp.subscriptionId as SUBSCRIPTION_ID
+    set:
+      global.cp.subscriptionId: sub-abc123
+    asserts:
+      - isKind:
+          of: ConfigMap
+      - equal:
+          path: data.SUBSCRIPTION_ID
+          value: sub-abc123
+
+  - it: renders an empty SUBSCRIPTION_ID (doc stays unstamped) rather than failing when unset
+    set:
+      global.cp.subscriptionId: null
+    asserts:
+      - equal:
+          path: data.SUBSCRIPTION_ID
+          value: ""
