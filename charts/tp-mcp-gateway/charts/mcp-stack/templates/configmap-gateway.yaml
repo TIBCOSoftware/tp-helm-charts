@@ -8,6 +8,10 @@
      - The matching Secret template handles sensitive keys.
      ------------------------------------------------------------------- */}}
 
+{{- /* LOCAL TIBCO MOD (PCP-27711) note: this guard can skip the OBSERVABILITY_ENABLED fallback below only
+       for a null mcpContextForge.config, and no FULL install renders with one: deployment-mcpgateway.yaml
+       reads mcpContextForge.config.PLUGINS_CONFIG_FILE and fails the render on a null map
+       (dev/mcp-gateway-render-tests/observability-recording-assert.sh [N7]). */}}
 {{- if .Values.mcpContextForge.config }}
 apiVersion: v1
 kind: ConfigMap
@@ -17,8 +21,28 @@ metadata:
     {{- include "mcp-stack.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
 data:
+{{- /* LOCAL TIBCO MOD (PCP-27711): OBSERVABILITY_ENABLED (the gateway's in-DB recording of traces and
+       metrics) left unset, null, empty (the values.yaml default) or "auto" (any case, trimmed) in
+       mcpContextForge.config is the "follow otel" sentinel and renders global.otel.enabled, read with the
+       same dig and default as the OTEL block in deployment-mcpgateway.yaml. That is exactly what the pod
+       ran while that block hard-coded "true" as an explicit env entry, so an install that configures
+       nothing keeps its behaviour, and the gateway never receives the sentinel (pydantic rejects it). A
+       configured value, here or in the parent's shared map (mounted after this ConfigMap, which resolves
+       the same sentinel), now takes effect. Never emitted as explicit container env: that beats every
+       envFrom source. KEEP IN SYNC with tp-mcp-gateway.observabilityEnabled in the parent's
+       _helpers.tpl: a copy, not an include, because this chart also renders standalone, where no parent
+       template exists. Keep on upstream re-sync. */}}
+{{- $gwConfig := deepCopy .Values.mcpContextForge.config }}
+{{- $obsCfg := get $gwConfig "OBSERVABILITY_ENABLED" }}
+{{- if or (kindIs "invalid" $obsCfg) (has (lower (trim (toString $obsCfg))) (list "" "auto")) }}
+{{- if dig "otel" "enabled" false (.Values.global | default dict) }}
+{{- $_ := set $gwConfig "OBSERVABILITY_ENABLED" "true" }}
+{{- else }}
+{{- $_ := set $gwConfig "OBSERVABILITY_ENABLED" "false" }}
+{{- end }}
+{{- end }}
 {{- /* Iterate over every key in mcpContextForge.config */}}
-{{- range $key, $val := .Values.mcpContextForge.config }}
+{{- range $key, $val := $gwConfig }}
   {{ $key }}: {{ $val | quote }}
 {{- end }}
 {{- end }}

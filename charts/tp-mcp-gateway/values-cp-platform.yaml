@@ -60,18 +60,16 @@
 # -- lite mode ON (single pod, SQLite); full mcp-stack OFF.
 lite:
   enabled: true
-  # ⛔ DELIBERATELY NOT COPIED FROM values-standalone.yaml.
-  # That profile — the nearest neighbour, and the one a reader will reach for —
-  # re-opens the whole auth posture:
-  #     ALLOW_UNAUTHENTICATED_ADMIN: "true"   AUTH_REQUIRED: "false"
-  #     MCP_REQUIRE_AUTH: "false"             ALLOWED_ORIGINS: '["*"]'
-  # It can afford that because its real protection is network trust on a customer's
-  # own cluster. THIS gateway sits inside the Control Plane, where "anything that can
-  # reach it in-cluster can use it" is a materially different statement.
-  # The lite defaults (values.yaml:1744-1746) are already the secure ones —
+  # ⛔ The auth posture is DELIBERATELY NOT re-stated here.
+  # The lite defaults (values.yaml, lite.config) are already the closed ones —
   # MCP_REQUIRE_AUTH=true, AUTH_REQUIRED=true, ALLOW_UNAUTHENTICATED_ADMIN=false —
   # so this profile INHERITS them by saying nothing. Recorded as a decision rather
   # than an omission, because an omission is exactly what it looks like.
+  # values-standalone.yaml, the nearest neighbour, used to re-open all three; since
+  # PCP-25915 it states the same closed posture explicitly. Its ALLOWED_ORIGINS wildcard
+  # is still not copied: THIS gateway sits inside the Control Plane. No profile relies on
+  # network trust for protection — a credential-less caller is never the administrator
+  # unless lite.insecureLocalDev=true is set on purpose (local development only).
 
 mcp-stack:
   enabled: false
@@ -89,9 +87,13 @@ discovery:
 # model depends on the loopback/proxy-trust the sidecar provides (HOST=127.0.0.1 +
 # X-Authenticated-User), and templates/dialhome-validate.yaml FAILS the render without
 # it. The ticket's own profile list omits it and reads complete.
+# With no CP->DP route (haproxy.enabled=false) the chart publishes no cp-internal port and
+# switches that listener off (PCP-25915, TIBCO_PROXY_CP_INTERNAL_ENABLED=false; honoured by
+# tibco-proxy images that include tp-mcp-gateway#470). Where a cp-internal listener does run, it
+# always verifies Control Plane tokens (trustCPNetwork was removed in 1.23, PCP-28208; a leftover
+# value is ignored).
 tibcoProxy:
   enabled: true
-  trustCPNetwork: true
 
 # -- dial-home ON. This is what makes the placement what it is: the gateway has no
 # inbound route in v1, so the Hub reaches it only over the agent's outbound WSS.
@@ -104,7 +106,10 @@ dialHome:
 # This chart composes every image as
 #     <global.cp.containerRegistry.url>/<global.cp.containerRegistry.repository>/<bare name>
 # and reads `global.cp.*` EXCLUSIVELY, by design and with no global.tibco arm
-# (templates/_helpers.tpl:262-266 and :289-294, pinned by
+# (the defines "tp-mcp-gateway.image.registry" and "tp-mcp-gateway.image.repository" in
+#  templates/_helpers.tpl — :523-525 and :527-529 as of PCP-23208; the line numbers this
+#  comment carried before, :262-266 and :289-294, pointed at an unrelated validation
+#  helper, so prefer the names. Pinned by
 #  dev/mcp-gateway-render-tests/container-registry-assert.sh [3]/[4]).
 #
 # That is correct for every other placement — the gateway is Data-Plane-installed and
@@ -114,12 +119,29 @@ dialHome:
 #  charts/tibco-cp-mcp-hub/values.yaml:6-12).
 #
 # So on a CP the two namespaces simply do not intersect, and with neither supplied the
-# images render as "/tibco-platform-docker-prod/tp-mcp-gateway:<tag>" — a LEADING SLASH
-# and an empty registry host, which renders and lints clean and then fails at pull.
+# images render with NO REGISTRY HOST at all.
+#
+# ⛔ CORRECTION (PCP-23208) — the sentence this block used to end with, "the parent chart
+# FAILS THE RENDER with an actionable message rather than shipping an unpullable image
+# reference", was FALSE and must not be quoted as a safety guarantee. Nothing in this
+# chart ever failed the render over a missing registry. MEASURED on this profile
+# (2026-10-19, helm 4.0.4): with dialHome.hub.url and dialHome.hub.bootstrapTokenSecret
+# .name supplied, `helm template` exits 0. The only aborts this profile produces come
+# from templates/dialhome-validate.yaml and are about the hub URL and the bootstrap
+# token, NOT about the registry. Before PCP-23208 it emitted, rc=0 and silently,
+#     /tibco-platform-docker-prod/tp-mcp-gateway:<tag>
+# — a LEADING SLASH and an empty registry host, which renders and lints clean and is then
+# rejected by the kubelet as InvalidImageName: a TERMINAL pod state, no back-off, no retry.
+#
+# What it emits NOW, same command, same profile, also rc=0:
+#     tibco-platform-docker-prod/tp-mcp-gateway:<tag>
+# — parseable, so it degrades to a visible, retrying ImagePullBackOff against Docker Hub
+# instead of a pod that can never converge. That is a strictly better failure mode; it is
+# NOT a fix for the CP placement.
 #
 # ⛔ Do NOT "just add a default" here, and do not add a global.tibco arm to the helper.
 # A default would point at a namespace nobody on the CP fills, which is the same
-# silent-wrong-registry failure with one more place to look. The real fix is for the CP
-# install to inject global.cp.containerRegistry.* alongside global.tibco.* — tracked
-# separately, outside this chart. Until it lands, the parent chart FAILS THE RENDER with
-# an actionable message rather than shipping an unpullable image reference.
+# silent-wrong-registry failure with one more place to look. The real fix is still for the
+# CP install to inject global.cp.containerRegistry.* alongside global.tibco.* — tracked
+# separately, outside this chart. Until it lands, this profile ships an image reference
+# that will not resolve, and nothing in the chart stops it.

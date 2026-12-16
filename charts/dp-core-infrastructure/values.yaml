@@ -25,10 +25,18 @@ global:
       pathPrefix: /tibco/agent   # configurable routing prefix; the /infra/... tail is hardcoded in the templates
       controllerServiceDNS: cpdpproxy  # in-cluster DNS for the active IC's Service; default targets the bundled HAProxy
       ingress:
-        ingressController: ""    # "" = built-in HAProxy (default) | "haProxy" = user-managed/external HAProxy | "nginx" | "traefik" | "openshiftRouter"
+        ingressController: ""    # "" = built-in HAProxy (default) | "haProxy" = user-managed/external HAProxy | "nginx" | "traefik" | "openshiftRouter" | "alb"
         ingressClassName: ""     # required when ingressController is non-empty (incl. "haProxy" for a user-managed HAProxy class)
         fqdn: ""                 # required when ingressController is set; auto-populated from DP URL
         annotations: {}          # user-supplied annotations merged on top of controller defaults
+        # When ingressController is "alb", the chart sets scheme/target-type/backend-protocol/healthcheck-path/success-codes automatically.
+        # Only the following need to be supplied via annotations above:
+        #   alb.ingress.kubernetes.io/certificate-arn: <ACM certificate ARN>  # required: ACM cert covering the DP domain
+        #   alb.ingress.kubernetes.io/group.name: <group-name>                # optional: share one ALB across DPs
+        # alb:
+        #   httpPort: 80    # HTTP listener port on the ALB; set to 0 to disable HTTP
+        #   httpsPort: 443  # HTTPS listener port on the ALB; set to 0 to disable HTTPS (no cert needed)
+        #   sslRedirect: true  # redirect HTTP to HTTPS; only effective when both httpPort and httpsPort > 0
       gatewayapi:
         gatewayAPIControllerName: ""
         gatewayName: ""

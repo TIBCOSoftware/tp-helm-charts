@@ -38,13 +38,28 @@
   Mirrors templates/dialhome-validate.yaml. See docs/plan/PCP-20562-plan.md.
 */}}
 {{- $lite := .Values.lite.enabled }}
-{{- $stack := index .Values "mcp-stack" }}
-{{- $full := and $stack $stack.enabled }}
+{{- /* [PCP-27136] Full mode is ON when Helm LOADS the mcp-stack sub-chart, read from .Subcharts,
+       not from the switch value. Helm loads it unless mcp-stack.enabled is the BOOLEAN false, so a
+       blank value or 0 loads it too while reading as off: such a value let a lite gateway install
+       beside a full stack that nothing selected (`both` was never asked), and let `neither` refuse
+       a render that in fact had a full stack. */}}
+{{- $full := hasKey .Subcharts "mcp-stack" }}
 {{- if and $lite $full }}
-{{- fail "tp-mcp-gateway: both lite.enabled and mcp-stack.enabled are true — enable exactly ONE gateway mode. For lite (SQLite) also set mcp-stack.enabled=false; for full (mcp-stack) set lite.enabled=false." }}
+{{- fail "tp-mcp-gateway: lite.enabled is on and Helm loads the mcp-stack sub-chart (mcp-stack.enabled is not the boolean false; a blank value or 0 loads it too) — enable exactly ONE gateway mode. For lite (SQLite) also set mcp-stack.enabled=false; for full (mcp-stack) set lite.enabled=false." }}
 {{- end }}
 {{- if and (not $lite) (not $full) }}
 {{- fail "tp-mcp-gateway: neither lite.enabled nor mcp-stack.enabled is true — enable exactly ONE gateway mode (set lite.enabled=true for lite/SQLite, OR mcp-stack.enabled=true for full/PostgreSQL)." }}
+{{- end }}
+{{- /* [PCP-27136 review] Loaded, but the switch reads as off (0, blank, null): refuse it. Every
+       full-mode consumer outside this file reads mcp-stack.enabled BY VALUE (the OAuth and gateway
+       config ConfigMaps, the proxy trust-path guard in _helpers.tpl, storage-posture-validate,
+       dialhome-egress-networkpolicy), so such a value installs the full stack while those consumers
+       drop its configuration and skip its guards, silently. Refusing it here keeps the two readings
+       in agreement for every render that gets through: loaded <=> the value reads as on. main
+       refused these inputs too (as `neither`); this only names the cause. */}}
+{{- $stackSwitch := dig "enabled" false ((index .Values "mcp-stack") | default dict) }}
+{{- if and $full (not $stackSwitch) }}
+{{- fail (printf "tp-mcp-gateway: Helm loads the mcp-stack sub-chart but mcp-stack.enabled does not read as on (got %v): Helm leaves the stack out only for the boolean false, while this chart's full-mode templates read the value, so the full stack would install without its configuration. Set mcp-stack.enabled=true for full mode, or false (with lite.enabled=true) for lite." $stackSwitch) }}
 {{- end }}
 {{- /* [PCP-24264] lite.replicas must ROUND-TRIP through `int`, checked BEFORE the >1 test.
        `int` yields 0 for anything it cannot parse, and 0 is not > 1, so a garbage value slips

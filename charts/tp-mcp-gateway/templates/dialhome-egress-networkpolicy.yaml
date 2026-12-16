@@ -1,6 +1,6 @@
 {{- /*
   PCP-20287 (B4): pod-scoped, OUTBOUND-ONLY egress NetworkPolicy for the standalone
-  dial-home gateway. Mirrors the PCP-20194 (TT-20) opt-in NetworkPolicy idiom.
+  dial-home gateway (selects the gateway pod in BOTH lite and full mode — PCP-26007). Mirrors the PCP-20194 (TT-20) opt-in NetworkPolicy idiom.
 
   The selling point of dial-home: the gateway needs NO ingress and only ONE outbound
   connection — WSS:443 to the Hub. When enabled this policy enforces that posture: it
@@ -27,8 +27,10 @@
 
   ⚠ ADDITIVE semantics: K8s NetworkPolicies are a UNION of allows. On a BARE standalone
   cluster (no platform NP framework) this policy IS your egress posture — authoritative.
-  On a TIBCO DP it composes additively with the platform's internet-egress label policy;
-  set global.networkPolicy.internetAll=disable too for a real lock-down.
+  On a TIBCO DP it composes additively with the platform's namespace policies, so this
+  policy only ADDS allowed egress — it cannot remove what they already admit (e.g. egress to
+  other pods in the same DP namespace/DP). global.networkPolicy.internetAll=disable removes
+  the platform's PUBLIC-INTERNET egress for the pod; it does NOT block same-DP traffic.
 
   Opt-in (dialHome.egress.enabled), default OFF — existing installs render byte-identically
   (zero NetworkPolicy emitted). Decoupled from dialHome.enabled so a lite gateway can lock
@@ -41,6 +43,26 @@
 {{- if .Values.dialHome.egress.enabled }}
 {{- if not .Values.dialHome.egress.hubCIDRs }}
 {{- fail "tp-mcp-gateway: dialHome.egress.enabled=true requires dialHome.egress.hubCIDRs — a vanilla NetworkPolicy cannot match egress by the Hub's DNS hostname, so you must supply the Hub's external IP/CIDR(s). Without it the policy would emit an empty egress `to` (= allow-all), defeating the outbound-only posture. Remember this pod-scoped policy also denies the gateway's other egress (discovery/OTel/backends) unless added to dialHome.egress.extraEgress." }}
+{{- end }}
+{{- /* PCP-26007: in FULL mode this pod-scoped default-deny policy now really applies, and the full
+       gateway cannot run without its datastores. Admit them here instead of silently cutting them
+       off. In-cluster Redis/Postgres are admitted by their pod `app` label; an EXTERNAL one has no
+       selector the chart can know, so its CIDRs are REQUIRED (fail-closed, like hubCIDRs) unless the
+       operator states it is already covered in extraEgress. */}}
+{{- $ms := index .Values "mcp-stack" | default dict }}
+{{- $msRedis := $ms.redis | default dict }}
+{{- $msPg := $ms.postgres | default dict }}
+{{- $msRedisExt := $msRedis.external | default dict }}
+{{- $msPgExt := $msPg.external | default dict }}
+{{- $redisExternal := and (not .Values.lite.enabled) $msRedisExt.enabled }}
+{{- $redisInCluster := and (not .Values.lite.enabled) $msRedis.enabled (not $msRedisExt.enabled) }}
+{{- $pgInCluster := and (not .Values.lite.enabled) $msPg.enabled }}
+{{- $pgExternal := and (not .Values.lite.enabled) (not $msPg.enabled) $msPgExt.enabled }}
+{{- if and $redisExternal (not .Values.dialHome.egress.redisCIDRs) (not .Values.dialHome.egress.datastoresCoveredByExtraEgress) }}
+{{- fail "tp-mcp-gateway: dialHome.egress.enabled=true in FULL mode with an EXTERNAL Redis (mcp-stack.redis.external.enabled) requires dialHome.egress.redisCIDRs — this pod-scoped default-deny policy would otherwise cut the gateway off from its cache. If extraEgress already admits it, set dialHome.egress.datastoresCoveredByExtraEgress=true." }}
+{{- end }}
+{{- if and $pgExternal (not .Values.dialHome.egress.postgresCIDRs) (not .Values.dialHome.egress.datastoresCoveredByExtraEgress) }}
+{{- fail "tp-mcp-gateway: dialHome.egress.enabled=true in FULL mode with an EXTERNAL Postgres (mcp-stack.postgres.external.enabled) requires dialHome.egress.postgresCIDRs — this pod-scoped default-deny policy would otherwise cut the gateway off from its database. If extraEgress already admits it, set dialHome.egress.datastoresCoveredByExtraEgress=true." }}
 {{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -57,8 +79,16 @@ spec:
   podSelector:
     matchLabels:
       {{- /* The unique per-workload label (NOT selectorLabels, which the discovery
-             sidecar pod also carries → would over-match). Matches lite-deployment.yaml. */}}
+             sidecar pod also carries → would over-match). PCP-26007: it differs by mode —
+             lite-deployment.yaml sets `<rel>-mcp-gateway`, the full-mode mcp-stack
+             deployment-mcpgateway.yaml sets `<mcp-stack.fullname>-mcpgateway`
+             (= `<rel>-mcp-stack-mcpgateway`). Using the lite label in full mode rendered a
+             policy that selected NO pod. KEEP IN SYNC with both templates. */}}
+      {{- if .Values.lite.enabled }}
       app: {{ .Release.Name }}-mcp-gateway
+      {{- else }}
+      app: {{ .Release.Name }}-mcp-stack-mcpgateway
+      {{- end }}
   policyTypes:
     - Egress
   egress:
@@ -83,6 +113,48 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- end }}
+    {{- if $redisInCluster }}
+    # 2a) FULL mode: the in-chart Redis (cache / session / rate-limit store), by pod label.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: {{ .Release.Name }}-mcp-stack-redis
+      ports:
+        - protocol: TCP
+          port: {{ (($msRedis.service | default dict).port) | default 6379 }}
+    {{- end }}
+    {{- if and $redisExternal .Values.dialHome.egress.redisCIDRs }}
+    # 2b) FULL mode: the EXTERNAL Redis.
+    - to:
+        {{- range .Values.dialHome.egress.redisCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $msRedisExt.port | default 6379 }}
+    {{- end }}
+    {{- if $pgInCluster }}
+    # 2c) FULL mode: the in-chart Postgres, by pod label.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: {{ .Release.Name }}-mcp-stack-postgres
+      ports:
+        - protocol: TCP
+          port: {{ $msPgExt.port | default 5432 }}
+    {{- end }}
+    {{- if and $pgExternal .Values.dialHome.egress.postgresCIDRs }}
+    # 2d) FULL mode: the EXTERNAL Postgres.
+    - to:
+        {{- range .Values.dialHome.egress.postgresCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $msPgExt.port | default 5432 }}
     {{- end }}
     {{- with .Values.dialHome.egress.extraEgress }}
     # 3) Operator-supplied extra egress (e.g. K8s API + probe targets for discovery, the

@@ -1,0 +1,69 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+
+  The AI gateway (the tp-ai-gateway chart the MCP Hub deploys on this Data Plane): every right its install, upgrade and
+  removal need, from this Role alone, so it does not ride another capability's Role (PCP-24765). Least privilege: the
+  Hub's install runs without --wait or --force, so no list, watch or update. Two things come from the infra Role, which
+  every Data Plane has whatever the flags (templates/infra-role.yaml), and are NOT granted here: Helm's release records
+  (secrets), and everything the chart's session key hook needs. The hook is a Job (pre-install and pre-upgrade, in the
+  gateway image's mint-session-key mode), and Helm waits for a hook Job with or without --wait, with exactly five verbs on
+  batch/jobs: delete (before-hook-creation and hook-succeeded, helm.sh/hook-delete-policy), get (the poll until the
+  deleted Job is gone), create (the POST), list and watch (the wait for it to complete); no patch or update, because a
+  hook is deleted and created again, never patched (Helm v3.17.1 and v3.22.0: pkg/action/hooks.go execHook and
+  deleteHookByPolicy; pkg/kube/client.go Delete, Create, WaitForDelete and watchUntilReady; pkg/kube/wait.go). The infra
+  Role grants all five on batch/jobs ("required by provisioner agent"), and the hook's pod runs under the Data Plane's
+  own account, whose create on secrets is the infra Role's too. ai-gateway-chart-coupling-assert.sh reads the five there
+  and ai-gateway-role-rbac-assert.sh pins that this Role grants nothing on jobs. The state claim gets delete: once the
+  gateway chart stops keeping it (PCP-27299), an uninstall deletes it with the release. The serviceaccounts get is the
+  chart's own lookup of the account its pod runs as. No NetworkPolicy right: a release that turns networkPolicy.enabled
+  on is refused by the API server.
+
+  Only rbac.aiGateway false (or "false") leaves the Role out; absent or null reads as on. Unlike the other capability
+  gates on purpose: `helm upgrade --reuse-values` renders with the OLD release's values, so on a Data Plane upgraded
+  that way from a version before this Role the key is absent, and a plain `if` would silently leave the Role out.
+*/}}
+
+{{- if ne (toString (index .Values.rbac "aiGateway")) "false" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "dp-configure-namespace.dataPlaneId" . }}-ai-gateway
+  labels:
+    {{- include "dp-configure-namespace.labels" . | nindent 4 }}
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "create", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["services", "configmaps"]
+  verbs: ["get", "create", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "create", "patch", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["ingresses"]
+  verbs: ["get", "create", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  verbs: ["get"]
+---
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "dp-configure-namespace.dataPlaneId" . }}-ai-gateway
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "dp-configure-namespace.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "dp-configure-namespace.dataPlaneId" . }}-ai-gateway
+subjects:
+- kind: ServiceAccount
+  name: {{ include "dp-configure-namespace.serviceAccount" . | quote }}
+  namespace: {{ include "dp-configure-namespace.primaryNamespaceName" . | quote }}
+
+{{- end -}}

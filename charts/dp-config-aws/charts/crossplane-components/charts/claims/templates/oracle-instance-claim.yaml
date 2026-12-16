@@ -1,0 +1,87 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- if .Values.oracleInstance }}
+{{- if and (kindIs "bool" .Values.oracleInstance.create) .Values.oracleInstance.create }}
+{{- /* mandatory and additional configuration parameters as one set, see claims.oracle-parameters */ -}}
+{{- $params := include "claims.oracle-parameters" . | fromYaml }}
+apiVersion: database.platform.tibco.com/v1alpha1
+kind: TibcoOracleInstance
+metadata:
+  name: {{ .Values.commonResourcePrefix }}-oracle
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "claims.labels" . | nindent 4 }}
+    claim-name: {{ .Values.commonResourcePrefix }}-oracle
+spec:
+  parameters:
+    region: {{ include "claims.cloud-region" . }}
+    vpcId: {{ include "claims.net-vpc-identifier" . }}
+    nodeCIDR: {{ include "claims.net-node-cidr" . }}
+    subnetIds:
+    {{- if $params.publiclyAccessible }}
+    {{- $publicSubnets := include "claims.net-public-subnets" . }}
+    {{- range ( split "\n" $publicSubnets) }}
+    {{ . | indent 2 }}
+    {{- end }}
+    {{- else }}
+    {{- $privateSubnets := (include "claims.net-private-subnets" .) }}
+    {{- range (split "\n" $privateSubnets) }}
+    {{ . | indent 2 }}
+    {{- end }}
+    {{- end }}
+    prefix: {{ .Values.commonResourcePrefix }}
+    {{- /* the engine version is a string for the RDS instance */ -}}
+    {{- $engineVersion := toString $params.engineVersion }}
+    {{- /* licenseModel defaults to license-included, as in claims.validate */ -}}
+    {{- $licenseModel := $params.licenseModel | default "license-included" | toString }}
+    {{- $integer_params := list "allocatedStorage" "maxAllocatedStorage" "backupRetentionPeriod" "port" }}
+    {{- /* configuration parameters; checked for presence, not truthiness, so explicit false and 0 are kept */ -}}
+    {{- range $paramKey, $paramValue := omit $params "engineVersion" "licenseModel" }}
+    {{- if not (or (kindIs "invalid" $paramValue) (eq (toString $paramValue) "")) }}
+    {{- if or (kindIs "map" $paramValue) (kindIs "slice" $paramValue) }}
+    {{ $paramKey }}:
+      {{- toYaml $paramValue | nindent 6 }}
+    {{- else if kindIs "string" $paramValue }}
+    {{ $paramKey }}: {{ $paramValue | quote }}
+    {{- else if has $paramKey $integer_params }}
+    {{ $paramKey }}: {{ int64 $paramValue }}
+    {{- else }}
+    {{ $paramKey }}: {{ toYaml $paramValue }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    licenseModel: {{ $licenseModel | quote }}
+    engineVersion: {{ $engineVersion | quote }}
+    {{- /* SSL port ingress rule of the security group; the SSL option is added to the pre-created option group */ -}}
+    {{- if and .Values.oracleInstance.ssl (kindIs "bool" .Values.oracleInstance.ssl.enabled) .Values.oracleInstance.ssl.enabled }}
+    {{- $ssl := .Values.oracleInstance.ssl }}
+    sslIngressRule:
+      ipProtocol: tcp
+      fromPort: {{ int $ssl.port }}
+      toPort: {{ int $ssl.port }}
+      ipRanges:
+        - cidrIp: {{ include "claims.net-node-cidr" . }}
+    {{- end }}
+    tags:
+    {{- range $key, $value := .Values.commonTags }}
+      - key: {{ $key | quote }}
+        value: {{ $value | toString | quote }}
+    {{- end }}
+    {{- range $key, $value := .Values.oracleInstance.resourceTags }}
+      - key: {{ $key | quote }}
+        value: {{ $value | toString | quote }}
+    {{- end }}
+      {{- /* ownership tag of the resources of this claim, e.g. for the clean-up of leftover resources; reserved in claims.validate */}}
+      - key: {{ include "claims.oracle-ownership-tag-key" . | quote }}
+        value: {{ printf "%s-oracle" .Values.commonResourcePrefix | quote }}
+  compositionSelector:
+    matchLabels:
+      provider: "provider-aws-rds-oracle"
+  writeConnectionSecretToRef:
+    name: {{ .Values.oracleInstance.connectionDetailsSecret }}
+{{- end }}
+{{- end }}

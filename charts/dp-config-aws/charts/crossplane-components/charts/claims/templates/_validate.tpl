@@ -10,6 +10,56 @@
 ================================================================   
 */}}
 
+{{/* returns "true" when the value is an integer (a whole float64 from a values file, or an int from --set), else empty */}}
+{{- define "claims.is-integer" }}
+{{- if or (kindIs "int" .) (kindIs "int64" .) }}
+{{- "true" }}
+{{- else if and (kindIs "float64" .) (eq (float64 .) (floor .)) }}
+{{- "true" }}
+{{- end }}
+{{- end }}
+
+{{/* returns, as YAML, the oracleInstance mandatory and additional configuration parameters as one map;
+     null values are dropped, keys set in both blocks are rejected in claims.validate;
+     "true"/"false" and digit-only strings of boolean and integer parameters are converted */}}
+{{- define "claims.oracle-parameters" }}
+{{- $params := dict }}
+{{- range $key, $value := .Values.oracleInstance.mandatoryConfigurationParameters | default dict }}
+{{- if not (kindIs "invalid" $value) }}
+{{- $_ := set $params $key $value }}
+{{- end }}
+{{- end }}
+{{- range $key, $value := .Values.oracleInstance.additionalConfigurationParameters | default dict }}
+{{- if and (not (kindIs "invalid" $value)) (not (hasKey $params $key)) }}
+{{- $_ := set $params $key $value }}
+{{- end }}
+{{- end }}
+{{- range $key := list "applyImmediately" "deletionProtection" "enablePerformanceInsights" "multiAZ" "publiclyAccessible" "skipFinalSnapshotBeforeDeletion" "storageEncrypted" }}
+{{- $value := get $params $key }}
+{{- if and (kindIs "string" $value) (has $value (list "true" "false")) }}
+{{- $_ := set $params $key (eq $value "true") }}
+{{- end }}
+{{- end }}
+{{- range $key := list "allocatedStorage" "maxAllocatedStorage" "backupRetentionPeriod" }}
+{{- $value := get $params $key }}
+{{- if and (kindIs "string" $value) (regexMatch "^[0-9]+$" $value) }}
+{{- $_ := set $params $key (atoi $value) }}
+{{- end }}
+{{- end }}
+{{- toYaml $params }}
+{{- end }}
+
+{{/* values path of an oracleInstance configuration parameter, in the block where it is set (mandatoryConfigurationParameters
+     unless it is set only in additionalConfigurationParameters); arguments: dict with "params" (the mandatory parameters) and "key" */}}
+{{- define "claims.oracle-parameter-path" -}}
+crossplane-components.claims.oracleInstance.{{ if and (hasKey .params .key) (not (kindIs "invalid" (get .params .key))) }}mandatoryConfigurationParameters{{ else }}additionalConfigurationParameters{{ end }}.{{ .key }}
+{{- end }}
+
+{{/* key of the tag <commonResourcePrefix>-oracle added to the resources of the oracleInstance claim; reserved, not to be set in commonTags or resourceTags */}}
+{{- define "claims.oracle-ownership-tag-key" -}}
+tibco-platform-oracle-claim
+{{- end }}
+
 {{- define "claims.validate" }}
 
 {{/* validation for commonResourcePrefix claims */}}
@@ -76,6 +126,127 @@
 {{- end }}
 {{- if empty .Values.postgresInstance.mandatoryConfigurationParameters.port }}
 {{- fail (printf "crossplane-components.claims.postgresInstance.mandatoryConfigurationParameters.port is required to be passed as helm values") -}}
+{{- end }}
+{{- end }}
+
+{{/* validation for oracleInstance claims */}}
+{{- if .Values.oracleInstance }}
+{{- if not (or (kindIs "bool" .Values.oracleInstance.create) (kindIs "invalid" .Values.oracleInstance.create)) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.create must be a boolean (true or false), use --set instead of --set-string") -}}
+{{- end }}
+{{- if and (kindIs "bool" .Values.oracleInstance.create) .Values.oracleInstance.create }}
+{{- if not .Values.oracleInstance.connectionDetailsSecret }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.connectionDetailsSecret is required to be passed as helm values") -}}
+{{- end }}
+{{- if not .Values.oracleInstance.mandatoryConfigurationParameters }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.mandatoryConfigurationParameters are required to be passed as helm values") -}}
+{{- end }}
+{{- /* commonResourcePrefix is validated above, which also keeps the AWS name of the security group
+       valid (starts with a letter, lowercase letters, digits and single hyphens) */ -}}
+{{- $oracleParams := .Values.oracleInstance.mandatoryConfigurationParameters }}
+{{- $oracleAdditionalParams := .Values.oracleInstance.additionalConfigurationParameters | default dict }}
+{{- if not (kindIs "map" $oracleAdditionalParams) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.additionalConfigurationParameters must be a map of configuration parameters") -}}
+{{- end }}
+{{- range $key, $value := $oracleAdditionalParams }}
+{{- if and (not (kindIs "invalid" $value)) (hasKey $oracleParams $key) (not (kindIs "invalid" (get $oracleParams $key))) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.additionalConfigurationParameters.%s must not be passed when crossplane-components.claims.oracleInstance.mandatoryConfigurationParameters.%s is set" $key $key) -}}
+{{- end }}
+{{- end }}
+{{- /* parameters set by the chart in the claim; they must not be passed in either block */ -}}
+{{- range $key := list "prefix" "region" "vpcId" "nodeCIDR" "subnetIds" "sslIngressRule" "tags" }}
+{{- if and (hasKey $oracleParams $key) (not (kindIs "invalid" (get $oracleParams $key))) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.mandatoryConfigurationParameters.%s must not be passed, the parameter is set by the chart" $key) -}}
+{{- end }}
+{{- if and (hasKey $oracleAdditionalParams $key) (not (kindIs "invalid" (get $oracleAdditionalParams $key))) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.additionalConfigurationParameters.%s must not be passed, the parameter is set by the chart" $key) -}}
+{{- end }}
+{{- end }}
+{{- /* mandatory and additional parameters as one map, as rendered in the claim; the parameters required by the claim
+       (the XRD) can be set in either block */ -}}
+{{- $oracleAllParams := include "claims.oracle-parameters" . | fromYaml }}
+{{- range $key := list "dbInstanceClass" "dbName" "engine" "engineVersion" "masterUsername" }}
+{{- if not (get $oracleAllParams $key) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.mandatoryConfigurationParameters.%s is required to be passed as helm values" $key) -}}
+{{- end }}
+{{- end }}
+{{- if empty $oracleAllParams.port }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.mandatoryConfigurationParameters.port is required to be passed as helm values") -}}
+{{- end }}
+{{- if not (hasKey $oracleAllParams "publiclyAccessible") }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.mandatoryConfigurationParameters.publiclyAccessible is required to be passed as helm values") -}}
+{{- end }}
+{{- if not (include "claims.is-integer" $oracleAllParams.port) }}
+{{- fail (printf "%s must be an integer" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "port"))) -}}
+{{- end }}
+{{- if or (lt (int64 $oracleAllParams.port) 1150) (gt (int64 $oracleAllParams.port) 65535) }}
+{{- fail (printf "%s must be between 1150 and 65535" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "port"))) -}}
+{{- end }}
+{{- /* only Standard Edition 2 (multitenant) with the license included is supported */ -}}
+{{- if ne (toString $oracleAllParams.engine) "oracle-se2-cdb" }}
+{{- fail (printf "%s must be oracle-se2-cdb, the oracle-ee, oracle-ee-cdb and oracle-se2 engines are not supported" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "engine"))) -}}
+{{- end }}
+{{- if ne ($oracleAllParams.licenseModel | default "license-included" | toString) "license-included" }}
+{{- fail (printf "%s must be license-included, bring-your-own-license is not supported" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "licenseModel"))) -}}
+{{- end }}
+{{- if or (not (regexMatch "^[A-Za-z][A-Za-z0-9]{0,7}$" (toString $oracleAllParams.dbName))) (eq (upper (toString $oracleAllParams.dbName)) "RDSCDB") }}
+{{- fail (printf "%s must be a string of MAXIMUM 8 alphanumeric characters (starting with an alphabet) and must not be RDSCDB" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "dbName"))) -}}
+{{- end }}
+{{- range $key := list "applyImmediately" "deletionProtection" "enablePerformanceInsights" "multiAZ" "publiclyAccessible" "skipFinalSnapshotBeforeDeletion" "storageEncrypted" }}
+{{- if and (hasKey $oracleAllParams $key) (not (kindIs "bool" (get $oracleAllParams $key))) }}
+{{- fail (printf "%s must be a boolean (true or false)" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" $key))) -}}
+{{- end }}
+{{- end }}
+{{- range $key := list "allocatedStorage" "maxAllocatedStorage" "backupRetentionPeriod" }}
+{{- if and (hasKey $oracleAllParams $key) (not (include "claims.is-integer" (get $oracleAllParams $key))) }}
+{{- fail (printf "%s must be an integer" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" $key))) -}}
+{{- end }}
+{{- end }}
+{{- /* a null tag value would be rendered as "<nil>" */ -}}
+{{- range $key, $value := .Values.commonTags }}
+{{- if kindIs "invalid" $value }}
+{{- fail (printf "crossplane-components.claims.commonTags.%s must have a value when the oracleInstance claim is created, set a value or remove the tag" $key) -}}
+{{- end }}
+{{- end }}
+{{- range $key, $value := .Values.oracleInstance.resourceTags }}
+{{- if kindIs "invalid" $value }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.resourceTags.%s must have a value, set a value or remove the tag" $key) -}}
+{{- end }}
+{{- end }}
+{{- $oracleOwnershipTagKey := include "claims.oracle-ownership-tag-key" . }}
+{{- if and (kindIs "map" .Values.commonTags) (hasKey .Values.commonTags $oracleOwnershipTagKey) }}
+{{- fail (printf "crossplane-components.claims.commonTags.%s must not be passed when the oracleInstance claim is created, the tag is set by the chart" $oracleOwnershipTagKey) -}}
+{{- end }}
+{{- if and (kindIs "map" .Values.oracleInstance.resourceTags) (hasKey .Values.oracleInstance.resourceTags $oracleOwnershipTagKey) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.resourceTags.%s must not be passed, the tag is set by the chart" $oracleOwnershipTagKey) -}}
+{{- end }}
+{{- if and (eq (toString $oracleAllParams.skipFinalSnapshotBeforeDeletion) "false") (not $oracleAllParams.finalDBSnapshotIdentifier) }}
+{{- fail (printf "%s is required to be passed as helm values when %s is false" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "finalDBSnapshotIdentifier")) (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "skipFinalSnapshotBeforeDeletion"))) -}}
+{{- end }}
+{{- /* RDS DB snapshot identifier: 1 to 255 letters, digits and hyphens, starts with a letter, no two consecutive hyphens, no trailing hyphen */ -}}
+{{- if and (eq (toString $oracleAllParams.skipFinalSnapshotBeforeDeletion) "false") (or (not (regexMatch "^[A-Za-z](-?[A-Za-z0-9])*$" (toString $oracleAllParams.finalDBSnapshotIdentifier))) (gt (len (toString $oracleAllParams.finalDBSnapshotIdentifier)) 255)) }}
+{{- fail (printf "%s must be a string of 1 to 255 letters, digits and hyphens (starting with a letter), must not contain two consecutive hyphens and must not end with a hyphen" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "finalDBSnapshotIdentifier"))) -}}
+{{- end }}
+{{- if and .Values.oracleInstance.ssl (not (or (kindIs "bool" .Values.oracleInstance.ssl.enabled) (kindIs "invalid" .Values.oracleInstance.ssl.enabled))) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.ssl.enabled must be a boolean (true or false), use --set instead of --set-string") -}}
+{{- end }}
+{{- if and .Values.oracleInstance.ssl (kindIs "bool" .Values.oracleInstance.ssl.enabled) .Values.oracleInstance.ssl.enabled }}
+{{- if empty .Values.oracleInstance.ssl.port }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.ssl.port is required to be passed as helm values when ssl is enabled") -}}
+{{- end }}
+{{- if not (include "claims.is-integer" .Values.oracleInstance.ssl.port) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.ssl.port must be an integer") -}}
+{{- end }}
+{{- if or (lt (int64 .Values.oracleInstance.ssl.port) 1150) (gt (int64 .Values.oracleInstance.ssl.port) 65535) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.ssl.port must be between 1150 and 65535") -}}
+{{- end }}
+{{- if eq (int .Values.oracleInstance.ssl.port) (int $oracleAllParams.port) }}
+{{- fail (printf "crossplane-components.claims.oracleInstance.ssl.port must be different from %s" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "port"))) -}}
+{{- end }}
+{{- if not $oracleAllParams.optionGroupName }}
+{{- fail (printf "%s is required to be passed as helm values when ssl is enabled, the SSL option lives in the pre-created option group (the AWS default option group has no SSL option)" (include "claims.oracle-parameter-path" (dict "params" $oracleParams "key" "optionGroupName"))) -}}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 

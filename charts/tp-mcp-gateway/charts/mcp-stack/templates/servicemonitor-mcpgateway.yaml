@@ -1,4 +1,14 @@
 {{- if and .Values.mcpContextForge.metrics.enabled .Values.mcpContextForge.metrics.serviceMonitor.enabled }}
+{{- /* LOCAL TIBCO MOD (PCP-27712): scrape the port clients use. When the tp-mcp-gateway-proxy sidecar
+       fronts the pod (proxy on OR discovery on, the default) the gateway binds loopback and trusts the
+       sidecar's identity header, and the Service has NO `http` port: the old `port: http` matched
+       nothing, and a scrape that reached :4444 directly would skip the sidecar's anti-spoofing. So the
+       ServiceMonitor targets `external` (Service :80, the sidecar's authenticated path), never the
+       cp-internal port. Without the sidecar `http` is the only port and the gateway authenticates it
+       itself. $proxyFronts mirrors deployment-mcpgateway.yaml / service-mcp.yaml; KEEP IN SYNC.
+       Keep on upstream mcp-stack re-sync. */}}
+{{- $discoveryOn := dig "tpMcpGateway" "discovery" "enabled" true (.Values.global | default dict) -}}
+{{- $proxyFronts := (or (dig "tpMcpGateway" "tibcoProxy" "enabled" false (.Values.global | default dict)) $discoveryOn) }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -18,13 +28,13 @@ spec:
       app.kubernetes.io/name: tp-mcp-gateway
       app.kubernetes.io/instance: {{ .Release.Name }}
   endpoints:
-    - port: http
+    - port: {{ ternary "external" "http" $proxyFronts }}
       path: /metrics/prometheus
       {{- with .Values.mcpContextForge.metrics.metricsToken }}
       authorization:
         type: Bearer
         credentials:
-          name: {{ .secretName }}
-          key: {{ .key }}
+          name: {{ required "mcp-stack.mcpContextForge.metrics.metricsToken.secretName is required when metricsToken is set" .secretName }}
+          key: {{ required "mcp-stack.mcpContextForge.metrics.metricsToken.key is required when metricsToken is set" .key }}
       {{- end }}
 {{- end }}

@@ -124,7 +124,7 @@
                 },
                 "url": {
                   "type": "string",
-                  "description": "Registry host (e.g. csgprdusw2reposaas.jfrog.io). Empty by default: with no globals injected the composed ref carries a LEADING SLASH (/tibco-platform-docker-prod/name:tag), the same shape every sibling DP chart renders.",
+                  "description": "Registry host (e.g. csgprdusw2reposaas.jfrog.io). Empty by default and orchestrator-injected on a live Data Plane. PCP-23208: an empty url no longer renders a LEADING SLASH. mcp-stack.image compacts empty path segments away, so the composed ref degrades to tibco-platform-docker-prod/name:tag — a parseable OCI reference that resolves to Docker Hub, i.e. visibly and retryably wrong (ImagePullBackOff) — instead of an unparseable one the kubelet rejects as InvalidImageName, which is a terminal pod state with no retry. Leaving this empty on a real install is still WRONG; it is simply no longer unrecoverable. The one profile that can never receive an injection supplies its own default in the parent chart's values-standalone.yaml.",
                   "default": ""
                 },
                 "repository": {
@@ -213,8 +213,33 @@
                   "type": "boolean",
                   "description": "Render the full-mode tp-mcp-gateway-proxy sidecar (+ 80/81 service ports + gateway auth/probe rewire).",
                   "default": false
+                },
+                "trustedProxies": {
+                  "type": "string",
+                  "description": "PCP-26713: TIBCO_PROXY_TRUSTED_PROXIES — comma-separated IPs/CIDRs of the proxies the sidecar believes X-Forwarded-For from. Never \"*\" or a /0 CIDR (the parent chart refuses them; the sidecar refuses to start). \"\" = trust nothing.",
+                  "default": "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+                },
+                "trustedHops": {
+                  "type": ["integer", "string"],
+                  "description": "PCP-26713: TIBCO_PROXY_TRUSTED_HOPS — how many trusted hops back the sidecar walks X-Forwarded-For, 0..64 (0 = never honour it).",
+                  "default": 1
+                },
+                "extAllowlist": {
+                  "type": ["string", "boolean", "null"],
+                  "description": "PCP-27732: auto | off. Read by the parent's tp-mcp-gateway.openshiftFullServersEdge: auto opens the proxy's filtered ext-public listener (TIBCO_PROXY_EXT_PUBLIC_PORT) for a FULL gateway behind an OpenShift router. Any other value fails the render by name (the parent validates it; a YAML 1.1 bare off/on reads as false/true and is accepted).",
+                  "default": "auto"
                 }
               }
+            },
+            "gatewayTrustedProxies": {
+              "type": "string",
+              "description": "PCP-26713: TRUSTED_PROXIES and FORWARDED_ALLOW_IPS on the gateway container when NO tp-mcp-gateway-proxy sidecar fronts it (behind the sidecar both are 127.0.0.1,::1). Never \"*\", a /0 CIDR or empty (the parent chart refuses them).",
+              "default": "127.0.0.1,::1"
+            },
+            "experimentalKeysRecord": {
+              "type": "boolean",
+              "description": "PCP-27135, PCP-27253: the gateway's keys record (ConfigMap <release>-mcp-gateway-secret-keys-record), on by default. false turns it off: the chart then neither reads nor writes it.",
+              "default": true
             }
           }
         }
@@ -1713,6 +1738,28 @@
                 }
               },
               "description": "ServiceMonitor configuration for Prometheus Operator"
+            },
+            "multiprocess": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Aggregate metrics across gunicorn workers (PROMETHEUS_MULTIPROC_DIR on an emptyDir)",
+                  "default": true
+                }
+              },
+              "description": "Prometheus multiprocess collection (PCP-27712)"
+            },
+            "scrapeAnnotations": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Add prometheus.io/scrape, path and port pod annotations",
+                  "default": false
+                }
+              },
+              "description": "Opt-in annotation-based scrape discovery (PCP-27712)"
             }
           },
           "description": "Metrics configuration"
@@ -1856,6 +1903,11 @@
             }
           },
           "description": "Resource limits and requests"
+        },
+        "existingSecret": {
+          "type": "string",
+          "description": "PCP-27135: an existing Secret holding JWT_SECRET_KEY, AUTH_ENCRYPTION_SECRET, PLATFORM_ADMIN_PASSWORD, BASIC_AUTH_PASSWORD and DEFAULT_USER_PASSWORD. When set, the chart neither generates nor renders those keys; the gateway and its migration Job read them from this Secret. Required for a render that cannot see the cluster (helm template, GitOps) unless each is set under secret.",
+          "default": ""
         },
         "secret": {
           "type": "object",

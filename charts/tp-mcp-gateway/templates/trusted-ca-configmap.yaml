@@ -1,0 +1,23 @@
+{{- /*
+  PCP-26131: the trusted-CA bundle (global.tibco.mcpHub.trustedCA.certificates) for the gateway,
+  mounted at /etc/mcp-gateway/trusted-ca/ca.crt and named by TLS_EXTRA_CA_CERTS, which the gateway
+  ADDS to its system trust for every outbound TLS client that takes its TLS policy. Rendered in BOTH
+  modes: lite mounts it from lite-deployment.yaml, full from mcp-stack's deployment-mcpgateway.yaml
+  (same name, computed from the release). Not rendered when the value is unset.
+
+  Where the value comes from: in the CP umbrella (tibco-cp-mcp-hub) it is the umbrella's own global,
+  shared with the Hub; on a Data Plane it arrives in the values of the per-CP recipe
+  (mcp-hub-recipes), which embeds the same umbrella value. Standalone installs set it directly.
+*/}}
+{{- $trustedCa := include "tp-mcp-gateway.trustedCaCertificates" . }}
+{{- if $trustedCa }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-mcp-gateway-trusted-ca
+  labels:
+    {{- include "tp-mcp-gateway.labels" . | nindent 4 }}
+data:
+  ca.crt: |
+    {{- $trustedCa | nindent 4 }}
+{{- end }}

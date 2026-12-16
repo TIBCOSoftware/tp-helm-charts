@@ -1,0 +1,266 @@
+# Copyright (c) 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# Default values for the oracledb subchart. When deployed under the
+# on-premises-third-party umbrella, the parent chart's `oracledb:` block
+# overrides these. `global` is duplicated here so the subchart also lints
+# and renders standalone.
+global:
+  tibco:
+    containerRegistry:
+      url: ""
+      repository: tibco-platform-docker-dev
+  storageClass: ""
+
+# Rendered only when the parent condition `oracledb.enabled` is true.
+enabled: false
+
+image:
+  # Final image = {registry}/{repository}:{tag}. Empty registry/repository/tag
+  # => taken from the database.version preset; an explicit value below always
+  # wins over the preset.
+  # Registry precedence: `registry` here always wins. Otherwise, setting
+  # `repository` means you are supplying your own mirror coordinates, so
+  # global.tibco.containerRegistry.url wins over the preset's registry; leaving
+  # `repository` empty lets the preset's registry win (which is how a preset
+  # pinned to an un-mirrorable image keeps going there), falling through to the
+  # global registry when the preset names none.
+  # `repository` is a path only -- a registry host in it is rejected, because
+  # {registry}/{repository} would then emit two host segments and never pull.
+  # NOTE: with a persistent volume use the NON-faststart tag. The -faststart
+  # image relocates its baked-in DB into the mounted volume on first boot, which
+  # is fragile and can leave the DB unstartable (ORA-01081) after a restart;
+  # -faststart is only appropriate for ephemeral (no-PVC) throwaway instances.
+  registry: ""
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+  # The image lineage, which fixes the admin-password env var, the health
+  # command and the image file ownership:
+  #   gvenzl   (gvenzl/oracle-free)                             -> ORACLE_PASSWORD
+  #   official (oracle/docker-images lineage, EE/SE/Free)       -> ORACLE_PWD
+  # The lineage follows database.version. This key is an assertion rather than
+  # an override: a value that contradicts the selected version is rejected. To
+  # run another lineage, add a preset for it under database.versions.
+  variant: ""   # gvenzl | official
+
+imagePullSecrets:
+  - tibco-container-registry-credentials
+
+auth:
+  # If set, this existing Secret is used as-is; otherwise a Secret named
+  # "<fullname>-credentials" is generated (password preserved across upgrades).
+  existingSecret: ""
+  secretKeys:
+    adminPasswordKey: oracle-password
+  password: ""
+
+database:
+  # THE ONE KNOB: selects a coherent preset from `versions` below (image
+  # repository/tag/lineage, the SID/PDB that image creates, its health command,
+  # its first-boot budget and its memory sizing). Must be one of the `versions`
+  # keys.
+  #
+  # INSTALL-TIME ONLY. The selected version also fixes persistenceSize, which is
+  # rendered into volumeClaimTemplates - an IMMUTABLE StatefulSet field, so
+  # changing this on an existing release makes the API server reject the whole
+  # upgrade before the new image can ever roll. The PVC would hold the previous
+  # version's datafiles in any case, which no Oracle release opens in place.
+  # Switching version means a NEW release (new PVC) plus a data migration -
+  # export from the old database and import into the new one.
+  version: "23ai"   # 19c | 23ai
+  # SID/PDB are created by the image on first boot, so they follow the selected
+  # version. Empty => the preset value. An explicit value wins on a lineage that
+  # lets the database be named at first boot (official); on a lineage that bakes
+  # the name into the image (gvenzl) a differing value is rejected rather than
+  # silently dropped. It may never be another version's SID/PDB.
+  sid: ""
+  pdb: ""
+  characterSet: AL32UTF8
+
+  # Per-version presets: these fields MOVE TOGETHER and must not be picked apart.
+  # Every key below is required; a preset missing one is rejected. `variant`
+  # names the image lineage, which supplies the password env var, the health
+  # command and the image's file ownership. `memory` caps the database inside
+  # resources.limits.memory; `{}` means the image sizes itself. sgaTargetMB and
+  # pgaTargetMB go together or not at all. They act at FIRST BOOT only (dbca
+  # writes them into the spfile), so lowering resources.limits.memory later
+  # needs a matching manual change in the database.
+  versions:
+    "19c":
+      appVersion: "19c"
+      # Pinned to docker.io: the Oracle OTN licence terms this image is built
+      # under bar redistributing it through the TIBCO registry, so it cannot be
+      # mirrored. A site that has mirrored it itself names its own copy with
+      # image.repository (the global registry then wins over this pin) or with
+      # image.registry.
+      registry: docker.io
+      repository: pgcalixto/oracle-19c
+      # PINNED BY DIGEST, and the tag kept beside it only so the release stays
+      # readable in `kubectl get pod`. The tag alone is mutable and lives on a
+      # personal Docker Hub account: the image carries no signature and no SBOM,
+      # so a re-push would be pulled on the next uncached node and run with the
+      # admin password in its environment and the Control Plane schemas on its
+      # volume. The digest is what is actually enforced; it is the one verified
+      # against the running database. Re-pin it deliberately, never by editing
+      # the tag alone.
+      tag: 19.3.0-ee@sha256:3244803b7709f3fa3056b8d9f5ee69da74002198755b15a258aa471069db57f3
+      variant: official
+      sid: ORCLCDB
+      pdb: ORCLPDB1
+      # Built with SLIMMING=true: no EM Express listener, no exposed ports.
+      emExpress: false
+      # First boot RUNS dbca instead of opening a pre-created database: a ~2.9GB
+      # image, a full CDB+PDB creation, and the image's own HEALTHCHECK allows a
+      # 300s start period. 240 x 15s = 3600s before liveness may CrashLoop it.
+      startupFailureThreshold: 240
+      shmSize: 4Gi
+      persistenceSize: 25Gi
+      # Without explicit caps this image sizes the database to the WHOLE
+      # container limit: dbca gets totalMemory = the cgroup limit, and the
+      # resulting SGA + PGA (default hard limit: at least twice the target)
+      # overruns it and the pod is OOM-killed. The SGA counts against the
+      # limit even though it is not in /dev/shm. Worst case here is
+      # 8G SGA + 4G PGA limit + ~2G processes = ~14G, inside 16Gi.
+      memory:
+        sgaTargetMB: 8192        # INIT_SGA_SIZE, first boot (dbca) only
+        pgaTargetMB: 2048        # INIT_PGA_SIZE, first boot (dbca) only
+        pgaAggregateLimit: 4G    # re-applied by the every-start script
+      resources:
+        requests:
+          cpu: "2"
+          memory: 10Gi
+        limits:
+          cpu: "4"
+          memory: 16Gi
+    "23ai":
+      appVersion: "23ai"
+      # Mirrored into the TIBCO registry, so it follows
+      # global.tibco.containerRegistry.url like every other umbrella image.
+      # Mirror target: push gvenzl/oracle-free:23-slim to
+      #   {registry}/tibco-platform-docker-dev/oracledb:23-slim
+      registry: ""
+      repository: tibco-platform-docker-dev/oracledb
+      tag: 23-slim
+      variant: gvenzl
+      sid: FREE
+      pdb: FREEPDB1
+      emExpress: true
+      # The slim image opens a pre-created database: 60 x 15s = 900s.
+      startupFailureThreshold: 60
+      shmSize: 2Gi
+      persistenceSize: 12Gi
+      # Empty: the image decides. Free edition caps its own SGA/PGA, and the
+      # gvenzl lineage takes no INIT_SGA_SIZE/INIT_PGA_SIZE.
+      memory: {}
+      resources:
+        requests:
+          cpu: "1"
+          memory: 2Gi
+        limits:
+          cpu: "2"
+          memory: 4Gi
+
+service:
+  type: ClusterIP
+  ports:
+    listener: 1521
+    # Only rendered for a version whose preset sets emExpress: true.
+    oemExpress: 5500
+
+persistence:
+  enabled: true
+  mountPath: /opt/oracle/oradata
+  accessModes:
+    - ReadWriteOnce
+  size: ""          # empty => the selected version's persistenceSize
+  storageClass: ""
+
+# A memory-backed /dev/shm, replacing the 64Mi Kubernetes default. /dev/shm
+# only holds the SGA under AMM (memory_target), which is where the 64Mi default
+# would raise ORA-00845. The 19c image creates its database under ASMM
+# (sga_target/pga_aggregate_target), where the SGA is SysV shared memory and
+# does not use /dev/shm at all; the size here is headroom, and an unused tmpfs
+# costs nothing. The SGA still counts against resources.limits.memory, as does
+# anything written to /dev/shm - the preset's `memory` caps are what keep the
+# database inside that limit.
+shm:
+  sizeLimit: ""     # empty => the selected version's shmSize
+
+# Empty => the selected version's resources; keys set here win per key.
+# Lowering limits.memory below the preset's `memory` caps brings the OOM kill
+# back; lower those caps with it (database.versions.<version>.memory).
+resources: {}
+
+# Every container start runs one SQL script as SYSDBA, after the database is
+# open. In the PDB it starts every service that is defined but not running:
+# Oracle keeps a DBMS_SERVICE service across a restart but brings it back
+# STOPPED, so the Control Plane's per-service aliases would answer ORA-12514
+# until restarted. Each service is started independently; one that fails is
+# reported in the container log and the rest still start. In the CDB root it
+# first re-applies the preset's memory.pgaAggregateLimit, when it sets one, so
+# disabling this also drops that re-apply.
+# Not covered - it runs only when the CONTAINER starts:
+#   - a database or PDB restarted INSIDE a running container (SHUTDOWN then
+#     STARTUP, or ALTER PLUGGABLE DATABASE ... CLOSE then OPEN);
+#   - an external Oracle database.
+# See scripts/database/README.md for the remedies there.
+# Readiness window (19c / official lineage only): the pod reports Ready as
+# soon as the image's checkDBStatus passes, which can be just before this
+# script has started the services. A Control Plane pod connecting in that
+# window gets ORA-12514, fails one or two init attempts, and recovers on
+# retry. The 23ai (gvenzl) health check fails until the startup scripts have
+# finished, so there is no such window there.
+serviceAutoStart:
+  enabled: true
+
+# A `supplementalGroups` list set here wins outright; the lineage's own group
+# (official: dba 54322, needed to read the image's files) is then NOT added, so
+# include it in the list unless the site image is owned differently.
+podSecurityContext:
+  fsGroup: 54321
+
+# Oracle writes to paths outside the data volume, so readOnlyRootFilesystem
+# must be false (unlike the strict PostgreSQL context). runAsNonRoot and
+# capability drops are intentionally NOT forced until validated against the
+# mirrored image's entrypoint.
+# runAsGroup stays oinstall (54321) to match fsGroup on the data volume; the
+# official lineage additionally needs dba, which the preset adds as a
+# supplemental group.
+containerSecurityContext:
+  runAsUser: 54321
+  runAsGroup: 54321
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  seccompProfile:
+    type: RuntimeDefault
+
+# First boot creates the database and is slow; startupProbe gives it a long
+# budget (failureThreshold x periodSeconds) so liveness never CrashLoops it.
+# timeoutSeconds must exceed the health command's own runtime. The official
+# lineage's check opens a sqlplus session and takes ~2s on an idle database and
+# longer under load, so the Kubernetes default of 1s would fail every probe
+# against a database that is actually healthy.
+startupProbe:
+  enabled: true
+  periodSeconds: 15
+  timeoutSeconds: 15
+  failureThreshold: ""   # empty => the selected version's startupFailureThreshold
+readinessProbe:
+  enabled: true
+  initialDelaySeconds: 60
+  periodSeconds: 20
+  timeoutSeconds: 10
+  failureThreshold: 6
+livenessProbe:
+  enabled: true
+  initialDelaySeconds: 300
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 5
+
+# Health command; the two image lineages ship DIFFERENT health binaries, so it
+# is lineage-specific. Empty => the command for the selected version's lineage.
+# Only set this for a site-built image that ships neither.
+healthCheckCommand: ""

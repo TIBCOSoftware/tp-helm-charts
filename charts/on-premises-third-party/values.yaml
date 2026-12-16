@@ -95,3 +95,155 @@ redis:
     image:
       repository: tibco-platform-docker-dev/common-os-shell
       tag: 12-debian-12-r43
+
+# Oracle Database chart Configuration
+oracledb:
+  # Enable or disable Oracle deployment.
+  # Phase I: OFF by default -- Oracle deploys ALONGSIDE PostgreSQL (which stays
+  # enabled: true) without disturbing it. CP services are NOT wired to Oracle yet.
+  enabled: false
+
+  # Oracle container image.
+  # Final image = {registry}/{repository}:{tag}. Empty registry/repository/tag
+  # => taken from the database.version preset; an explicit value here wins.
+  # Registry precedence: `registry` here always wins. Otherwise, setting
+  # `repository` means you are supplying your own mirror coordinates, so
+  # global.tibco.containerRegistry.url wins over the preset's registry; leaving
+  # `repository` empty lets the preset's registry win (which is how a preset
+  # pinned to an un-mirrorable image keeps going there), falling through to the
+  # global registry when the preset names none.
+  # `repository` is a path only -- a registry host in it is rejected, because
+  # {registry}/{repository} would then emit two host segments and never pull.
+  # NOTE: with a persistent volume use the NON-faststart tag (the -faststart
+  # image's relocate-into-volume path is fragile -> ORA-01081 on restart).
+  image:
+    registry: ""
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
+    # The lineage follows database.version; this key is an assertion, not an
+    # override. A value that contradicts the selected version is rejected.
+    variant: ""   # gvenzl | official (empty => preset)
+
+  imagePullSecrets:
+    - tibco-container-registry-credentials
+
+  auth:
+    existingSecret: ""
+    secretKeys:
+      adminPasswordKey: oracle-password
+    password: ""
+
+  database:
+    # THE ONE KNOB: selects a coherent preset (image repository/tag/lineage, the
+    # SID/PDB that image creates, its health command, its first-boot budget and
+    # its memory sizing).
+    #
+    # The preset TABLE ITSELF lives in ONE place only -- the subchart's own
+    # values.yaml, under database.versions -- and is deliberately NOT repeated
+    # here. A parent value overrides a subchart value key by key, so a second
+    # copy here would silently shadow the canonical one and a preset fix made in
+    # the subchart would simply not apply when installed through this umbrella.
+    # Override an individual preset field from a site values file if you must
+    # (database.versions.<id>.<key>); do not paste the table back.
+    #
+    # INSTALL-TIME ONLY. The selected version also fixes persistenceSize, which
+    # is rendered into volumeClaimTemplates - an IMMUTABLE StatefulSet field, so
+    # changing this on an existing release makes the API server reject the whole
+    # upgrade before the new image can ever roll. The PVC would hold the previous
+    # version's datafiles in any case. Switching version means a NEW release
+    # (new PVC) plus a data migration out of the old database and into the new.
+    version: "23ai"   # 19c | 23ai
+    # Empty => the selected version's SID/PDB. An explicit value wins on a
+    # lineage that lets the database be named at first boot (official); on one
+    # that bakes it into the image (gvenzl) a differing value is rejected. It
+    # may never be another version's SID/PDB.
+    sid: ""
+    pdb: ""
+    characterSet: AL32UTF8
+
+  service:
+    type: ClusterIP
+    ports:
+      listener: 1521
+      # Only rendered for a version whose preset sets emExpress: true.
+      oemExpress: 5500
+
+  persistence:
+    enabled: true
+    mountPath: /opt/oracle/oradata
+    accessModes:
+      - ReadWriteOnce
+    size: ""          # empty => the selected version's persistenceSize
+    storageClass: ""
+
+  # Replaces the 64Mi /dev/shm default, which only matters under AMM
+  # (memory_target, ORA-00845). The 19c image runs ASMM, where the SGA is SysV
+  # shared memory outside /dev/shm, so this is headroom. The SGA and anything in
+  # /dev/shm both count against limits.memory; the preset's memory caps keep
+  # the database inside it.
+  shm:
+    sizeLimit: ""     # empty => the selected version's shmSize
+
+  # Empty => the selected version's resources; keys set here win per key.
+  # Lowering limits.memory below the preset's memory caps brings the OOM kill
+  # back; lower database.versions.<id>.memory with it.
+  resources: {}
+
+  # On every container start, a SYSDBA SQL script starts each PDB service that
+  # is defined but stopped (the Control Plane's DBMS_SERVICE aliases come back
+  # stopped after a restart -> ORA-12514), one at a time so one failure cannot
+  # stop the rest, and re-applies the preset's pga_aggregate_limit.
+  # Not covered - it runs only when the CONTAINER starts: a database or PDB
+  # restarted INSIDE a running container (SHUTDOWN/STARTUP, or ALTER PLUGGABLE
+  # DATABASE ... CLOSE then OPEN), and an external Oracle database (see
+  # scripts/database/README.md). On 19c the pod can report Ready (checkDBStatus
+  # passes) just before the script has started the services, so CP pods may
+  # fail one or two init attempts with ORA-12514 and then recover; the 23ai
+  # health check waits for the script.
+  serviceAutoStart:
+    enabled: true
+
+  # A `supplementalGroups` list set here wins outright; the lineage's own group
+  # (official: dba 54322) is then NOT added, so include it in the list unless
+  # the site image is owned differently.
+  podSecurityContext:
+    fsGroup: 54321
+
+  # Oracle needs a writable root fs; runAsNonRoot / cap-drops deferred until
+  # validated against the mirrored image entrypoint. runAsGroup stays oinstall
+  # (54321) to match fsGroup; the official lineage additionally needs dba, which
+  # the preset adds as a supplemental group.
+  containerSecurityContext:
+    runAsUser: 54321
+    runAsGroup: 54321
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    seccompProfile:
+      type: RuntimeDefault
+
+  # timeoutSeconds must exceed the health command's own runtime. The official
+  # lineage's check opens a sqlplus session and takes ~2s on an idle database
+  # and longer under load, so the Kubernetes default of 1s would fail every
+  # probe against a database that is actually healthy.
+  startupProbe:
+    enabled: true
+    periodSeconds: 15
+    timeoutSeconds: 15
+    failureThreshold: ""   # empty => the selected version's startupFailureThreshold
+  readinessProbe:
+    enabled: true
+    initialDelaySeconds: 60
+    periodSeconds: 20
+    timeoutSeconds: 10
+    failureThreshold: 6
+  livenessProbe:
+    enabled: true
+    initialDelaySeconds: 300
+    periodSeconds: 30
+    timeoutSeconds: 10
+    failureThreshold: 5
+
+  # Lineage-specific; empty => the command for the selected version's lineage.
+  # Only set this for a site-built image that ships neither health binary.
+  healthCheckCommand: ""

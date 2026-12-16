@@ -133,6 +133,29 @@ spec:
             # ---------- LOGGING ----------
             - name: LOG_LEVEL
               value: "INFO"
+            {{- /* LOCAL TIBCO MOD (PCP-27711): the migration keeps in-DB recording OFF, as it ran before
+                   PCP-27711 (the gateway ConfigMap carried "false"). That ConfigMap, and the parent's shared
+                   map in extraEnvFrom, now resolve OBSERVABILITY_ENABLED from global.otel.enabled for the
+                   gateway pods; an explicit entry beats every envFrom source, so the Job does not inherit
+                   it. Keep on upstream re-sync. */}}
+            - name: OBSERVABILITY_ENABLED
+              value: "false"
+            {{- /* LOCAL TIBCO MOD (PCP-27135, the keys record, A): the five generated keys, each from ONE
+                   source, as in the gateway Deployment. The operator's Secret is not optional: the
+                   operator creates it before the install, so a missing one must stop the Job rather than
+                   migrate without the keys. The chart's own Secret stays optional, like its envFrom below
+                   (PCP-20712: a pre-* hookPhase can run before it exists). */}}
+            {{- $gwOp := include "mcp-stack.gatewayOperatorSecret" . }}
+            {{- range $key := splitList " " (include "mcp-stack.gatewayGeneratedKeys" .) }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $gwOp | default (printf "%s-gateway-secret" (include "mcp-stack.fullname" $)) | quote }}
+                  key: {{ $key }}
+                  {{- if not $gwOp }}
+                  optional: true
+                  {{- end }}
+            {{- end }}
           envFrom:
             # [PCP-20712] optional so a pre-* hookPhase override cannot CreateContainerConfigError on
             # these main-phase resources before they exist (the post-upgrade default always has them).

@@ -444,8 +444,10 @@ fi
      Otherwise a release-scoped name is returned.
      -------------------------------------------------------------------- */}}
 {{- define "mcp-stack.redisSecretName" -}}
-{{- if .Values.redis.auth.existingSecret }}
-{{- .Values.redis.auth.existingSecret }}
+{{- /* LOCAL TIBCO MOD (PCP-27135): the option read once, through mcp-stack.redisAuthOperatorSecret */}}
+{{- $op := include "mcp-stack.redisAuthOperatorSecret" . }}
+{{- if $op }}
+{{- $op }}
 {{- else }}
 {{- printf "%s-redis-secret" (include "mcp-stack.fullname" .) }}
 {{- end }}
@@ -465,14 +467,16 @@ fi
      randAlphaNum 32.
 
      Each `include` call re-executes this template. Under a live helm
-     install/upgrade, `lookup` converges every caller on the SAME existing
-     Secret value, so all call sites agree byte-for-byte. Under `helm
-     template`/dry-run (no cluster, no existingSecret) lookup is empty on
-     every call, so each call mints independently -- the checksum still
-     changes release-to-release (still forcing a restart on the next sync),
-     it just will not equal another call site's value in that same render.
-     Same "needs a live cluster or existingSecret for a stable value" caveat
-     as every other lookup-based secret in this chart.
+     upgrade, `lookup` converges every caller on the SAME existing Secret
+     value, so all call sites agree byte-for-byte.
+     LOCAL TIBCO MOD (PCP-27159): on a FIRST install there is no Secret to
+     find, and each call used to mint its own value: the Secret stored one
+     password and the two checksum annotations hashed two others, so the
+     first upgrade (lookup now finding the stored one) changed both pod
+     templates and replaced the Redis pod and the gateway's, with nothing
+     changed. The minted value is now kept on the root context under
+     mcpStackRedisMintedPassword (as mcp-stack.keyGuard keeps
+     mcpStackGatewayKeys), so every caller in the render gets the same one.
      -------------------------------------------------------------------- */}}
 {{- define "mcp-stack.redisAuthEffectivePassword" -}}
 {{- $secretName := include "mcp-stack.redisSecretName" . | trim -}}
@@ -482,7 +486,7 @@ fi
 {{- if and $existing $existing.data (index $existing.data $pwKey) -}}
 {{- $prevPw = index $existing.data $pwKey | b64dec -}}
 {{- end -}}
-{{- $effectivePw := .Values.redis.auth.password -}}
+{{- $effectivePw := include "mcp-stack.redisAuthSuppliedPassword" . -}}
 {{- if not $effectivePw }}{{- $effectivePw = $prevPw }}{{- end -}}
 {{- /* PCP-25210 review (fcastill): only mint when THIS chart owns the Secret. With
        existingSecret set, the operator owns it -- a lookup miss under a client-side render
@@ -490,7 +494,13 @@ fi
        restart on every GitOps reconciliation, exactly what existingSecret is documented to
        avoid. An unresolved lookup then yields a stable empty checksum instead; a live
        upgrade still sees lookup find the operator's real value. */}}
-{{- if and (not $effectivePw) (not .Values.redis.auth.existingSecret) }}{{- $effectivePw = randAlphaNum 32 }}{{- end -}}
+{{- /* LOCAL TIBCO MOD (PCP-27135): a render that cannot see the cluster never reaches this mint: the
+       key guard runs right before it (mcp-stack.redisAuthGenerates names the same condition), so it
+       refuses first whichever template calls this helper, secret-redis.yaml or a Deployment's
+       checksum annotation. */}}
+{{- if and (not $effectivePw) (not (include "mcp-stack.redisAuthOperatorSecret" .)) }}{{- include "mcp-stack.keyGuard" . }}
+{{- if not (hasKey . "mcpStackRedisMintedPassword") }}{{- $_ := set . "mcpStackRedisMintedPassword" (randAlphaNum 32) }}{{- end }}
+{{- $effectivePw = get . "mcpStackRedisMintedPassword" }}{{- end -}}
 {{- $effectivePw -}}
 {{- end }}
 
@@ -506,8 +516,10 @@ fi
      Keep on upstream mcp-stack (github.com/IBM/mcp-context-forge) re-sync.
      -------------------------------------------------------------------- */}}
 {{- define "mcp-stack.redisTlsSecretName" -}}
-{{- if .Values.redis.serverTls.existingSecret }}
-{{- .Values.redis.serverTls.existingSecret }}
+{{- /* LOCAL TIBCO MOD (PCP-27135): the option read once, through mcp-stack.redisTlsOperatorSecret */}}
+{{- $op := include "mcp-stack.redisTlsOperatorSecret" . }}
+{{- if $op }}
+{{- $op }}
 {{- else }}
 {{- printf "%s-redis-tls" (include "mcp-stack.fullname" .) }}
 {{- end }}
@@ -662,6 +674,47 @@ true
 {{- end -}}
 {{- end -}}
 
+{{- /*
+LOCAL TIBCO MOD (PCP-28208): fluent-bit is a container in the gateway pod, so it shares the loopback the gateway
+trusts as the tp-mcp-gateway-proxy sidecar. Its OTel output host and port render raw into the [OUTPUT] section,
+so a host carrying a line break adds a config line, and a loopback host while the proxy fronts the pod points
+fluent-bit at the gateway itself. Fail on whitespace in the host, a port that is not an integer 1-65535, and a
+loopback host while the proxy fronts the pod. Called with (dict "otel" <global.tibco.logging.fluentbit.otel>
+"proxyFronts" <bool>). KEEP IN SYNC with tp-mcp-gateway.fluentbit.assertOutput in the parent chart's
+templates/_helpers.tpl: a sub-chart cannot include a parent helper, and lite mode does not load this sub-chart,
+so each chart keeps its own copy. Keep on upstream re-sync.
+*/ -}}
+{{- define "mcp-stack.fluentbit.assertOutput" -}}
+{{- $otel := .otel | default dict -}}
+{{- $host := toString (get $otel "host") -}}
+{{- $port := toString (get $otel "port") -}}
+{{- if not (regexMatch "^[^\\s]+$" $host) -}}
+{{-   fail (printf "global.tibco.logging.fluentbit.otel.host must be one host name or address with no whitespace or line break, got %q" $host) -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[0-9]{1,5}$" $port)) (lt (atoi $port) 1) (gt (atoi $port) 65535) -}}
+{{-   fail (printf "global.tibco.logging.fluentbit.otel.port must be an integer 1-65535, got %q" $port) -}}
+{{- end -}}
+{{- /* Loopback, best effort (review round 1): brackets dropped and lower-cased, then the names glibc maps to
+       loopback (localhost, localhost.localdomain, ip6-localhost, ip6-loopback) and any *.localhost name (RFC 6761;
+       systemd-resolved and c-ares resolve it to loopback), an IPv6 zone suffix (%lo) dropped first, any 127.* name or address (also
+       refuses 127.0.0.1.nip.io-style names), a bare 0 and 0.0.0.0, and IPv6 literals of all zeros with an optional
+       final 1 (::, ::1, 0:0:0:0:0:0:0:1) or an IPv4-mapped loopback (::ffff:127.0.0.1, ::ffff:7f00:1). Separately
+       (review round 4), EVERY integer, hex or leading-zero IPv4 spelling inet_aton accepts is refused whatever its
+       value (2130706433 and 0x7f000001 and 0177.0.0.1 are loopback, but so would 167772165 = 10.0.0.5 be refused):
+       the chart does not decode them, so it cannot tell, and says so in its own message. A DNS name that RESOLVES
+       to loopback (a wildcard-DNS service, an /etc/hosts alias) cannot be seen at render time. */ -}}
+{{- $lh := regexReplaceAll "%.*$" (lower (trimSuffix "]" (trimPrefix "[" $host))) "" -}}
+{{- $loop4 := regexMatch "^((.+\\.)?localhost(\\.localdomain)?\\.?|ip6-localhost|ip6-loopback|127\\..*|0|0\\.0\\.0\\.0)$" $lh -}}
+{{- $odd4 := regexMatch "^(0x[0-9a-fx.]*|[0-9]+|0[0-7]*(\\.[0-9]+){1,3})$" $lh -}}
+{{- $loop6 := and (contains ":" $lh) (regexMatch "^([0:]*1?|[0:]*:ffff:(127\\..*|7f[0-9a-f]{0,2}:.*))$" $lh) -}}
+{{- if and .proxyFronts (or $loop4 $loop6) -}}
+{{-   fail (printf "global.tibco.logging.fluentbit.otel.host %q is a loopback address, which the gateway trusts as the tp-mcp-gateway-proxy sidecar while the proxy or discovery fronts the pod. Point it at the Data Plane log collector." $host) -}}
+{{- end -}}
+{{- if and .proxyFronts $odd4 -}}
+{{-   fail (printf "global.tibco.logging.fluentbit.otel.host %q is an integer, hex or leading-zero IPv4 spelling, which the chart refuses whatever its value while the proxy or discovery fronts the pod: it does not decode it, so it cannot rule out loopback, which the gateway trusts as the tp-mcp-gateway-proxy sidecar. Write the address in dotted decimal (such as 10.0.0.5) or use a host name." $host) -}}
+{{- end -}}
+{{- end }}
+
 {{- /* --------------------------------------------------------------------
      Helper: helpers.renderProbe
      Renders a readiness or liveness probe from a shorthand values block.
@@ -689,18 +742,39 @@ failureThreshold:    {{ $p.failureThreshold    | default 3 }}
 {{- end }}
 
 {{- /* --------------------------------------------------------------------
-     Helpers: mcp-stack.image.registry / mcp-stack.image.repository  (PCP-23125)
-     Container-registry indirection. Copied from
+     Helpers: mcp-stack.image.registry / mcp-stack.image.repository
+     (PCP-23125, HARDENED by PCP-23208)
+     Container-registry indirection. Originally copied from
      charts/tp-dp-infra-mcp-server/templates/_helpers.tpl:57-69 and adapted ONLY in
      name — the house pattern shared by every DP-installed capability chart
      (bwprovisioner:83-90, tp-dp-apim:82-89, tp-dp-discovery-service:55-62,
-     dp-bw-adapter:84-91, o11y-service:104-111, ...). They are ZERO-LOGIC on
-     purpose: byte-identical to the canonical block in 13 sibling charts, reading
-     global.cp.containerRegistry and nothing else. Do not add a branch, a
-     short-circuit or a nil-safe traversal here — nil-safety comes from DECLARING
-     global.cp.containerRegistry in THIS chart's values.yaml (which is what makes
-     the ct standalone render nil-safe) as well as the parent's, exactly as the
-     siblings do.
+     dp-bw-adapter:84-91, o11y-service:104-111, ...).
+
+     >>> THE OLD INSTRUCTION HERE IS WITHDRAWN (PCP-23208). This banner used to read
+         "They are ZERO-LOGIC on purpose ... Do not add a branch, a short-circuit or a
+         nil-safe traversal here", on the grounds that nil-safety comes from DECLARING
+         global.cp.containerRegistry in THIS chart's values.yaml as well as the
+         parent's. Do NOT cite that sentence to reject a nil-safe traversal. Declaring
+         the key covers an ABSENT key, and it is what makes the ct standalone render
+         nil-safe, but it does NOT cover a key delivered PRESENT-AND-NULL. That shape is
+         reachable here: THIS chart's values.yaml:62-65 re-declares the same global and
+         Helm propagates a sub-chart global back UP into the parent, so a key an
+         operator deleted is re-materialised as null — and a declared-but-null leaf
+         renders a NON-EMPTY PLACEHOLDER, not "": the no-value form from a bare
+         traversal, the nil form once toString has touched it, which the sibling chart
+         records at its _helpers.tpl:126-128. Either way it survives every emptiness
+         test downstream and travels into the composed reference. The two
+         defines below therefore carry the parenthesised nil-safe traversal plus a
+         default and a trimAll of "/". Do not revert them to the bare chain. <<<
+
+     THIS IS THE SIBLING'S OWN HARDENING, NOT A LOCAL INVENTION. The identical change
+     landed in charts/tp-dp-infra-mcp-server under PCP-21918, reaching main as PR
+     #10490 — diff against #10490, NOT against that ticket's own cited #10367/#10368,
+     which went to feature/PCP-9150 and never merged to main. So tp-mcp-gateway and
+     tp-dp-infra-mcp-server are now the two HARDENED copies of the house pattern, and
+     the siblings listed above are still unhardened. That divergence is intentional and
+     PCP-23128 owns closing it; do not "re-align" this pair backwards to restore
+     byte-identity with the unhardened copies.
 
      HOW THEY ARE USED. Call sites compose the EFFECTIVE repository
      <registry>/<repository>/<bare-name> and pass it to "mcp-stack.image"
@@ -718,10 +792,35 @@ failureThreshold:    {{ $p.failureThreshold    | default 3 }}
      `dict` as destination: .Values.* is never the destination and so is never
      mutated into the next render in the same pass.
 
-     Every in-scope image name in values.yaml is therefore a BARE NAME. With no
-     globals injected this emits a LEADING SLASH (/tibco-platform-docker-prod/name:tag),
-     exactly as it does in all the sibling charts — that is the expected shape,
-     not a defect.
+     THE LEADING SLASH WAS A DEFECT, NOT "the expected shape" (PCP-23208). Every
+     in-scope image name in values.yaml is a BARE NAME, and the call sites join the
+     three parts with an UNCONDITIONAL "/", so with no registry url injected this used
+     to emit
+
+         /tibco-platform-docker-prod/mcp-context-forge:TAG
+
+     and this banner used to call that "the expected shape, not a defect" on the grounds
+     that the sibling charts emitted it too. That was WRONG, and the wrongness is at the
+     kubelet rather than in the YAML: a reference whose first path segment is empty is
+     not a parseable OCI reference at all, so the container never reaches a pull
+     attempt. It is rejected as InvalidImageName — a TERMINAL pod state with no back-off
+     and no retry — rather than the visible, self-healing ImagePullBackOff that a
+     parseable reference pointing somewhere wrong produces. Three separate caller-side
+     workarounds were written to compensate for it (PCP-24482, PCP-25326, and the
+     Hub-rendered install command) before the chart itself was fixed. The empty segments
+     are now compacted away in "mcp-stack.image" below, so an absent or empty url, an
+     absent or empty repository, or both, degrade to a SHORTER reference instead of a
+     malformed one.
+
+     WHAT THE COMPACTION DELIBERATELY DOES NOT DO: it does not invent a registry. With
+     no url injected the reference becomes tibco-platform-docker-prod/<name>:TAG, which
+     is parseable and resolves to Docker Hub — wrong, but visibly and retryably wrong.
+     The one profile that can never receive an injected url supplies its own default
+     instead; see the parent chart's values-standalone.yaml. A render-time `fail` on an
+     empty url was considered and REJECTED: ct lint renders the parent chart, and THIS
+     sub-chart standalone, with their own defaults and no globals at all, so an
+     unconditional fail reds the required lint-test check. tp-dp-infra-mcp-server walked
+     the same ground and recorded the same rejection at its _helpers.tpl:108-130.
 
      There is NO global.tibco arm. Every DP chart reads global.cp exclusively; the
      one cp-then-tibco chain in the repo (mcp-hub-webserver/_helpers.tpl) governs
@@ -740,7 +839,14 @@ failureThreshold:    {{ $p.failureThreshold    | default 3 }}
 
      BANNER HYGIENE: keep template delimiters out of this comment. A stray
      comment-close sequence inside a Go-template comment ends it early, and every
-     line after it is then parsed as live template actions.
+     line after it is then parsed as live template actions. The same rule applies
+     INSIDE the defines, for a SECOND reason (PCP-23208): image-digest-assert.sh (G)
+     extracts a define body by counting `end` actions on the RAW line BEFORE it strips
+     comments, so a comment that QUOTES an end action truncates the extraction, leaves
+     the drift check comparing two lines of prose, and still reports "identical" over
+     real drift. Keep the PCP-23208 comment inside "mcp-stack.image" on ONE line and
+     free of template delimiters, and re-run image-digest-assert.sh --self-test if you
+     ever reflow it.
 
      >>> KEEP IN SYNC (PCP-23125): the two defines below are BYTE-IDENTICAL apart
          from the name prefix with tp-mcp-gateway.image.registry /
@@ -755,11 +861,11 @@ failureThreshold:    {{ $p.failureThreshold    | default 3 }}
          of mcp-stack. <<<
      -------------------------------------------------------------------- */}}
 {{- define "mcp-stack.image.registry" }}
-  {{- .Values.global.cp.containerRegistry.url }}
+  {{- (((.Values.global).cp).containerRegistry).url | default "" | trimAll "/" }}
 {{- end -}}
 
 {{- define "mcp-stack.image.repository" -}}
-  {{- .Values.global.cp.containerRegistry.repository }}
+  {{- (((.Values.global).cp).containerRegistry).repository | default "" | trimAll "/" }}
 {{- end -}}
 
 {{- /* --------------------------------------------------------------------
@@ -906,7 +1012,12 @@ failureThreshold:    {{ $p.failureThreshold    | default 3 }}
      logic.
      -------------------------------------------------------------------- */}}
 {{- define "mcp-stack.image" -}}
-{{- $repo := .repository | default "" -}}
+{{- /* PCP-23208: compact away EMPTY path segments so an absent or empty registry url or repository cannot render a leading or doubled slash, which the kubelet rejects as InvalidImageName -- a permanently non-converging pod rather than a retryable pull back-off. Keep this line and this comment BYTE-IDENTICAL in both helper copies. */ -}}
+{{- $raw := .repository | default "" | toString -}}
+{{- if hasSuffix "/" $raw -}}
+{{- fail (printf "mcp-stack.image: the image NAME is empty (composed repository %q) — compacting it away would silently select the repository path as the image, so refusing to render. Set the image repository value to a bare image name." $raw) -}}
+{{- end -}}
+{{- $repo := splitList "/" $raw | compact | join "/" -}}
 {{- /* NEITHER `default` nor `toString` alone is render-neutral, and the order matters:
        `.tag | default "" | toString` turns a legitimate `tag: 0` or `tag: false` into ""
        (Go treats both as empty), while `toString` first turns an ABSENT key into the
@@ -938,7 +1049,36 @@ failureThreshold:    {{ $p.failureThreshold    | default 3 }}
        image-digest-assert.sh (G) byte-compares the two copies, and it normalises helper NAMES
        but not prose, so the wording here must match the other copy exactly. */ -}}
 {{- if and $tag (not (regexMatch "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$" $tag)) -}}
-{{- fail (printf "mcp-stack.image: %s has a malformed tag %q — an OCI tag is one character of [A-Za-z0-9_] followed by up to 127 of [A-Za-z0-9._-], so it cannot carry a digest or a registry path. To pin content, use this image block's own digest key where the chart declares one — most blocks take a singular `digest`; the bundled PostgreSQL takes the per-major map `postgres.image.digests` because it renders at two majors. Not every image block supports one" $repo $tag) -}}
+{{- fail (printf "mcp-stack.image: %s has a malformed tag %q — an OCI tag is one character of [A-Za-z0-9_] followed by up to 127 of [A-Za-z0-9._-], so it cannot carry a digest or a registry path. To pin content, put the digest in this image block's own digest key where the chart declares one, beside the tag of that digest's own build or an empty tag (digest-only): a digest beside the tag this chart ships for a different build is refused. Most blocks take a singular `digest`; the bundled PostgreSQL takes the per-major map `postgres.image.digests` because it renders at two majors. Not every image block supports one" $repo $tag) -}}
+{{- end -}}
+{{- /* LOCAL TIBCO MOD (PCP-28528) — re-apply on upstream mcp-stack re-vendor, together with the sub-chart's
+       templates/_image-pins-fallback.tpl.
+       A TAG AND A DIGEST FROM DIFFERENT BUILDS. Helm merges values key by key, so an override that sets only
+       <x>.image.tag keeps this chart's DEFAULT <x>.image.digest, and the runtime, which resolves by the digest,
+       runs the default build under the new tag. The helper cannot see which keys were defaulted (and Helm hides
+       values.yaml from .Files), so it compares the effective pair to the pair this chart SHIPS: the generated
+       "tp-mcp-gateway.imagePins" define (templates/_image-pins.tpl, written by dev/gen-mcp-gateway-image-pins.sh
+       from values.yaml, held equal to it by check-mcp-version-sync.sh CHECK 10). Only when BOTH a tag and a
+       digest are set:
+         R1  the digest equals ANY shipped first-party digest, beside a tag that is not that pin's tag: the digest
+             was inherited. Drop it and render tag-only, the build the caller named. Keyed by DIGEST, so a renamed
+             or mirrored repository is caught too.
+         R2  the tag equals the tag this chart ships for THIS image (keyed by `base $repo`), beside a digest that
+             is not the shipped one: a foreign build under this chart's tag. Refuse, naming the remedy.
+       Anything else renders as before: an image with no pin (third-party, or a standalone mcp-stack whose
+       fallback define is `{}`), tag-only, digest-only (`tag: ""`), or a matching pair.
+       KEEP THIS BYTE-IDENTICAL TO ITS TWIN — image-digest-assert.sh (G) byte-compares the two copies. */ -}}
+{{- $pins := fromYaml (include "tp-mcp-gateway.imagePins" dict) -}}
+{{- if and $tag $digest -}}
+{{- range $pinName, $p := $pins -}}
+{{- if and (eq $digest (toString $p.digest)) (ne $tag (toString $p.tag)) -}}{{- $digest = "" -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $pin := get $pins (base $repo) -}}
+{{- if and $pin $tag $digest (eq $tag (toString $pin.tag)) (ne $digest (toString $pin.digest)) -}}
+{{- $tagRemedy := "set .tag to the build that digest belongs to, or to \"\" to run digest-only (still pinned)" -}}
+{{- if not $pin.digestOnly -}}{{- $tagRemedy = "set .tag to the build that digest belongs to (this image requires a tag, so it cannot run digest-only)" -}}{{- end -}}
+{{- fail (printf "mcp-stack.image: %s has tag %q with digest %s, but this chart ships tag %q as digest %s, so the digest belongs to a different build (a stored value replayed from an older release, or a mirror's digest beside this chart's tag). Refusing to render a reference that names two builds. Make the pair ONE build at the tp-mcp-gateway chart values %s, preferring a remedy that keeps the image pinned: (1) %s; (2) or set .digest to %s, the build this tag ships; (3) only as a last resort, set .digest to \"\" (the tag then runs UNPINNED)" $repo $tag $digest $tag (toString $pin.digest) (join ", " $pin.keys) $tagRemedy (toString $pin.digest)) -}}
 {{- end -}}
 {{- if and $tag $digest -}}{{- printf "%s:%s@%s" $repo $tag $digest -}}
 {{- else if $tag -}}{{- printf "%s:%s" $repo $tag -}}
@@ -1248,7 +1388,7 @@ postgres.backup.preUpgrade.enabled=false - a pre-upgrade dump is taken only for 
 PCP-23986 — resolve ONE tp-mcp-gateway-proxy listen port from
 global.tpMcpGateway.tibcoProxy.ports.<key>.
 
-Args: dict "root" $ "key" "external"|"cpInternal" "default" 8880|8881
+Args: dict "root" $ "key" "external"|"cpInternal"|"externalPublic" "default" 8880|8881|8882
 
 Defaults when the key is ABSENT, NULL, or EMPTY; fails loudly on anything that is not a
 usable TCP port. Deliberately NOT `dig ... | default N | int`, which is not validation:
@@ -1274,9 +1414,10 @@ Keep on upstream mcp-stack (github.com/IBM/mcp-context-forge) re-sync.
 {{- if not (kindIs "map" $ports) -}}
 {{-   fail (printf "global.tpMcpGateway.tibcoProxy.ports must be a map with keys external and cpInternal, got %v (%s)" $ports (kindOf $ports)) -}}
 {{- end -}}
-{{- $unknown := without (keys $ports) "external" "cpInternal" -}}
+{{- /* PCP-27732: externalPublic is the FULL-mode ext-public listener (read by mcp-stack only). */ -}}
+{{- $unknown := without (keys $ports) "external" "cpInternal" "externalPublic" -}}
 {{- if $unknown -}}
-{{-   fail (printf "global.tpMcpGateway.tibcoProxy.ports has unknown key(s) %v — only external and cpInternal are read, so anything else is a silent no-op (PCP-23986)" $unknown) -}}
+{{-   fail (printf "global.tpMcpGateway.tibcoProxy.ports has unknown key(s) %v — only external, cpInternal and externalPublic are read, so anything else is a silent no-op (PCP-23986)" $unknown) -}}
 {{- end -}}
 {{- $v := get $ports .key -}}
 {{- if or (kindIs "invalid" $v) (eq (trim (toString $v)) "") -}}
@@ -1307,4 +1448,855 @@ can move it), discovery 8080, fluentbit 2020.
 {{-     fail (printf "tibcoProxy.ports.cpInternal=%d collides with %s on the same pod network namespace" $taken $name) -}}
 {{-   end -}}
 {{- end -}}
+{{- /* LOCAL TIBCO MOD (PCP-27732): the optional third listener, ext-public, passed as "pub" only while it is
+       opened (mcp-stack.openshiftFullServersEdge). Distinct from both proxy ports and the same three neighbours. */ -}}
+{{- if hasKey . "pub" -}}
+{{-   range $name, $taken := dict "tibcoProxy.ports.external" (int .ext) "tibcoProxy.ports.cpInternal" (int .cp) "the gateway (mcpContextForge.containerPort)" (int .gw) "the discovery sidecar" 8080 "fluentbit" 2020 -}}
+{{-     if eq (int $.pub) $taken -}}
+{{-       fail (printf "tibcoProxy.ports.externalPublic=%d collides with %s on the same pod network namespace (PCP-27732)" $taken $name) -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27732) — re-apply on upstream mcp-stack re-vendor.
+"true" when the tp-mcp-gateway-proxy sidecar opens its filtered `ext-public` listener (a FULL gateway's MCP
+transports behind an OpenShift router), else "false". Used by deployment-mcpgateway.yaml (containerPort, env,
+envFrom) and service-mcp.yaml (the ext-public Service port), so the two cannot disagree.
+
+NOT a copy of the gate: it INCLUDES the parent's tp-mcp-gateway.openshiftFullServersEdge, the one template the
+parent's `<pp>/servers` Route and <release>-proxy-ext-public ConfigMap are gated on too. A copy here could drift
+from the parent and render the Route with no filter behind it; named templates are one namespace across a parent
+and its sub-charts, so the include resolves (unlike the duplicated mcp-stack.tibcoProxy.port, see its header).
+
+The include runs ONLY when this chart renders as the tp-mcp-gateway sub-chart (.Template.BasePath ends in
+/charts/mcp-stack/templates). Rendered STANDALONE (the ct lint additional-command, mcp-stack-standalone-guard.sh)
+no parent template exists and an include would abort the render; standalone has no OpenShift public edge either,
+so the answer there is "false" and the render is byte-identical to before.
+
+The parent's gate also requires the gateway's effective auth posture (tp-mcp-gateway.openshiftFullServersAuthOpen),
+so it is called with this chart's own mcpContextForge as "ms" (the parent passes (index .Values "mcp-stack"), the same map
+after Helm's coalescing): a pod rendered under an open posture never declares the ext-public port.
+*/}}
+{{- define "mcp-stack.openshiftFullServersEdge" -}}
+{{- if hasSuffix "/charts/mcp-stack/templates" .Template.BasePath -}}
+{{- include "tp-mcp-gateway.openshiftFullServersEdge" (dict "global" (.Values.global | default dict) "ms" (dict "mcpContextForge" (.Values.mcpContextForge | default dict))) -}}
+{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27732) — re-apply on upstream mcp-stack re-vendor.
+The parent's tp-mcp-gateway.openshiftFullServersEdgeFingerprint while the ext-public edge is open, else "" (and
+always "" standalone, for the reason above). deployment-mcpgateway.yaml hashes it into the pod template's
+checksum/public-servers-edge annotation only when non-empty, so every other render is byte-identical.
+*/}}
+{{- define "mcp-stack.openshiftFullServersEdgeFingerprint" -}}
+{{- if eq (include "mcp-stack.openshiftFullServersEdge" .) "true" -}}
+{{- include "tp-mcp-gateway.openshiftFullServersEdgeFingerprint" (dict "global" (.Values.global | default dict) "ms" (dict "mcpContextForge" (.Values.mcpContextForge | default dict))) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27732) — re-apply on upstream mcp-stack re-vendor.
+The parent's tp-mcp-gateway.openshiftFullServersPinnedAuthEnv (a JSON object; "{}" while the edge is closed and
+always standalone). deployment-mcpgateway.yaml renders each entry as an explicit env entry on the gateway container,
+so a pod that declares ext-public can never boot with an open auth posture, whichever ConfigMaps exist.
+*/}}
+{{- define "mcp-stack.openshiftFullServersPinnedAuthEnv" -}}
+{{- if eq (include "mcp-stack.openshiftFullServersEdge" .) "true" -}}
+{{- include "tp-mcp-gateway.openshiftFullServersPinnedAuthEnv" (dict "global" (.Values.global | default dict) "ms" (dict "mcpContextForge" (.Values.mcpContextForge | default dict))) -}}
+{{- else -}}{}{{- end -}}
+{{- end -}}
+
+{{/*
+PCP-26131: the trusted-CA bundle, global.tibco.mcpHub.trustedCA.certificates, trimmed; empty when
+unset. ONE value in the tibco-cp-mcp-hub umbrella feeds the Hub (NODE_EXTRA_CA_CERTS), the in-CP
+platform gateway and, through the per-CP recipe, every Data-Plane gateway (TLS_EXTRA_CA_CERTS); each
+side ADDS it to its default trust. Fails the render on a value with no PEM certificate (a wrong file)
+or with a private key (which must never land in a ConfigMap). A BEGIN marker counts only as a line of its own, as
+OpenSSL's PEM reader (Node's and Python's loaders) takes it: behind a comment or indentation it starts
+no certificate. The same helper, under each chart's own
+prefix, in mcp-hub-webserver, mcp-hub-recipes, tp-mcp-gateway and mcp-stack, because the gateway
+chart is also installed on its own and a sub-chart cannot rely on a sibling's templates.
+Nil-safe (dig): none of these charts declares global.tibco.mcpHub in its own values.
+*/}}
+{{- define "mcp-stack.trustedCaCertificates" -}}
+{{- $pem := dig "tibco" "mcpHub" "trustedCA" "certificates" "" (.Values.global | default dict) | toString | trimPrefix "\ufeff" | trim -}}
+{{- if $pem -}}
+{{- if contains "PRIVATE KEY" $pem -}}
+{{- fail "global.tibco.mcpHub.trustedCA.certificates holds a private key; it must hold CA certificates (PEM) only (PCP-26131)" -}}
+{{- end -}}
+{{- if not (regexMatch `(?m)^-----BEGIN (X509 )?CERTIFICATE-----[ \t\r]*$` $pem) -}}
+{{- fail "global.tibco.mcpHub.trustedCA.certificates must hold PEM CA certificate(s) (-----BEGIN CERTIFICATE-----) (PCP-26131)" -}}
+{{- end -}}
+{{- $pem -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27135): can this render see the cluster? `lookup` returns nothing when it cannot
+(helm template, a client-side --dry-run, a GitOps tool that renders with helm template), so a value
+generated there would replace the installed one when the output is applied. Asks for objects every live
+cluster keeps: the release namespace's kube-root-ca.crt ConfigMap, its default ServiceAccount, the
+release Namespace, the default Namespace (Helm renders before --create-namespace creates the release
+namespace). `or` stops at the first object found. `lookup` reads only NotFound as empty: any other
+error, Forbidden included, aborts the render, so a render that finds none of this chart's generated
+Secrets (a first install, or an upgrade after the last one was deleted) needs `get` on that ConfigMap;
+an installer that may not read it names the Secrets instead. The same probe as the Hub charts and the
+parent tp-mcp-gateway chart; this chart keeps its own copy because it is also rendered on its own.
+*/}}
+{{- define "mcp-stack.clusterVisible" -}}
+{{- $ns := .Release.Namespace -}}
+{{- if or (lookup "v1" "ConfigMap" $ns "kube-root-ca.crt") (lookup "v1" "ServiceAccount" $ns "default") (lookup "v1" "Namespace" "" $ns) (lookup "v1" "Namespace" "" "default") -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27135): the Secret the operator named for the gateway's five generated keys
+(mcpContextForge.existingSecret), as a string, or "" when none is named. The ONE reading of the option:
+the key guard, secret-gateway.yaml, the gateway Deployment, the migration Job and NOTES all call it, so a
+value a template reads as false (unset, null, "", false, 0, an empty map) names nothing everywhere.
+`default ""` is what maps those to "" (PCP-27132 review round 2); dig: a removed (null) map is not a nil
+pointer.
+*/}}
+{{- define "mcp-stack.gatewayOperatorSecret" -}}
+{{- dig "existingSecret" "" (.Values.mcpContextForge | default dict) | default "" | toString -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27135): the five gateway keys this chart generates when no value is supplied
+(PCP-20165 SA-16), and the ones THIS render would generate or reuse: each of the five not set inline
+under mcpContextForge.secret, unless mcpContextForge.existingSecret names a Secret holding them. A key
+missing from mcpContextForge.secret counts as unset: the gateway and the migration Job reference all five
+from one Secret, so the chart's Secret holds all five. Space-separated. secret-gateway.yaml mints exactly
+these and the key guard refuses for exactly these, so the two cannot disagree.
+*/}}
+{{- define "mcp-stack.gatewayGeneratedKeys" -}}JWT_SECRET_KEY AUTH_ENCRYPTION_SECRET PLATFORM_ADMIN_PASSWORD BASIC_AUTH_PASSWORD DEFAULT_USER_PASSWORD{{- end -}}
+{{- define "mcp-stack.gatewayKeysToGenerate" -}}
+{{- if not (include "mcp-stack.gatewayOperatorSecret" .) -}}
+{{- $secret := .Values.mcpContextForge.secret | default dict -}}
+{{- $keys := list -}}
+{{- range $k := splitList " " (include "mcp-stack.gatewayGeneratedKeys" .) -}}
+{{- if not (index $secret $k) -}}{{- $keys = append $keys $k -}}{{- end -}}
+{{- end -}}
+{{- join " " $keys -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27135, the keys record, C): the value each of the five generated keys has in the
+gateway container of a live Deployment, by kubelet precedence. The same algorithm as the parent chart's
+tp-mcp-gateway.keysEffective, kept here because a standalone mcp-stack has no parent. The last explicit
+`env` entry with that name wins over every `envFrom` source; among `envFrom` sources the last one holding
+the key wins, its `prefix` applied. A reference whose object or key is missing is skipped when it is
+`optional`, so an earlier value survives, as in kubelet; a non-optional one goes to `errs`, because those
+pods cannot start. A key whose WINNING entry the chart cannot compute goes to `unc`: a literal containing
+`$(`, which kubelet expands, or a `valueFrom` other than secretKeyRef / configMapKeyRef. Values come from
+Secret and ConfigMap `data`. Returns JSON: found (the Deployment exists), val (key -> value), src (key ->
+"Secret/<name>", "ConfigMap/<name>" or "an env literal"), unc (key -> reason), errs (list). Callers print
+key and object names only, never a value.
+Arg: dict "root" $ "deployment" <name> "container" <name>.
+*/}}
+{{- define "mcp-stack.keysEffective" -}}
+{{- $ns := .root.Release.Namespace -}}
+{{- $keys := splitList " " (include "mcp-stack.gatewayGeneratedKeys" .root) -}}
+{{- $dep := lookup "apps/v1" "Deployment" $ns .deployment -}}
+{{- $val := dict -}}{{- $src := dict -}}{{- $unc := dict -}}{{- $errs := list -}}
+{{- $c := dict -}}
+{{- range $cc := dig "spec" "template" "spec" "containers" list ($dep | default dict) -}}
+{{- if eq (get $cc "name") $.container -}}{{- $c = $cc -}}{{- end -}}
+{{- end -}}
+{{- range $ef := (get $c "envFrom" | default list) -}}
+{{- $kind := "" -}}{{- $ref := dict -}}
+{{- if hasKey $ef "secretRef" -}}{{- $kind = "Secret" -}}{{- $ref = get $ef "secretRef" | default dict -}}
+{{- else if hasKey $ef "configMapRef" -}}{{- $kind = "ConfigMap" -}}{{- $ref = get $ef "configMapRef" | default dict -}}{{- end -}}
+{{- if $kind -}}
+{{- $obj := lookup "v1" $kind $ns (get $ref "name" | default "" | toString) -}}
+{{- if not $obj -}}
+{{- if not (get $ref "optional") -}}{{- $errs = append $errs (printf "its envFrom reads %s %s, which does not exist" $kind (get $ref "name")) -}}{{- end -}}
+{{- else -}}
+{{- range $k, $v := (get $obj "data" | default dict) -}}
+{{- $name := printf "%s%s" (get $ef "prefix" | default "") $k -}}
+{{- if has $name $keys -}}
+{{- if eq $kind "Secret" -}}{{- $_ := set $val $name (b64dec $v) -}}{{- else -}}{{- $_ := set $val $name (toString $v) -}}{{- end -}}
+{{- $_ := set $src $name (printf "%s/%s" $kind (get $ref "name")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $e := (get $c "env" | default list) -}}
+{{- $name := get $e "name" | default "" | toString -}}
+{{- if has $name $keys -}}
+{{- if hasKey $e "valueFrom" -}}
+{{- $vf := get $e "valueFrom" | default dict -}}
+{{- $kind := "" -}}{{- $ref := dict -}}
+{{- if hasKey $vf "secretKeyRef" -}}{{- $kind = "Secret" -}}{{- $ref = get $vf "secretKeyRef" | default dict -}}
+{{- else if hasKey $vf "configMapKeyRef" -}}{{- $kind = "ConfigMap" -}}{{- $ref = get $vf "configMapKeyRef" | default dict -}}{{- end -}}
+{{- if not $kind -}}
+{{- $_ := set $unc $name "is read from a valueFrom other than secretKeyRef or configMapKeyRef" -}}
+{{- $_ := set $src $name "an env valueFrom" -}}{{- $_ := unset $val $name -}}
+{{- else -}}
+{{- $obj := lookup "v1" $kind $ns (get $ref "name" | default "" | toString) -}}
+{{- $d := get ($obj | default dict) "data" | default dict -}}
+{{- if and $obj (hasKey $d (get $ref "key" | default "" | toString)) -}}
+{{- $raw := index $d (get $ref "key" | toString) -}}
+{{- if eq $kind "Secret" -}}{{- $_ := set $val $name (b64dec $raw) -}}{{- else -}}{{- $_ := set $val $name (toString $raw) -}}{{- end -}}
+{{- $_ := set $src $name (printf "%s/%s" $kind (get $ref "name")) -}}
+{{- $_ := unset $unc $name -}}
+{{- else if not (get $ref "optional") -}}
+{{- $errs = append $errs (printf "its env %s reads key %s of %s %s, which does not exist" $name (get $ref "key") $kind (get $ref "name")) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- $lit := get $e "value" | default "" | toString -}}
+{{- if contains "$(" $lit -}}{{- $_ := set $unc $name "is a literal with $(...), which kubelet expands" -}}{{- else -}}{{- $_ := unset $unc $name -}}{{- end -}}
+{{- $_ := set $val $name $lit -}}{{- $_ := set $src $name "an env literal" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- dict "found" (not (empty $dep)) "val" $val "src" $src "unc" $unc "errs" $errs | toJson -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27135): the other operator options, each read ONCE (same `default ""` rule as
+mcp-stack.gatewayOperatorSecret; values.schema.json also types each as a string), and the condition
+under which each site generates, which its template and the key guard both use.
+  - bundled Redis password (secret-redis.yaml via mcp-stack.redisAuthEffectivePassword): bundled Redis
+    with auth on, no redis.auth.existingSecret and no redis.auth.password;
+  - bundled Redis server certificate (secret-redis-tls.yaml): bundled server TLS without
+    redis.serverTls.existingSecret;
+  - nginx certificate (tls-stack.yaml): tls.enabled and selfSigned.enabled without
+    tls.certificate.existingSecret.
+*/}}
+{{- define "mcp-stack.redisAuthOperatorSecret" -}}
+{{- dig "auth" "existingSecret" "" (.Values.redis | default dict) | default "" | toString -}}
+{{- end -}}
+{{- define "mcp-stack.redisAuthSuppliedPassword" -}}
+{{- dig "auth" "password" "" (.Values.redis | default dict) | default "" | toString -}}
+{{- end -}}
+{{- define "mcp-stack.redisAuthGenerates" -}}
+{{- if and (eq (include "mcp-stack.bundledRedisEnabled" .) "true") (dig "auth" "enabled" false (.Values.redis | default dict)) (not (include "mcp-stack.redisAuthOperatorSecret" .)) (not (include "mcp-stack.redisAuthSuppliedPassword" .)) -}}
+true
+{{- end -}}
+{{- end -}}
+{{- define "mcp-stack.redisTlsOperatorSecret" -}}
+{{- dig "serverTls" "existingSecret" "" (.Values.redis | default dict) | default "" | toString -}}
+{{- end -}}
+{{- define "mcp-stack.redisTlsGenerates" -}}
+{{- if and (eq (include "mcp-stack.bundledRedisServerTls" .) "true") (not (include "mcp-stack.redisTlsOperatorSecret" .)) -}}
+true
+{{- end -}}
+{{- end -}}
+{{- define "mcp-stack.nginxTlsOperatorSecret" -}}
+{{- dig "certificate" "existingSecret" "" (.Values.tls | default dict) | default "" | toString -}}
+{{- end -}}
+{{- define "mcp-stack.nginxTlsGenerates" -}}
+{{- $tls := .Values.tls | default dict -}}
+{{- if and (dig "enabled" false $tls) (dig "certificate" "selfSigned" "enabled" false $tls) (not (include "mcp-stack.nginxTlsOperatorSecret" .)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27135, the keys record, B): the release's one record of where the gateway's five generated
+keys are held, the same object in both modes: ConfigMap <release>-mcp-gateway-secret-keys-record, with no data,
+kept on uninstall, whose annotation platform.tibco.com/keys-held-in names the Secret. This chart writes it in
+full mode (gateway-keys-record.yaml), the parent chart's lite-keys-record.yaml in lite mode. The shared shape
+for the MCP Hub chart and the AI gateway's apply key (P-KEYS-REC-1, PCP-27154).
+*/}}
+{{- define "mcp-stack.keysHeldInAnnotation" -}}platform.tibco.com/keys-held-in{{- end -}}
+{{- define "mcp-stack.keysRecordName" -}}{{ printf "%s-mcp-gateway-secret-keys-record" .Release.Name }}{{- end -}}
+{{- /* PCP-27135, PCP-27253: the keys record is on by default (PCP-27253 made it correct across a helm rollback
+       and turned it on): global.tpMcpGateway.experimentalKeysRecord, default true; false turns it off. "true"
+       when on. A boolean only: the string "false" would read as on. */ -}}
+{{- define "mcp-stack.keysRecordOn" -}}
+{{- $v := dig "tpMcpGateway" "experimentalKeysRecord" true (.Values.global | default dict) -}}
+{{- if not (kindIs "bool" $v) -}}
+{{- fail (printf "mcp-stack: global.tpMcpGateway.experimentalKeysRecord is a %s; it takes true or false only. The keys record is on by default (PCP-27253): leave it unset, or set false to turn it off." (kindOf $v)) -}}
+{{- end -}}
+{{- if $v -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+PCP-27253 (rule A): the keys-generation stamp. Each chart Secret that holds the gateway's generated keys
+carries it, written by the render that writes the Secret, so a render can tell which of the two chart Secrets
+(lite, full) a render wrote last. A helm rollback re-applies an older revision's Secret with its older stamp (or
+none), while the other mode's kept Secret keeps its newer one; content alone cannot order the two. An integer
+only: nothing about a value is disclosed. keysGenerationOf: the stamp of a Secret object (a dict, possibly
+empty), 0 when absent or not a plain number. The same annotation and reading as
+tp-mcp-gateway.keysGenerationOf in the parent chart.
+*/}}
+{{- define "mcp-stack.keysGenerationAnnotation" -}}platform.tibco.com/keys-generation{{- end -}}
+{{- define "mcp-stack.keysGenerationOf" -}}
+{{- $v := dig "metadata" "annotations" "platform.tibco.com/keys-generation" "" (. | default dict) | toString -}}
+{{- if regexMatch "^[0-9]{1,9}$" $v -}}{{ $v | atoi }}{{- else -}}0{{- end -}}
+{{- end -}}
+
+{{/*
+LOCAL TIBCO MOD (PCP-27135): the guard every template that generates a value calls first, so one
+refusal names every option still to set. It runs once per render: its result for the gateway's keys (the
+values to write, and the record) is kept on the root context under mcpStackGatewayKeys, where
+secret-gateway.yaml and gateway-keys-record.yaml read it.
+  1. An existingSecret naming a Secret this chart generates (or the lite-mode Secret of the same
+     release) is refused: once the chart stops rendering its own Secret, a GitOps prune can delete it,
+     and the values with it. For the Redis password, the Redis server certificate and the nginx
+     certificate this applies only while that site is on; with it off the chart never renders that
+     Secret.
+  2. The gateway's five generated keys (the keys record: architect design a23ae8e79, P-KEYS-REC-1):
+     A. One source per key: the chart's Secret, or the Secret named in mcpContextForge.existingSecret,
+        through one explicit env entry each. The option together with an inline value, and a key set in
+        mcpContextForge.config, global.tpMcpGateway.config or extraEnv, refuse.
+     B. One record for the release (mcp-stack.keysRecordName), written by every render. It names a chart
+        Secret only once a render has seen that Secret hold the values below (two-phase), so a failed
+        upgrade cannot leave the record naming values the gateway never read. On by default since PCP-27253
+        (mcp-stack.keysRecordOn); off, nothing reads or writes it, and C has no R.
+     C. P, the values a restart under the previous release would read, per key: from the live gateway
+        Deployment by kubelet precedence (M, mcp-stack.keysEffective), else from the Secret the record
+        names (R), else from the chart's own Secret or the other mode's, own first (R0, the rule before
+        the record). A key set inline in this render is the operator's choice and is never compared.
+        - M and R must agree, and two chart Secrets that disagree with neither M nor R refuse: the
+          render cannot tell which values the gateway's data uses.
+        - Moving between the chart's own Secrets, the chart writes P's values into the one it uses.
+          With M or R, a key P lacks or holds shorter than 32 characters refuses; PCP-20165's
+          replacement of a short value applies only under R0.
+        - With an operator's value on either side (mcpContextForge.existingSecret, a config map, an
+          extraEnvFrom source, an env literal), the Secret this render uses must already hold P's values:
+          the chart never copies an operator's values, and a move to the option with other values
+          refuses (D2).
+        - A value the render cannot compute (a `$(` literal, a valueFrom outside secretKeyRef and
+          configMapKeyRef), a Deployment that cannot start, both Deployments disagreeing, a record whose
+          Secret is gone with no Deployment, and a pre-* migration hook on a render that changes the
+          source, refuse.
+        - Under R0, a Secret found without AUTH_ENCRYPTION_SECRET refuses: minting the at-rest key would
+          make data stored under the old one unreadable.
+     Every refusal names a remedy that works. Nothing is printed but key and object names.
+  3. If there are any values to generate and the render cannot see the cluster, it fails naming them
+     all. A Deployment, record or generated Secret the chart's own lookup finds proves the render sees the
+     cluster, so an upgrade makes no probe read.
+*/}}
+{{- define "mcp-stack.keyGuard" -}}
+{{- if not (hasKey . "mcpStackGatewayKeys") -}}
+{{- $ns := .Release.Namespace -}}
+{{- $full := include "mcp-stack.fullname" . -}}
+{{- $gwOp := include "mcp-stack.gatewayOperatorSecret" . -}}
+{{- $gwOwn := printf "%s-gateway-secret" $full -}}
+{{- $gwLite := printf "%s-mcp-gateway-secret" .Release.Name -}}
+{{- $redisOwn := printf "%s-redis-secret" $full -}}
+{{- $redisTlsOwn := printf "%s-redis-tls" $full -}}
+{{- $nginxOwn := printf "%s-nginx-tls-cert" $full -}}
+{{- $umbrella := "Under the tp-mcp-gateway chart each option takes the prefix mcp-stack., and under tibco-cp-mcp-hub the prefix tp-mcp-gateway.mcp-stack." -}}
+{{- if and $gwOp (or (eq $gwOp $gwOwn) (eq $gwOp $gwLite)) -}}
+{{- fail (printf "mcp-stack: mcpContextForge.existingSecret names %q, the Secret this chart generates. Name a Secret of your own that holds a copy of the current values: once the chart stops rendering its own Secret, a GitOps prune can delete it, and the values with it." $gwOp) -}}
+{{- end -}}
+{{- /* Each own-name check applies only while its site is on (the chart would render that Secret if the
+       option were unset): with the site off the chart never renders it, so the name is free, e.g. a
+       cert-manager Certificate under the default name with selfSigned off. */ -}}
+{{- $tlsv := .Values.tls | default dict -}}
+{{- $redisAuthOn := and (eq (include "mcp-stack.bundledRedisEnabled" .) "true") (dig "auth" "enabled" false (.Values.redis | default dict)) -}}
+{{- $redisTlsOn := eq (include "mcp-stack.bundledRedisServerTls" .) "true" -}}
+{{- $nginxOn := and (dig "enabled" false $tlsv) (dig "certificate" "selfSigned" "enabled" false $tlsv) -}}
+{{- range $c := list (list "redis.auth.existingSecret" (include "mcp-stack.redisAuthOperatorSecret" .) $redisOwn "password" $redisAuthOn) (list "redis.serverTls.existingSecret" (include "mcp-stack.redisTlsOperatorSecret" .) $redisTlsOwn "certificate" $redisTlsOn) (list "tls.certificate.existingSecret" (include "mcp-stack.nginxTlsOperatorSecret" .) $nginxOwn "certificate" $nginxOn) -}}
+{{- if and (index $c 4) (index $c 1) (eq (index $c 1) (index $c 2)) -}}
+{{- fail (printf "mcp-stack: %s names %q, the Secret this chart generates. Name a Secret of your own that holds a copy of the current %s: once the chart stops rendering its own Secret, a GitOps prune can delete it, and the %s with it." (index $c 0) (index $c 1) (index $c 3) (index $c 3)) -}}
+{{- end -}}
+{{- end -}}
+{{- /* 2A: one source per key. */ -}}
+{{- $G := splitList " " (include "mcp-stack.gatewayGeneratedKeys" .) -}}
+{{- $gsec := .Values.mcpContextForge.secret | default dict -}}
+{{- $inline := list -}}
+{{- range $k := $G -}}{{- if index $gsec $k -}}{{- $inline = append $inline $k -}}{{- end -}}{{- end -}}
+{{- if and $gwOp $inline -}}
+{{- fail (printf "mcp-stack: mcpContextForge.existingSecret names %s, and mcpContextForge.secret also sets %s. The gateway reads each of the five generated keys (%s) from one source only, so choose one: keep the option and put those values in Secret %s, or unset it and set all five under mcpContextForge.secret. %s" $gwOp (join ", " $inline) (join ", " $G) $gwOp $umbrella) -}}
+{{- end -}}
+{{- $maps := list (list "global.tpMcpGateway.config" (dig "tpMcpGateway" "config" dict (.Values.global | default dict))) (list "mcpContextForge.config" (.Values.mcpContextForge.config | default dict)) -}}
+{{- range $m := $maps -}}
+{{- range $k := $G -}}
+{{- if hasKey (index $m 1) $k -}}
+{{- fail (printf "mcp-stack: %s sets %s, one of the five keys the chart generates and keeps (%s). The gateway reads them from one source only: the chart's Secret (mcpContextForge.secret) or the Secret named in mcpContextForge.existingSecret. Remove %s from %s, and set it under mcpContextForge.secret, or put it with the other four in the Secret named in mcpContextForge.existingSecret. %s" (index $m 0) $k (join ", " $G) $k (index $m 0) $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $e := (.Values.mcpContextForge.extraEnv | default list) -}}
+{{- if has (get $e "name" | default "" | toString) $G -}}
+{{- fail (printf "mcp-stack: mcpContextForge.extraEnv sets %s, one of the five keys the chart generates and keeps (%s). The gateway reads them from one source only, and a second env entry with the same name would also stop the Deployment from being patched. Remove it from extraEnv, and set it under mcpContextForge.secret, or put it with the other four in the Secret named in mcpContextForge.existingSecret. %s" (get $e "name") (join ", " $G) $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- /* 2C, M: the values the gateway's pods read now, from the live Deployment(s). */ -}}
+{{- $depF := printf "%s-mcpgateway" $full -}}
+{{- $depL := printf "%s-mcp-gateway" .Release.Name -}}
+{{- $mF := include "mcp-stack.keysEffective" (dict "root" . "deployment" $depF "container" "mcp-context-forge") | fromJson -}}
+{{- $mL := include "mcp-stack.keysEffective" (dict "root" . "deployment" $depL "container" "mcpgateway") | fromJson -}}
+{{- $live := list -}}
+{{- if $mF.found -}}{{- $live = append $live (list $depF $mF) -}}{{- end -}}
+{{- if $mL.found -}}{{- $live = append $live (list $depL $mL) -}}{{- end -}}
+{{- /* Each live Deployment, before the two are compared: one that cannot start, or whose winning entry for a
+       key not set inline holds a value this render cannot compute, stops it (the comparison reads that
+       entry's text, not the value kubelet gives the pods). */ -}}
+{{- range $d := $live -}}
+{{- if (index $d 1).errs -}}
+{{- fail (printf "mcp-stack: the live Deployment %s cannot start as it is: %s. This render reads the gateway's keys from it, so it stops here. Re-create the missing object with the values the pods last ran with (if they never started, with the values the gateway's data was written with), then run it again; a Secret the charts render (%s or %s) also needs the label app.kubernetes.io/managed-by=Helm and the annotations meta.helm.sh/release-name=%s and meta.helm.sh/release-namespace=%s, or Helm refuses to adopt it." (index $d 0) (join "; " (index $d 1).errs) $gwOwn $gwLite $.Release.Name $ns) -}}
+{{- end -}}
+{{- range $k := $G -}}
+{{- if and (not (has $k $inline)) (hasKey (index $d 1).unc $k) -}}
+{{- fail (printf "mcp-stack: in the live Deployment %s, the gateway's %s %s, so this render cannot tell the value the pods read. Set %s under mcpContextForge.secret to the value the pods run with (with mcpContextForge.existingSecret named, unset it and set all five under mcpContextForge.secret), or, once the source behind that entry already holds the expanded value, remove the entry from the live Deployment and run it again. %s" (index $d 0) $k (index (index $d 1).unc $k) $k $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if eq (len $live) 2 -}}
+{{- $differ := list -}}
+{{- range $k := $G -}}
+{{- if and (not (has $k $inline)) (or (ne (hasKey $mF.val $k) (hasKey $mL.val $k)) (ne (index $mF.val $k | default "" | toString) (index $mL.val $k | default "" | toString))) -}}{{- $differ = append $differ $k -}}{{- end -}}
+{{- end -}}
+{{- if $differ -}}
+{{- fail (printf "mcp-stack: both gateway Deployments exist (%s and %s, after an incomplete lite/full switch), and their pods read different values for %s, so this render cannot tell which ones the gateway's data uses. Set the source of each of those keys in the Deployment you keep to the values the data was written with, delete the other Deployment, then run it again." $depF $depL (join ", " $differ)) -}}
+{{- end -}}
+{{- end -}}
+{{- $M := dict "found" false "val" (dict) "src" (dict) "unc" (dict) -}}
+{{- $mName := "" -}}
+{{- if $live -}}{{- $M = index (first $live) 1 -}}{{- $mName = index (first $live) 0 -}}{{- end -}}
+{{- /* A visible mcpContextForge.existingSecret must hold all five keys: the gateway and the migration Job
+       reference each of them. */ -}}
+{{- $xObj := dict -}}
+{{- if $gwOp -}}
+{{- $xObj = lookup "v1" "Secret" $ns $gwOp -}}
+{{- if $xObj -}}
+{{- $lacks := list -}}
+{{- range $k := $G -}}{{- if not (index (dig "data" dict $xObj) $k) -}}{{- $lacks = append $lacks $k -}}{{- end -}}{{- end -}}
+{{- if $lacks -}}
+{{- fail (printf "mcp-stack: Secret %s, named in mcpContextForge.existingSecret, holds no %s. The gateway and its migration Job read all five generated keys (%s) from it, so they would not start. Add them to Secret %s. %s" $gwOp (join ", " $lacks) (join ", " $G) $gwOp $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* 2B and 2C, R: the record and the values of the Secret it names. N: the Secret this render uses. With
+       the record off (mcp-stack.keysRecordOn), no record is read: every rule below that needs one stays
+       silent, and P comes from the Deployment or the chart's own Secrets. */ -}}
+{{- $recOn := eq (include "mcp-stack.keysRecordOn" .) "true" -}}
+{{- $recName := include "mcp-stack.keysRecordName" . -}}
+{{- $rName := "" -}}
+{{- if $recOn -}}
+{{- $rName = dig "metadata" "annotations" (include "mcp-stack.keysHeldInAnnotation" .) "" ((lookup "v1" "ConfigMap" $ns $recName) | default dict) | toString -}}
+{{- end -}}
+{{- $rObj := dict -}}
+{{- $R := dict -}}
+{{- if $rName -}}
+{{- $rObj = lookup "v1" "Secret" $ns $rName -}}
+{{- range $k, $v := (dig "data" dict ($rObj | default dict)) -}}{{- if has $k $G -}}{{- $_ := set $R $k (b64dec $v) -}}{{- end -}}{{- end -}}
+{{- end -}}
+{{- $nName := $gwOp | default $gwOwn -}}
+{{- $nObj := $xObj -}}
+{{- if not $gwOp -}}{{- $nObj = lookup "v1" "Secret" $ns $gwOwn -}}{{- end -}}
+{{- $N := dict -}}
+{{- range $k, $v := (dig "data" dict ($nObj | default dict)) -}}{{- if has $k $G -}}{{- $_ := set $N $k (b64dec $v) -}}{{- end -}}{{- end -}}
+{{- /* PCP-27253: both chart Secrets as found (empty when absent), and their keys-generation stamps. */ -}}
+{{- $chartObjs := dict $gwOwn (lookup "v1" "Secret" $ns $gwOwn | default dict) $gwLite (lookup "v1" "Secret" $ns $gwLite | default dict) -}}
+{{- $gens := dict $gwOwn (include "mcp-stack.keysGenerationOf" (index $chartObjs $gwOwn) | atoi) $gwLite (include "mcp-stack.keysGenerationOf" (index $chartObjs $gwLite) | atoi) -}}
+{{- /* Design addendum 7 (M085): with a Deployment, a record naming a Secret that cannot be found refuses when
+       that name is neither of the two chart Secrets (an operator's Secret, or any other name). Such a Secret
+       can come back with other content (a restore, an external-secrets controller), and moving the record
+       past it would leave M and R nothing to compare from then on. A chart Secret that is gone counts as no
+       record in the advance below, unless it is the one this render writes. */ -}}
+{{- if and $M.found $rName (not $rObj) (ne $rName $gwOwn) (ne $rName $gwLite) -}}
+{{- fail (printf "mcp-stack: ConfigMap %s records Secret %s as holding the gateway's keys, and Secret %s cannot be found. A gateway Deployment exists (%s), but this render cannot compare what its pods read with the recorded values, so it stops rather than move the record past that Secret. Re-create Secret %s with the values the gateway's data uses and run it again (the render then compares them with what the pods read), or, if Secret %s is gone for good, delete ConfigMap %s (kubectl -n %s delete configmap %s) and run it again: the render then records the keys as on a first upgrade. %s" $recName $rName $rName $mName $rName $rName $recName $ns $recName $umbrella) -}}
+{{- end -}}
+{{- /* M and R both present must agree on every key not set inline: a disagreement follows a rollback to a
+       revision from before the record, a failed upgrade, or a hand edit. */ -}}
+{{- if and $M.found $rName $rObj -}}
+{{- $differ := list -}}
+{{- range $k := $G -}}
+{{- if and (not (has $k $inline)) (or (ne (hasKey $M.val $k) (hasKey $R $k)) (ne (index $M.val $k | default "" | toString) (index $R $k | default "" | toString))) -}}{{- $differ = append $differ $k -}}{{- end -}}
+{{- end -}}
+{{- if $differ -}}
+{{- $from := list -}}
+{{- range $k := $differ -}}{{- $from = append $from (printf "%s from %s" $k (index $M.src $k | default "nowhere")) -}}{{- end -}}
+{{- fail (printf "mcp-stack: the gateway's pods (Deployment %s) read values that differ from the ones recorded for this release (ConfigMap %s names Secret %s): %s. That follows a helm rollback to a revision from before the record, a failed upgrade, a hand edit, or a lite/full switch whose render also changed one of these keys inline, and this render cannot tell which values the gateway's data uses. If the data uses the values the pods read now, delete ConfigMap %s (kubectl -n %s delete configmap %s) and run it again. Otherwise set each of those keys, in the object named above, to its value in Secret %s, and run it again; a key read from an env literal can be changed only on the live Deployment, or by a helm rollback to a release that worked. The render may then ask for Secret %s to hold the same values. %s" $mName $recName $rName (join "; " $from) $recName $ns $recName $rName $nName $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- /* P and where each key of it comes from (Psrc). */ -}}
+{{- $P := dict -}}
+{{- $Psrc := dict -}}
+{{- $pFrom := "" -}}
+{{- if $M.found -}}
+{{- $pFrom = "M" -}}
+{{- range $k := $G -}}{{- if and (not (has $k $inline)) (hasKey $M.val $k) -}}{{- $_ := set $P $k (index $M.val $k | toString) -}}{{- $_ := set $Psrc $k (index $M.src $k | toString) -}}{{- end -}}{{- end -}}
+{{- else if $rName -}}
+{{- if not $rObj -}}
+{{- /* R4. The second remedy depends on which Secret is gone: another one than this render's (the record
+       is then deleted and this render's Secret read), or this render's own (R0 recorded it at once and its
+       creation failed: the record is then deleted and the other mode's Secret read). */ -}}
+{{- $second := printf " Or, if Secret %s already holds those keys, delete ConfigMap %s (kubectl -n %s delete configmap %s) and run it again; the render may then ask to reconcile the other mode's Secret." $nName $recName $ns $recName -}}
+{{- if eq $rName $nName -}}
+{{- $second = "" -}}
+{{- if not $gwOp -}}{{- $second = printf " Or, if Secret %s is gone for good, delete ConfigMap %s (kubectl -n %s delete configmap %s) and run it again: the render then reads Secret %s, the other mode's, if it exists (if no Secret holds those keys, data stored under them cannot be read)." $rName $recName $ns $recName $gwLite -}}{{- end -}}
+{{- end -}}
+{{- fail (printf "mcp-stack: ConfigMap %s records Secret %s as holding the gateway's keys, there is no gateway Deployment to read them from, and Secret %s cannot be found, so this render cannot tell which keys the gateway's data uses. Re-create Secret %s with the keys the data was written with, and run it again; a Secret this chart renders (%s or %s) also needs the label app.kubernetes.io/managed-by=Helm and the annotations meta.helm.sh/release-name=%s and meta.helm.sh/release-namespace=%s, or Helm refuses to adopt it.%s %s" $recName $rName $rName $rName $gwOwn $gwLite .Release.Name $ns $second $umbrella) -}}
+{{- end -}}
+{{- /* NEW-A rule 2 (pm ruling, design addendum 2): with no Deployment, the Secret this render writes, when it
+       is not the record's and holds other values than the record's Secret on a key not set inline, refuses:
+       nothing shows which one the gateway's data uses (a failed upgrade, or a key changed while the keys
+       moved), and the render never copies one over the other. Between the chart's own Secrets only: a record
+       naming an operator's Secret is R3's (below), whose message names that remedy. */ -}}
+{{- if and (not $gwOp) $nObj (ne $nName $rName) (or (eq $rName $gwOwn) (eq $rName $gwLite)) -}}
+{{- $differ := list -}}
+{{- range $k := $G -}}{{- if and (not (has $k $inline)) (or (ne (hasKey $N $k) (hasKey $R $k)) (ne (index $N $k | default "" | toString) (index $R $k | default "" | toString))) -}}{{- $differ = append $differ $k -}}{{- end -}}{{- end -}}
+{{- if $differ -}}
+{{- fail (printf "mcp-stack: ConfigMap %s records Secret %s as holding the gateway's keys, there is no gateway Deployment, and Secret %s, which this render uses, holds different values for %s. This render cannot tell which ones the gateway's data uses (after a failed upgrade, or a key changed while the keys moved between Secrets), and it never copies one over the other. Set the Secret that is not in use to the values the data uses, or delete it (if that is Secret %s, delete ConfigMap %s with it: kubectl -n %s delete configmap %s), and run it again. %s" $recName $rName $nName (join ", " $differ) $rName $recName $ns $recName $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- $pFrom = "R" -}}
+{{- range $k := $G -}}{{- if and (not (has $k $inline)) (hasKey $R $k) -}}{{- $_ := set $P $k (index $R $k) -}}{{- $_ := set $Psrc $k (printf "Secret/%s" $rName) -}}{{- end -}}{{- end -}}
+{{- else if not $gwOp -}}
+{{- /* R0: no workload and no record, the rule before the record: this mode's Secret, else the other
+       mode's (PCP-22913), refusing when both exist and disagree. */ -}}
+{{- $sibObj := lookup "v1" "Secret" $ns $gwLite -}}
+{{- $gen := list -}}
+{{- range $k := $G -}}{{- if not (has $k $inline) -}}{{- $gen = append $gen $k -}}{{- end -}}{{- end -}}
+{{- if and $nObj $sibObj -}}
+{{- $od := dig "data" dict $nObj -}}
+{{- $sd := dig "data" dict $sibObj -}}
+{{- $differ := list -}}
+{{- range $k := $gen -}}{{- if or (ne (hasKey $od $k) (hasKey $sd $k)) (ne (index $od $k | default "" | toString | b64dec) (index $sd $k | default "" | toString | b64dec)) -}}{{- $differ = append $differ $k -}}{{- end -}}{{- end -}}
+{{- if $differ -}}
+{{- $noRecord := "" -}}
+{{- if $recOn -}}{{- $noRecord = printf " and no keys record (ConfigMap %s)" $recName -}}{{- end -}}
+{{- fail (printf "mcp-stack: Secrets %s and %s both exist and hold different values for %s, and there is no gateway Deployment%s to tell which ones the gateway's data uses. Set both to the values the data was written with, or delete the one that is not in use, and run it again. %s" $gwOwn $gwLite (join ", " $differ) $noRecord $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- $found := $nObj -}}
+{{- $foundName := $gwOwn -}}
+{{- if not $found -}}{{- $found = $sibObj -}}{{- $foundName = $gwLite -}}{{- end -}}
+{{- if $found -}}
+{{- if and (has "AUTH_ENCRYPTION_SECRET" $gen) (not (index (dig "data" dict $found) "AUTH_ENCRYPTION_SECRET")) -}}
+{{- fail (printf "mcp-stack: Secret %s exists but holds no AUTH_ENCRYPTION_SECRET, the key the gateway's stored data is encrypted with. Generating a new key here would make data stored under the old one unreadable. Name the Secret that holds the gateway's keys in mcpContextForge.existingSecret, or copy all five keys the gateway uses into Secret %s (or set them in mcpContextForge.secret) before this upgrade or reinstall. If the release has no data stored under an earlier key (for example a reinstall whose database was removed), delete Secret %s and run it again. %s" $foundName $foundName $foundName $umbrella) -}}
+{{- end -}}
+{{- $pFrom = "R0" -}}
+{{- range $k := $gen -}}
+{{- $v := index (dig "data" dict $found) $k | default "" | toString | b64dec -}}
+{{- if ge (len $v) 32 -}}{{- $_ := set $P $k $v -}}{{- $_ := set $Psrc $k (printf "Secret/%s" $foundName) -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- /* PCP-27253 D (pm final ruling 2026-10-26): the option named, no gateway Deployment and no record (a
+       reinstall, GitOps among them). Each chart Secret is ABSENT, KEYLESS (none of the five keys: the chart
+       renders only non-key configuration while the option is named) or KEYED (at least one), as a whole. A
+       KEYLESS Secret carries no keys, so it is not compared. A KEYED one carries all five, from this mode's
+       Secret first: two KEYED Secrets must agree on every key (a key one side lacks counts), the carrier must
+       hold AUTH_ENCRYPTION_SECRET, and the option's Secret must be visible and hold the carrier's values on
+       every key the carrier holds (D2: the chart never moves to an operator Secret with other values). */ -}}
+{{- $keyed := list -}}
+{{- range $n := list $gwOwn $gwLite -}}
+{{- $d := dig "data" dict (index $chartObjs $n) -}}
+{{- $has := false -}}
+{{- range $k := $G -}}{{- if hasKey $d $k -}}{{- $has = true -}}{{- end -}}{{- end -}}
+{{- if $has -}}{{- $keyed = append $keyed $n -}}{{- end -}}
+{{- end -}}
+{{- if $keyed -}}
+{{- $remedy := printf "Set Secret %s to the values the gateway's data uses; or, if a key the data uses is missing from the kept chart Secret, restore it there; or, if no data uses the kept chart Secret's values, delete that Secret; or unset mcpContextForge.existingSecret and set all five keys under mcpContextForge.secret. Then run it again. %s" $gwOp $umbrella -}}
+{{- $cName := first $keyed -}}
+{{- $cd := dig "data" dict (index $chartObjs $cName) -}}
+{{- if eq (len $keyed) 2 -}}
+{{- $od := dig "data" dict (index $chartObjs $gwLite) -}}
+{{- $differ := list -}}
+{{- range $k := $G -}}{{- if or (ne (hasKey $cd $k) (hasKey $od $k)) (ne (index $cd $k | default "" | toString | b64dec) (index $od $k | default "" | toString | b64dec)) -}}{{- $differ = append $differ $k -}}{{- end -}}{{- end -}}
+{{- if $differ -}}
+{{- fail (printf "mcp-stack: mcpContextForge.existingSecret names Secret %s, there is no gateway Deployment and no keys record, and Secrets %s and %s, kept from an earlier install, both hold the gateway's keys and disagree on %s (a key one holds and the other does not counts). This render cannot tell which values the gateway's data uses, so it cannot check Secret %s against them. %s" $gwOp $gwOwn $gwLite (join ", " $differ) $gwOp $remedy) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (hasKey $cd "AUTH_ENCRYPTION_SECRET") -}}
+{{- fail (printf "mcp-stack: mcpContextForge.existingSecret names Secret %s, there is no gateway Deployment and no keys record, and Secret %s, kept from an earlier install, holds some of the gateway's keys but no AUTH_ENCRYPTION_SECRET, the key its stored data is encrypted with, so this render cannot check Secret %s against it. %s" $gwOp $cName $gwOp $remedy) -}}
+{{- end -}}
+{{- if not $xObj -}}
+{{- fail (printf "mcp-stack: mcpContextForge.existingSecret names Secret %s, which cannot be found, and Secret %s, kept from an earlier install (there is no gateway Deployment and no keys record), holds the gateway's keys, which its data may be written with. This render cannot compare them, so it stops rather than let the gateway start on other keys. %s" $gwOp $cName $remedy) -}}
+{{- end -}}
+{{- $xd := dig "data" dict $xObj -}}
+{{- $bad := list -}}
+{{- range $k := $G -}}{{- if and (hasKey $cd $k) (ne (index $cd $k | toString | b64dec) (index $xd $k | default "" | toString | b64dec)) -}}{{- $bad = append $bad $k -}}{{- end -}}{{- end -}}
+{{- if $bad -}}
+{{- fail (printf "mcp-stack: mcpContextForge.existingSecret names Secret %s, and Secret %s, kept from an earlier install (there is no gateway Deployment and no keys record), holds different values for %s. Moving to an operator Secret with other values would change the gateway's keys, and AUTH_ENCRYPTION_SECRET encrypts its stored data (re-keying is a separate operation). %s" $gwOp $cName (join ", " $bad) $remedy) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* PCP-27253, rule A: a key whose previous value comes from one chart Secret, while the other chart Secret
+       was written by a later render (a greater keys-generation stamp) and holds another value for it, refuses.
+       That is the state a helm rollback leaves after a lite/full switch: the rolled-back Secret is back in use
+       with older values, and the kept Secret of the other mode holds the newer ones the data may be written
+       with. Keeping P would write the older values over the newer. Keys set inline, and keys read from an
+       operator's source (R3 and D2 compare those), are outside the rule. */ -}}
+{{- if or (eq $pFrom "M") (eq $pFrom "R") -}}
+{{- $newer := list -}}
+{{- range $k := $G -}}
+{{- $s := index $Psrc $k | default "" | toString -}}
+{{- $c := trimPrefix "Secret/" $s -}}
+{{- if and (not (has $k $inline)) (hasPrefix "Secret/" $s) (or (eq $c $gwOwn) (eq $c $gwLite)) -}}
+{{- $o := $gwOwn -}}{{- if eq $c $gwOwn -}}{{- $o = $gwLite -}}{{- end -}}
+{{- $od := dig "data" dict (index $chartObjs $o) -}}
+{{- if and (gt (index $gens $o) (index $gens $c)) (hasKey $od $k) (ne (index $od $k | toString | b64dec) (index $P $k | toString)) -}}
+{{- $newer = append $newer (list $k $c $o) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $newer -}}
+{{- /* Named one pair of Secrets at a time (P's keys normally come from one Secret). */ -}}
+{{- $c := index (first $newer) 1 -}}{{- $o := index (first $newer) 2 -}}
+{{- $nk := list -}}
+{{- range $e := $newer -}}{{- if eq (index $e 1) $c -}}{{- $nk = append $nk (index $e 0) -}}{{- end -}}{{- end -}}
+{{- $readFrom := "the pods read it" -}}
+{{- if eq $pFrom "R" -}}{{- $readFrom = "the keys record gives it" -}}{{- end -}}
+{{- fail (printf "mcp-stack: Secret %s was written by a later render than Secret %s, and holds another value for %s (%s from Secret %s, keys generation %d; Secret %s is at %d). That is what a helm rollback leaves after a lite/full switch: it re-applies an older revision's Secret, so the older values are back in use, while the gateway's data may be written with the newer ones. This render cannot tell which ones the data uses, and it would write the older ones over the newer. If the data uses the newer values, set each of those keys in Secret %s to its value in Secret %s (or set it under mcpContextForge.secret), and run it again. If it uses the values in Secret %s, delete Secret %s, or set those keys in it to the same values, and run it again. %s" $o $c (join ", " $nk) $readFrom $c (index $gens $c) $o (index $gens $o) $c $o $c $o $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- /* The rules, with M or R: an operator's value on either side (R3, D2), or a copy between the chart's
+       own Secrets (R1/R2). Chart-owned means the two key Secrets the charts generate, by name. */ -}}
+{{- if or (eq $pFrom "M") (eq $pFrom "R") -}}
+{{- $ownedSrc := list (printf "Secret/%s" $gwOwn) (printf "Secret/%s" $gwLite) -}}
+{{- $opKeys := list -}}
+{{- range $k := $G -}}{{- if and (hasKey $Psrc $k) (not (has (index $Psrc $k) $ownedSrc)) -}}{{- $opKeys = append $opKeys $k -}}{{- end -}}{{- end -}}
+{{- $prevRead := printf "the gateway's pods (Deployment %s) read" $mName -}}
+{{- $prevDiffer := printf "the gateway's pods (Deployment %s) read different values now" $mName -}}
+{{- $prevValues := "the values the pods read" -}}
+{{- if eq $pFrom "R" -}}
+{{- $prevRead = printf "the release's keys record (ConfigMap %s; no gateway Deployment exists) gives" $recName -}}
+{{- $prevDiffer = printf "the values recorded for this release (ConfigMap %s names Secret %s, and no gateway Deployment exists) are different" $recName $rName -}}
+{{- $prevValues = "the recorded values" -}}
+{{- end -}}
+{{- if or $gwOp $opKeys -}}
+{{- $bad := list -}}
+{{- range $k := $G -}}
+{{- if not (has $k $inline) -}}
+{{- $p := index $P $k | default "" | toString -}}
+{{- $n := index $N $k | default "" | toString -}}
+{{- if or (not $p) (not $n) (ne $p $n) (and (not $gwOp) (lt (len $n) 32)) -}}{{- $bad = append $bad $k -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $bad -}}
+{{- $from := list -}}
+{{- range $k := $bad -}}{{- $from = append $from (printf "%s from %s" $k (index $Psrc $k | default "nowhere")) -}}{{- end -}}
+{{- if $gwOp -}}
+{{- fail (printf "mcp-stack: mcpContextForge.existingSecret names Secret %s, and %s: %s. Moving to an operator Secret with other values would change the gateway's keys, and AUTH_ENCRYPTION_SECRET encrypts its stored data (re-keying is a separate operation). Copy %s into Secret %s, or revert mcpContextForge.existingSecret to what it was. %s" $gwOp $prevDiffer (join "; " $from) $prevValues $gwOp $umbrella) -}}
+{{- else -}}
+{{- /* With no Deployment the record's Secret is not proven newer: a failed upgrade can have written the Secret
+       this render uses after it (design addendum 3), so that remedy is named too. */ -}}
+{{- $alt := "" -}}
+{{- if and (eq $pFrom "R") $nObj -}}{{- $alt = printf " If Secret %s holds the values the gateway's data uses (a failed upgrade wrote it), set Secret %s to them instead, and run it again." $nName $rName -}}{{- end -}}
+{{- fail (printf "mcp-stack: %s %s, values the operator owns, and Secret %s, which this render uses, does not hold the same values (at least 32 characters, or this chart replaces them) for %s. The chart never copies an operator's values. Copy them into Secret %s before this upgrade (if it is not part of the release yet: upgrade once with mcpContextForge.existingSecret naming a Secret that holds those five values, copy them into Secret %s, then unset the option), or name such a Secret in mcpContextForge.existingSecret, or set the five under mcpContextForge.secret.%s %s" $prevRead (join "; " $from) $nName (join ", " $bad) $nName $nName $alt $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- $weak := list -}}
+{{- range $k := $G -}}{{- if and (not (has $k $inline)) (lt (len (index $P $k | default "" | toString)) 32) -}}{{- $weak = append $weak $k -}}{{- end -}}{{- end -}}
+{{- if $weak -}}
+{{- $from := list -}}
+{{- range $k := $weak -}}{{- $from = append $from (printf "%s from %s" $k (index $Psrc $k | default "nowhere")) -}}{{- end -}}
+{{- fail (printf "mcp-stack: %s %s, and these are missing or shorter than 32 characters: %s. This chart generates a missing key and replaces one that short (PCP-20165), which would change the gateway's keys, and AUTH_ENCRYPTION_SECRET encrypts its stored data. Set each of them under mcpContextForge.secret (to its current value; a key the pods read no value for takes the one you set), and keep it set on every later upgrade: a value set there is used as given. Under tibco-cp-mcp-hub that is tp-mcp-gateway.mcp-stack.mcpContextForge.secret.<KEY>." $prevRead (join "; " $from) (join ", " $weak)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* A pre-* migration hook runs before the main manifests, so on a render that changes where the keys
+       come from it would run against the old source. */ -}}
+{{- $hook := .Values.migration.hookPhase | default "post-install,post-upgrade" | toString -}}
+{{- /* Only the phase of this operation counts: post-install,pre-upgrade runs the Job before the main manifests
+       on an upgrade only, pre-install,post-upgrade on an install only. */ -}}
+{{- $phases := splitList "," (nospace $hook) -}}
+{{- $preNow := or (and .Release.IsInstall (has "pre-install" $phases)) (and .Release.IsUpgrade (has "pre-upgrade" $phases)) -}}
+{{- if and .Values.migration.enabled $preNow -}}
+{{- $moved := list -}}
+{{- range $k := $G -}}{{- if and (hasKey $Psrc $k) (ne (index $Psrc $k) (printf "Secret/%s" $nName)) -}}{{- $moved = append $moved $k -}}{{- end -}}{{- end -}}
+{{- if $moved -}}
+{{- fail (printf "mcp-stack: migration.hookPhase is %s, a pre-* phase, and this render changes where the gateway reads %s from (to Secret %s). The migration Job would run before that source is written. Run this upgrade with the default hookPhase (post-install,post-upgrade), then set it back. %s" $hook (join ", " $moved) $nName $umbrella) -}}
+{{- end -}}
+{{- /* PCP-27253 E (pm ruling 2026-10-26): the Job reads the chart's Secret as it is before this render is
+       applied. A key it does not already hold with the value this render gives the gateway (a first install,
+       a key generated or rotated here, a render that cannot see the cluster), or whose value differs from the
+       one the gateway ran with (any inline rotation, judged on every live Deployment; a key set inline that a
+       live Deployment reads from a source this render cannot compute counts, since that value is unknown),
+       refuses. With mcpContextForge.existingSecret named the Job and the gateway read the same operator Secret,
+       so they cannot differ, unless that Secret cannot be found in a render that sees the cluster: the Job would
+       then run with none of the keys. */ -}}
+{{- if and $gwOp (not $xObj) (include "mcp-stack.clusterVisible" .) -}}
+{{- fail (printf "mcp-stack: migration.hookPhase is %s, a pre-* phase, so the migration Job runs before this render's objects are applied, and Secret %s, named in mcpContextForge.existingSecret, cannot be found: the Job would migrate with none of the gateway's keys. Create Secret %s with the five keys first, or run this install or upgrade with the default hookPhase (post-install,post-upgrade). %s" $hook $gwOp $gwOp $umbrella) -}}
+{{- end -}}
+{{- if not $gwOp -}}
+{{- $stale := list -}}
+{{- range $k := $G -}}
+{{- $want := "" -}}
+{{- if has $k $inline -}}{{- $want = index $gsec $k | toString -}}{{- else if hasKey $P $k -}}{{- $want = index $P $k | toString -}}{{- end -}}
+{{- $rot := false -}}
+{{- range $d := $live -}}
+{{- $m := index $d 1 -}}
+{{- if or (hasKey $m.unc $k) (and (hasKey $m.val $k) (ne (index $m.val $k | toString) $want)) -}}{{- $rot = true -}}{{- end -}}
+{{- end -}}
+{{- if and (not $live) $rName (hasKey $R $k) (ne (index $R $k | toString) $want) -}}{{- $rot = true -}}{{- end -}}
+{{- if or (not $want) (ne (index $N $k | default "" | toString) $want) $rot -}}{{- $stale = append $stale $k -}}{{- end -}}
+{{- end -}}
+{{- if $stale -}}
+{{- fail (printf "mcp-stack: migration.hookPhase is %s, a pre-* phase, so the migration Job runs before Secret %s is written, and for %s that Secret does not already hold the value this render gives the gateway, or that value differs from the one the gateway ran with (a first install, a key generated or rotated in this render, or a render that cannot see the cluster). The Job would migrate with other keys than the gateway runs with. Run this install or upgrade with the default hookPhase (post-install,post-upgrade), then set it back; or name a Secret you create beforehand in mcpContextForge.existingSecret. %s" $hook $nName (join ", " $stale) $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* 2B, the record this render writes: the option's Secret; else the chart's Secret once it holds P's
+       values on every key not set inline (with neither M nor R it is written now); until then the
+       Secret the values come from (two-phase). A record naming a chart Secret that cannot be found counts
+       as no record here, unless it names the Secret this render writes (design addendum 7). */ -}}
+{{- $record := $nName -}}
+{{- if and $recOn (not $gwOp) (or (eq $pFrom "M") (eq $pFrom "R")) -}}
+{{- $same := true -}}
+{{- range $k := $G -}}{{- if and (not (has $k $inline)) (or (not (hasKey $N $k)) (ne (index $N $k | toString) (index $P $k | default "" | toString))) -}}{{- $same = false -}}{{- end -}}{{- end -}}
+{{- if not $same -}}
+{{- if and $rName (or $rObj (eq $rName $nName)) -}}
+{{- $record = $rName -}}
+{{- else -}}
+{{- /* No record yet: the Secret the pods read every key not set inline from (with a value the operator
+       owns, R3 has already made the chart's Secret hold them, so only the chart's Secrets get here). Pods
+       that read them from both leave no one Secret that holds them all, so nothing is recorded. */ -}}
+{{- $srcs := list -}}
+{{- $from := list -}}
+{{- range $k := $G -}}{{- if and (not (has $k $inline)) (hasKey $Psrc $k) -}}{{- $srcs = append $srcs (index $Psrc $k | toString) -}}{{- $from = append $from (printf "%s from %s" $k (index $Psrc $k)) -}}{{- end -}}{{- end -}}
+{{- if gt (len ($srcs | uniq)) 1 -}}
+{{- fail (printf "mcp-stack: the gateway's pods (Deployment %s) read the generated keys from more than one Secret (%s), and this release has no keys record (ConfigMap %s) yet, so no one Secret holds the values they read. Copy those values into Secret %s, the one this render uses, and run it again, or set the five under mcpContextForge.secret; a Secret %s created by hand also needs the label app.kubernetes.io/managed-by=Helm and the annotations meta.helm.sh/release-name=%s and meta.helm.sh/release-namespace=%s, or Helm refuses to adopt it. %s" $mName (join "; " $from) $recName $nName $nName .Release.Name $ns $umbrella) -}}
+{{- end -}}
+{{- $record = trimPrefix "Secret/" (first $srcs | default "" | toString) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* NEW-A rule 1 (pm ruling, design addendum 2): while this render leaves the record on another Secret than
+       the one it writes (the keys move between Secrets), a key set inline to another value than the pods read
+       (or than the record gives) refuses: a later render could read the older value back from the record's
+       Secret. An inline value equal to that one renders. A key counts only when that older value exists and
+       can be computed (pm ruling on NEW-E, design addendum 4). The value the record's Secret holds for it is
+       the one a later render in that Secret's mode reads (pm rulings on cross-review r7 and NEW-J), so an
+       inline value other than that one refuses too, naming that Secret and the key (setting the key there to
+       the value the gateway runs with is the remedy, in one step), and so does a record's Secret that cannot
+       be read (the "rule 1 unread" branch: unreachable since design addendum 7; fail closed). The charts' own
+       Deployments read every key from the record's Secret while the record lags,
+       so this refuses only where a Deployment was edited to read a key from elsewhere. */ -}}
+{{- if and $inline (ne $record $nName) -}}
+{{- $prev := $M.val -}}
+{{- if eq $pFrom "R" -}}{{- $prev = $R -}}{{- end -}}
+{{- $keptObj := $rObj -}}
+{{- if ne $record $rName -}}{{- $keptObj = lookup "v1" "Secret" $ns $record -}}{{- end -}}
+{{- $kept := dict -}}
+{{- range $k, $v := (dig "data" dict ($keptObj | default dict)) -}}{{- $_ := set $kept $k ($v | toString | b64dec) -}}{{- end -}}
+{{- $rot := list -}}
+{{- $rotKept := list -}}
+{{- $unread := list -}}
+{{- range $k := $inline -}}
+{{- if and (hasKey $prev $k) (not (hasKey $M.unc $k)) (ne (index $prev $k | toString) (index $gsec $k | toString)) -}}
+{{- $rot = append $rot $k -}}
+{{- else if not $keptObj -}}
+{{- $unread = append $unread $k -}}
+{{- else if and (hasKey $kept $k) (ne (index $kept $k | toString) (index $gsec $k | toString)) -}}
+{{- $rotKept = append $rotKept $k -}}
+{{- end -}}
+{{- end -}}
+{{- if $rot -}}
+{{- fail (printf "mcp-stack: mcpContextForge.secret sets %s to another value than the gateway's pods read now (or than the one recorded for this release), and this render also moves the gateway's keys to Secret %s, while the keys record (ConfigMap %s) stays on Secret %s until a render sees Secret %s hold them. A later render could then read the older value back, so a key does not change while the keys move. Upgrade first with %s unset, or set to its current value (this render copies the values the pods read), then set the new value in a separate upgrade. %s" (join ", " $rot) $nName $recName $record $nName (join ", " $rot) $umbrella) -}}
+{{- end -}}
+{{- if $unread -}}
+{{- fail (printf "mcp-stack: mcpContextForge.secret sets %s, and this render moves the gateway's keys to Secret %s, while the keys record (ConfigMap %s) stays on Secret %s, which cannot be read, so this render cannot tell which value of %s a later render in that Secret's mode would read. Re-create Secret %s with the keys the gateway runs with, and run it again. Or delete ConfigMap %s (kubectl -n %s delete configmap %s) and run it again: the render then compares with the Secret the pods read, and if that one holds another value it names the key to set there. %s" (join ", " $unread) $nName $recName $record (join ", " $unread) $record $recName $ns $recName $umbrella) -}}
+{{- end -}}
+{{- if $rotKept -}}
+{{- fail (printf "mcp-stack: mcpContextForge.secret sets %s to another value than Secret %s holds, and this render also moves the gateway's keys to Secret %s, while the keys record (ConfigMap %s) stays on Secret %s until a render sees Secret %s hold them. A later render in that Secret's mode would read its value back. Set %s in Secret %s to the value the gateway runs with, set the same value under mcpContextForge.secret, and run it again. %s" (join ", " $rotKept) $record $nName $recName $record $nName (join ", " $rotKept) $record $umbrella) -}}
+{{- end -}}
+{{- end -}}
+{{- /* 3: generated values on a render that cannot see the cluster. */ -}}
+{{- $options := list -}}
+{{- $what := list -}}
+{{- $seen := or $M.found (not (empty $rName)) (not (empty $nObj)) -}}
+{{- $gwKeys := include "mcp-stack.gatewayKeysToGenerate" . -}}
+{{- if $gwKeys -}}
+{{- $options = append $options "mcpContextForge.existingSecret" -}}
+{{- $what = append $what (printf "the gateway's secrets (%s)" (join ", " (splitList " " $gwKeys))) -}}
+{{- if and (not $seen) (lookup "v1" "Secret" $ns $gwLite) -}}{{- $seen = true -}}{{- end -}}
+{{- end -}}
+{{- if include "mcp-stack.redisAuthGenerates" . -}}
+{{- $options = append $options "redis.auth.existingSecret" -}}
+{{- $what = append $what "the bundled Redis password" -}}
+{{- if and (not $seen) (lookup "v1" "Secret" $ns $redisOwn) -}}{{- $seen = true -}}{{- end -}}
+{{- end -}}
+{{- if include "mcp-stack.redisTlsGenerates" . -}}
+{{- $options = append $options "redis.serverTls.existingSecret" -}}
+{{- $what = append $what "the bundled Redis server certificate" -}}
+{{- if and (not $seen) (lookup "v1" "Secret" $ns $redisTlsOwn) -}}{{- $seen = true -}}{{- end -}}
+{{- end -}}
+{{- if include "mcp-stack.nginxTlsGenerates" . -}}
+{{- $options = append $options "tls.certificate.existingSecret" -}}
+{{- $what = append $what "the nginx TLS certificate" -}}
+{{- if and (not $seen) (lookup "v1" "Secret" $ns $nginxOwn) -}}{{- $seen = true -}}{{- end -}}
+{{- end -}}
+{{- if and $options (not $seen) (not (include "mcp-stack.clusterVisible" .)) -}}
+{{- $target := "a Secret" -}}
+{{- if gt (len $options) 1 -}}{{- $target = "Secrets" -}}{{- end -}}
+{{- fail (printf "mcp-stack: this render cannot see the cluster (helm template, a client-side --dry-run, or a GitOps tool that renders with helm template), so it cannot reuse %s an installed release holds, and a value generated here would replace the installed one when the output is applied. Set %s to %s you create and keep (for an installed release, copy the current values into it first), or render with access to the cluster: helm install, helm upgrade, or --dry-run=server. %s" (join " and " $what) (join " and " $options) $target $umbrella) -}}
+{{- end -}}
+{{- /* PCP-27253: the keys-generation stamp secret-gateway.yaml writes on the full-mode Secret. The Secret's own
+       stamp
+       when it already holds exactly the values this render writes and that stamp is above the lite Secret's
+       (an upgrade that changes nothing changes nothing); else one above the greater of the two. None when the
+       Secret holds none of the keys (the option names a Secret), or when the render cannot see the cluster
+       (it cannot read the stamps, and with nothing to generate the guard above has not probed). */ -}}
+{{- $gen := "" -}}
+{{- if not $gwOp -}}
+{{- $seen := or $M.found $rName (index $chartObjs $gwOwn) (index $chartObjs $gwLite) -}}
+{{- if or $seen (include "mcp-stack.clusterVisible" .) -}}
+{{- $same := not (empty (index $chartObjs $gwOwn)) -}}
+{{- range $k := $G -}}
+{{- $w := "" -}}
+{{- if has $k $inline -}}{{- $w = index $gsec $k | toString -}}{{- else if hasKey $P $k -}}{{- $w = index $P $k | toString -}}{{- end -}}
+{{- if or (not $w) (not (hasKey $N $k)) (ne (index $N $k | toString) $w) -}}{{- $same = false -}}{{- end -}}
+{{- end -}}
+{{- $gOwn := index $gens $gwOwn -}}{{- $gOther := index $gens $gwLite -}}
+{{- if and $same (gt $gOwn $gOther) -}}{{- $gen = toString $gOwn -}}{{- else -}}{{- $gen = toString (add1 (max $gOwn $gOther)) -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set . "mcpStackGatewayKeys" (dict "P" $P "record" $record "gen" $gen) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+  PCP-27259: the tool-invocation RED metrics switches, resolved ONCE per template from
+  global.otel.metrics. Every key falls back to the chart default, because a
+  `helm upgrade --reuse-values` (the Hub's upgrade path) replays an older release's values that
+  carry no such block, and push must still come on. Returns JSON (read it with fromJson):
+    push       OTLP push on      (enabled, default true)   — Data Plane placement only
+    scrape     scrape port on    (scrape.enabled, default false) — Data Plane placement only
+    port       scrape port       (scrape.port, default 9464)
+    endpoint   endpoint override ("" = otel-userapp-metrics from the o11y-service ConfigMap)
+    interval   export interval in ms (>= 1000, the gateway's own floor)
+    toolId · clientLabel · allowlist   the histogram tool_id opt-in and the client label/allow-list
+  "Data Plane placement" = the orchestrator injected global.cp.dataplaneId. A standalone or
+  CP-platform gateway has no DP collector, so both paths stay off there.
+  Booleans compare as lower-cased strings, so a --set-string "False" reads the same as false.
+  >>> KEEP IN SYNC: the body is BYTE-IDENTICAL to the twin define in the other chart
+      (tp-mcp-gateway.redMetrics in templates/_helpers.tpl, mcp-stack.redMetrics in
+      charts/mcp-stack/templates/_helpers.tpl). A sub-chart define is not callable from the
+      parent, and the sub-chart sees only global.*, which is why it reads nothing else.
+*/}}
+{{- define "mcp-stack.redMetrics" -}}
+{{- $g := .Values.global | default dict -}}
+{{- $m := dig "otel" "metrics" dict $g | default dict -}}
+{{- $s := dig "scrape" dict $m | default dict -}}
+{{- $c := dig "clientLabel" dict $m | default dict -}}
+{{- $dp := not (empty (dig "cp" "dataplaneId" "" $g)) -}}
+{{- $push := and $dp (ne (lower (toString (dig "enabled" true $m))) "false") -}}
+{{- $scrape := and $dp (eq (lower (toString (dig "enabled" false $s))) "true") -}}
+{{- /* Each value is validated only while the path that uses it is on, so an inert value never fails an install. */ -}}
+{{- $port := int (dig "port" 9464 $s) -}}
+{{- if and $scrape (or (lt $port 1) (gt $port 65535)) -}}
+{{- fail (printf "global.otel.metrics.scrape.port must be a TCP port (1-65535), got %v (PCP-27259)" (dig "port" 9464 $s)) -}}
+{{- end -}}
+{{- $interval := int (dig "exportIntervalMs" 60000 $m) -}}
+{{- if and $push (lt $interval 1000) -}}
+{{- fail (printf "global.otel.metrics.exportIntervalMs must be at least 1000 (ms); the gateway refuses to start below it, got %v (PCP-27259)" (dig "exportIntervalMs" 60000 $m)) -}}
+{{- end -}}
+{{- toJson (dict
+      "push"        $push
+      "scrape"      $scrape
+      "port"        $port
+      "endpoint"    (toString (dig "endpoint" "" $m | default ""))
+      "interval"    $interval
+      "toolId"      (eq (lower (toString (dig "histogramToolId" false $m))) "true")
+      "clientLabel" (eq (lower (toString (dig "enabled" false $c))) "true")
+      "allowlist"   (toString (dig "allowlist" "" $c | default ""))) -}}
 {{- end -}}

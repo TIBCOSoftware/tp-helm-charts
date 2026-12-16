@@ -1,0 +1,179 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+apiVersion: apiextensions.crossplane.io/v1
+kind: CompositeResourceDefinition
+metadata:
+  name: compositeoracleinstances.database.platform.tibco.com
+  labels:
+    {{- include "compositions.labels" . | nindent 4 }}
+spec:
+  group: database.platform.tibco.com
+  names:
+    kind: CompositeOracleInstance
+    plural: compositeoracleinstances
+    singular: compositeoracleinstance
+  claimNames:
+    kind: TibcoOracleInstance
+    plural: tibcooracleinstances
+  connectionSecretKeys:
+    - username
+    - password
+    - endpoint
+    - port
+    - db_type
+    - service_name
+  versions:
+  - name: v1alpha1
+    served: true
+    referenceable: true
+    schema:
+      openAPIV3Schema:
+        description: Tibco XRD for AWS RDS Oracle DB instance
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              parameters:
+                type: object
+                properties:
+                  region:
+                    type: string
+                  vpcId:
+                    type: string
+                  nodeCIDR:
+                    type: string
+                  subnetIds:
+                    type: array
+                    # items is required for array type
+                    items:
+                      type: string
+                  prefix:
+                    description: Used in the AWS name of the security group
+                    type: string
+                    pattern: '^[a-z](-?[a-z0-9])*$'
+                  allocatedStorage:
+                    type: integer
+                    default: 20
+                  maxAllocatedStorage:
+                    type: integer
+                  applyImmediately:
+                    description: Mapped to spec.forProvider.applyModificationsImmediately of the RDS instance
+                    type: boolean
+                  backupRetentionPeriod:
+                    type: integer
+                    default: 0
+                  preferredBackupWindow:
+                    type: string
+                  caCertificateIdentifier:
+                    type: string
+                    default: "rds-ca-rsa2048-g1"
+                  characterSetName:
+                    description: Database character set; it cannot be changed after the instance is created
+                    type: string
+                  dbInstanceClass:
+                    type: string
+                  dbName:
+                    description: Oracle database name; for the oracle-se2-cdb engine this is the PDB name and the service name
+                    type: string
+                    pattern: '^[A-Za-z][A-Za-z0-9]{0,7}$'
+                  dbParameterGroupName:
+                    description: Name of a pre-created DB parameter group; when not set, the AWS default DB parameter group is used
+                    type: string
+                  deletionProtection:
+                    type: boolean
+                    default: false
+                  enablePerformanceInsights:
+                    type: boolean
+                  engine:
+                    type: string
+                    enum:
+                      - oracle-se2-cdb
+                  engineVersion:
+                    type: string
+                  finalDBSnapshotIdentifier:
+                    type: string
+                  kmsKeyId:
+                    type: string
+                  licenseModel:
+                    type: string
+                    enum:
+                      - license-included
+                  masterUsername:
+                    type: string
+                  multiAZ:
+                    type: boolean
+                    default: false
+                  optionGroupName:
+                    description: Name of a pre-created option group; when not set, the AWS default option group is used
+                    type: string
+                  port:
+                    type: integer
+                    minimum: 1150
+                    maximum: 65535
+                  publiclyAccessible:
+                    type: boolean
+                  skipFinalSnapshotBeforeDeletion:
+                    type: boolean
+                    default: true
+                  storageEncrypted:
+                    type: boolean
+                    default: true
+                  storageType:
+                    type: string
+                    default: gp3
+                  # optional, set only when SSL is enabled; opens the SSL port on the instance security group
+                  sslIngressRule:
+                    type: object
+                    properties:
+                      ipProtocol:
+                        type: string
+                      fromPort:
+                        type: integer
+                      toPort:
+                        type: integer
+                      ipRanges:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            cidrIp:
+                              type: string
+                          required:
+                            - cidrIp
+                    required:
+                      - ipProtocol
+                      - fromPort
+                      - toPort
+                      - ipRanges
+                  tags:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key:
+                          type: string
+                        value:
+                          type: string
+                      required:
+                        - key
+                        - value
+                required:
+                  - region
+                  - vpcId
+                  - nodeCIDR
+                  - subnetIds
+                  - prefix
+                  - dbInstanceClass
+                  - dbName
+                  - engine
+                  - engineVersion
+                  - masterUsername
+                  - port
+                  - publiclyAccessible
+            required:
+              - parameters

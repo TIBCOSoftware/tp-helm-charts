@@ -1,0 +1,203 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: compositeoracleinstances.database.platform.tibco.com
+  labels:
+    provider: provider-aws-rds-oracle
+    {{- include "compositions.labels" . | nindent 4 }}
+spec:
+  writeConnectionSecretsToNamespace: crossplane-system
+  compositeTypeRef:
+    apiVersion: database.platform.tibco.com/v1alpha1
+    kind: CompositeOracleInstance
+  patchSets:
+    - name: RegionParameter
+      patches:
+        - fromFieldPath: spec.parameters.region
+          toFieldPath: spec.forProvider.region
+    - name: TagsParameter
+      patches:
+        - fromFieldPath: spec.parameters.tags
+          toFieldPath: spec.forProvider.tags
+  resources:
+    - name: securitygroup
+      base:
+        apiVersion: ec2.aws.crossplane.io/v1beta1
+        kind: SecurityGroup
+        spec:
+          deletionPolicy: Delete
+          providerConfigRef:
+            name: aws-provider-config
+          forProvider:
+            region: us-west-2
+            vpcId: ""
+            groupName: "" # patched
+            description: "Security group for RDS Oracle DB instance"
+            ingress:
+              - fromPort: ""
+                toPort: ""
+                ipProtocol: tcp
+                ipRanges:
+                  - cidrIp: ""
+            egress:
+              - fromPort: -1
+                toPort: -1
+                ipProtocol: "-1"
+                ipRanges:
+                  - cidrIp: "0.0.0.0/0"
+            tags: []
+      patches:
+        - patchSetName: RegionParameter
+          type: PatchSet
+        - patchSetName: TagsParameter
+          type: PatchSet
+        # AWS name made unique by the composite uid
+        - type: CombineFromComposite
+          combine:
+            variables:
+              - fromFieldPath: "spec.parameters.prefix"
+              - fromFieldPath: "metadata.uid"
+            strategy: string
+            string:
+              fmt: "%s-oracle-sg-%s"
+          toFieldPath: "spec.forProvider.groupName"
+        - fromFieldPath: "spec.parameters.vpcId"
+          toFieldPath: "spec.forProvider.vpcId"
+        - fromFieldPath: "spec.parameters.nodeCIDR"
+          toFieldPath: "spec.forProvider.ingress[0].ipRanges[0].cidrIp"
+        - fromFieldPath: "spec.parameters.port"
+          toFieldPath: "spec.forProvider.ingress[0].fromPort"
+        - fromFieldPath: "spec.parameters.port"
+          toFieldPath: "spec.forProvider.ingress[0].toPort"
+        # set only when SSL is enabled; the patch is skipped when sslIngressRule is absent
+        - fromFieldPath: "spec.parameters.sslIngressRule"
+          toFieldPath: "spec.forProvider.ingress[1]"
+    - name: dbsubnetgroup
+      base:
+        apiVersion: database.aws.crossplane.io/v1beta1
+        kind: DBSubnetGroup
+        spec:
+          deletionPolicy: Delete
+          providerConfigRef:
+            name: aws-provider-config
+          forProvider:
+            description: "Subnet group for RDS Oracle DB instance"
+            region: "us-west-2"
+            subnetIds: []
+      patches:
+        - patchSetName: RegionParameter
+          type: PatchSet
+        - fromFieldPath: "spec.parameters.subnetIds"
+          toFieldPath: "spec.forProvider.subnetIds"
+    - name: rdsinstance
+      base:
+        apiVersion: database.aws.crossplane.io/v1beta1
+        kind: RDSInstance
+        spec:
+          providerConfigRef:
+            name: aws-provider-config
+          forProvider:
+            dbInstanceClass: "" # patched
+            engine: "" # patched
+            # matchControllerRef to use the dbSubnetGroup from same controller
+            dbSubnetGroupNameSelector:
+              matchControllerRef: true
+            # matchControllerRef to use the vpcSecurityGroup from same controller
+            vpcSecurityGroupIDSelector:
+              matchControllerRef: true
+            copyTagsToSnapshot: true
+            autoMinorVersionUpgrade: false
+            enableIAMDatabaseAuthentication: false
+            enablePerformanceInsights: false
+            # keep the automated backups when the instance is deleted (AWS deletes them by default)
+            deleteAutomatedBackups: false
+          writeConnectionSecretToRef:
+            namespace: "crossplane-system"
+      patches:
+        - patchSetName: RegionParameter
+          type: PatchSet
+        - patchSetName: TagsParameter
+          type: PatchSet
+        - fromFieldPath: "metadata.uid"
+          toFieldPath: "spec.writeConnectionSecretToRef.name"
+          transforms:
+            - type: string
+              string:
+                fmt: "%s-oracle"
+        # parameter and option groups are pre-created, as the Aurora cluster parameter group;
+        # the patches are skipped when they are not set and the AWS default groups are used
+        - fromFieldPath: "spec.parameters.dbParameterGroupName"
+          toFieldPath: "spec.forProvider.dbParameterGroupName"
+        - fromFieldPath: "spec.parameters.optionGroupName"
+          toFieldPath: "spec.forProvider.optionGroupName"
+        - fromFieldPath: "spec.parameters.dbInstanceClass"
+          toFieldPath: "spec.forProvider.dbInstanceClass"
+        # RDS reports the Oracle DB name in upper case; a lower-case value would never match the observed
+        # instance, and the provider would send an (empty) ModifyDBInstance on every poll
+        - fromFieldPath: "spec.parameters.dbName"
+          toFieldPath: "spec.forProvider.dbName"
+          transforms:
+            - type: string
+              string:
+                type: Convert
+                convert: ToUpper
+        - fromFieldPath: "spec.parameters.enablePerformanceInsights"
+          toFieldPath: "spec.forProvider.enablePerformanceInsights"
+        - fromFieldPath: "spec.parameters.engine"
+          toFieldPath: "spec.forProvider.engine"
+        - fromFieldPath: "spec.parameters.engineVersion"
+          toFieldPath: "spec.forProvider.engineVersion"
+        - fromFieldPath: "spec.parameters.licenseModel"
+          toFieldPath: "spec.forProvider.licenseModel"
+        - fromFieldPath: "spec.parameters.characterSetName"
+          toFieldPath: "spec.forProvider.characterSetName"
+        - fromFieldPath: "spec.parameters.masterUsername"
+          toFieldPath: "spec.forProvider.masterUsername"
+        - fromFieldPath: "spec.parameters.port"
+          toFieldPath: "spec.forProvider.port"
+        - fromFieldPath: "spec.parameters.publiclyAccessible"
+          toFieldPath: "spec.forProvider.publiclyAccessible"
+        - fromFieldPath: "spec.parameters.applyImmediately"
+          toFieldPath: "spec.forProvider.applyModificationsImmediately"
+        - fromFieldPath: "spec.parameters.allocatedStorage"
+          toFieldPath: "spec.forProvider.allocatedStorage"
+        - fromFieldPath: "spec.parameters.maxAllocatedStorage"
+          toFieldPath: "spec.forProvider.maxAllocatedStorage"
+        - fromFieldPath: "spec.parameters.backupRetentionPeriod"
+          toFieldPath: "spec.forProvider.backupRetentionPeriod"
+        - fromFieldPath: "spec.parameters.preferredBackupWindow"
+          toFieldPath: "spec.forProvider.preferredBackupWindow"
+        - fromFieldPath: "spec.parameters.caCertificateIdentifier"
+          toFieldPath: "spec.forProvider.caCertificateIdentifier"
+        - fromFieldPath: "spec.parameters.deletionProtection"
+          toFieldPath: "spec.forProvider.deletionProtection"
+        - fromFieldPath: "spec.parameters.finalDBSnapshotIdentifier"
+          toFieldPath: "spec.forProvider.finalDBSnapshotIdentifier"
+        - fromFieldPath: "spec.parameters.kmsKeyId"
+          toFieldPath: "spec.forProvider.kmsKeyId"
+        - fromFieldPath: "spec.parameters.multiAZ"
+          toFieldPath: "spec.forProvider.multiAZ"
+        - fromFieldPath: "spec.parameters.skipFinalSnapshotBeforeDeletion"
+          toFieldPath: "spec.forProvider.skipFinalSnapshotBeforeDeletion"
+        - fromFieldPath: "spec.parameters.storageEncrypted"
+          toFieldPath: "spec.forProvider.storageEncrypted"
+        - fromFieldPath: "spec.parameters.storageType"
+          toFieldPath: "spec.forProvider.storageType"
+      connectionDetails:
+        - fromConnectionSecretKey: username
+        - fromConnectionSecretKey: password
+        - fromConnectionSecretKey: endpoint
+        - fromConnectionSecretKey: port
+        - name: db_type
+          type: FromValue
+          value: oracle
+        # for the oracle-se2-cdb engine dbName is the PDB, which is also the service name
+        - name: service_name
+          type: FromFieldPath
+          fromFieldPath: spec.forProvider.dbName

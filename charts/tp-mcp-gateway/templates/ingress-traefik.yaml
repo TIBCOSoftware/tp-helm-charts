@@ -25,7 +25,7 @@
 # gateway does not advertise that shape: `_build_resource_metadata_url`
 # (tp-mcp-gateway/mcpgateway/transports/streamablehttp_transport.py) returns
 # `<scheme>://<host><APP_ROOT_PATH>/.well-known/oauth-protected-resource/servers/<id>/mcp`,
-# i.e. path-FIRST, with APP_ROOT_PATH = this chart's $pp. That URL is what a client
+# i.e. path-FIRST, with APP_ROOT_PATH = this chart's $pp (PCP-25555). That URL is what a client
 # is handed verbatim in `WWW-Authenticate: Bearer resource_metadata="…"`, so it only
 # has to be ROUTABLE — and before this file became an allowlist the blanket
 # `{{ "{{ $pp }}" }}/` Prefix route carried it. The allowlist dropped that route and nothing
@@ -84,6 +84,19 @@
 # replaced had no entrypoint restriction, and neither has this route now: it binds every default
 # entrypoint of the controller unless publicApi.traefikEntryPoints lists some. The allowlist is the
 # `match` below, which belongs to the route, so it holds on every entrypoint the route is bound to.
+{{- /* ⚠️ PCP-25555 — A CORRECTION TO THE "APP_ROOT_PATH = this chart's $pp" EQUATION ABOVE, kept
+       here (non-rendered) so it costs no manifest bytes. That equation was NOT true when it was
+       written, and the same false premise sits under the `{{ if $pp }}` guard below ("with an
+       empty prefix this is byte-identical to the rule above"). In FULL mode with an EMPTY $pp the
+       pod ran with APP_ROOT_PATH=/tibco/agent/integration/mcp-gateway — a PARENT pin in
+       values.yaml (mcp-stack.mcpContextForge.config), NOT the vendored sub-chart's default, which
+       is "" — while every alternative in the rule below is root-anchored. The advertised PRM URL
+       therefore matched NOTHING and public discovery 404'd in the chart's own default full-mode
+       profile. templates/oauth-configmap.yaml now writes APP_ROOT_PATH unconditionally from the
+       SAME helper this file reads, so wherever THIS template renders the equation holds by
+       construction and the empty-$pp case is served by the fourth alternative. Asserted end to end
+       by dev/mcp-gateway-render-tests/app-root-path-prm-routable-assert.sh (effective APP_ROOT_PATH
+       -> advertised URL -> rendered route set, on all four public edges). */}}
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:

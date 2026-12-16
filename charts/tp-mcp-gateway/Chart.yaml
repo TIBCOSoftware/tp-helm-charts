@@ -319,7 +319,8 @@ type: application
 #                            `1.22.0-alpha.21-PCP-25082`, which is not in this sequence.
 # `.33` is free past all three.
 #
-# ⚠️ appVersion is "1.22.0" and is NOT touched here: PCP-25635 moved it from "1.21.0" and that is
+# ⚠️ (PCP-25406, history; PCP-26598 below moves it to "1.23.0") appVersion is "1.22.0" and is NOT
+# touched here: PCP-25635 moved it from "1.21.0" and that is
 # its whole point. This branch predates 25635 and still carried "1.21.0", so the merge deliberately
 # takes main's value -- keeping the branch's would have been a silent revert of another ticket,
 # caught by dev/check-mcp-version-sync.sh CHECK 1c (chart appVersion and the recipe's
@@ -345,95 +346,329 @@ type: application
 # main's own content (this chart's PCP-25406/25403/25402 ingress hardening included),
 # not a re-pin to the already-published cbac50ff52 artifact -- .36 was never published
 # under this plan, so .37 is main's own next free number, same image by tag.
-# PCP-25657: 1.22.0-alpha.37 -> 1.22.0, the GA CUT of the gateway chart. releases/1.22 ONLY.
-# A bare GA semver cannot exist on main: tag_ok() in dev/check-mcp-version-sync.sh rejects a bare
-# x.y.z on lane=main, while CHECK 4 then demands the pins equal it -- mutually unsatisfiable. This
-# is the 1.21 shape (#10759, 17bd894156): a GA gateway under an ALPHA umbrella. The umbrella stays
-# alpha by decision (Durgesh, 2026-10-21): only this chart goes non-alpha, now.
-# Moves in this SAME commit, because guards couple them: all ten gateway-image tag pins
-# "releases-1.22-000f704" -> "1.22.0" (8 in this file's values.yaml, 1 in tibco-cp-mcp-hub/values.yaml,
-# 1 in mcp-hub-recipes/values.yaml); MCP_HUB_WEBSERVER_IMAGE_TAG "releases-1.22-0fb767a-adf287e" ->
-# "1.22.0", the ELEVENTH pin, which sits OUTSIDE SITES[] and so is guarded by nothing; the recipe's
-# mcpGateway.helmChartVersion (CHECK 1); and the umbrella's exact tp-mcp-gateway dependency pin
-# (CHECK 1b). TAG-ONLY: every digest stays "" -- digests are populated on the alpha lane only, by
-# release-alpha.sh, and a hand-cut GA has no equivalent pinner.
-# Inputs re-checked immediately before push: highest PUBLISHED gateway tag is .37 (git-refs API,
-# unscoped prefix `tp-mcp-gateway-1.22`); a bare `tp-mcp-gateway-1.22.0` is not tagged (404) and not
-# in the gh-pages index; no open PR claims it (383 open PRs swept).
-# ⚠️ CHECK 4 compares the pin STRING to this version and never touches a registry, so a green CI
-# proves nothing about whether `:1.22.0` exists. The five tags are minted by tp-mcp-hub's
-# release-promote-images.yml BEFORE this merges; merging first publishes a chart that is green and
-# ImagePullBackOff at install.
-# ⚠️ FREEZE releases/1.22 for this chart after the merge. release-alpha.sh has no GA-awareness: its
-# gateway self-heal re-pins every site to <lane>-<sha> whenever they differ, so a dispatch against
-# this branch silently reverts everything above. Do not dispatch it here.
-# appVersion "1.22.0" is NOT touched: it already equals this version's x.y.z core (CHECK 1c).
-# 1.22.0 IMAGE SPRINT (PCP-24326): 1.22.0 -> 1.22.1, a patch of the GA chart. releases/1.22 ONLY. The owner chose a
-# 1.22.1 chart over deleting and republishing 1.22.0 (2026-10-22): the published tp-mcp-gateway-1.22.0 tag, its index
-# entry and the :1.22.0 images are NOT touched. 1.22.1 carries: the public OpenShift Routes for ingressController
-# openshiftRouter (PCP-26618, a BEHAVIOUR CHANGE: the value is matched case-insensitively and an unknown controller now
-# fails the render by name), the private OpenShift Route's targetPort naming its Service port (PCP-26712), and rebuilt
-# first-party images: all ten gateway-image pins "1.22.0" -> "1.22.1" (8 in this file's values.yaml, 1 in
-# tibco-cp-mcp-hub/values.yaml, 1 in mcp-hub-recipes/values.yaml), TAG-ONLY, every digest stays "".
-# appVersion "1.22.0" -> "1.22.1" in the SAME commit (CHECK 1c, and the recipe's appVersion too): a patch chart left
-# advertising capabilityVersion 1.22.0 would rewrite the 1.22.0 catalog directory in place, and existing 1.22.0
-# instances would never be offered the upgrade.
-# ⚠️ CHECK 4 compares the pin STRING to this version and never touches a registry, so a green CI proves nothing about
-# whether `:1.22.1` exists. The tags are minted by tp-mcp-hub's release-promote-images.yml BEFORE this merges.
-# ⚠️ The FREEZE on releases/1.22 for this chart stands (see the 1.22.0 entry above): never dispatch release-alpha here.
-# 1.22.2 SPIN (PCP-24326): 1.22.1 -> 1.22.2. Owner ruling (2026-10-22): 1.22.1 is NOT handed off, so no chart named 1.22.1 was ever
-# published; the chart follows the rebuilt images to 1.22.2. CHECK 1c needs both appVersions on the chart's core, and CHECK 4
-# would also accept 1.22.2 images under a 1.22.1 chart (it compares the major.minor line only), but the capabilityVersion the
-# Control Plane shows is the recipe appVersion, so that would read 1.22.1 over 1.22.2 images. The 1.22.1 entry above is the
-# history of the internal, proven candidate: everything it lists ships in 1.22.2. All first-party image pins "1.22.1" ->
-# "1.22.2" (8 in this file's values.yaml, 1 in tibco-cp-mcp-hub/values.yaml, 1 in mcp-hub-recipes/values.yaml), TAG-ONLY,
-# every digest stays "".
-# ⚠️ CHECK 4 still compares the pin STRING and never touches a registry: the :1.22.2 tags are minted by tp-mcp-hub's
-# release-promote-images.yml BEFORE this merges. Re-check that tp-mcp-gateway-1.22.2 is not already a tag before the merge.
-# PCP-26950 (the content of main #11459, merged as 4a06b71cf3, picked as its own commit in this push): a FULL gateway is published only on the
-# private path on the OpenShift public Route and on Gateway API TIER 2 (those two edges cannot express the exact per-server path): it no longer
-# renders `<pathPrefix>/servers` there, and publicApi.gatewayApiAllowlistEnabled=false is refused for a FULL gateway on TIER 2. LITE, Gateway API
-# TIER 1 and the Ingress edges are unchanged. ⚠️ A behaviour change: a FULL gateway behind the OpenShift router or a TIER 2 controller has no
-# public MCP endpoint any more; it stays reachable on the private path (the gateway README says so).
-# 1.22.3 BASE SYNC (PCP-25657, 2026-10-26): 1.22.2 -> 1.22.3, a CHART-ONLY patch. The only content change is common-fluentbit
-# 5.1.3 -> 5.1.5 (this chart's values.yaml and mcp-stack's), the pin tibco-cp-base carries on releases/1.22, taken together
-# with the hub's other base pins (cpScripts 9870, distroless 13.7) on the owner's instruction to match base. No first-party
-# image is rebuilt: all eight image pins STAY "1.22.2", and CHECK 4 accepts that because it compares the major.minor line only
-# (ga_pin_ok, the 1.21.0 -> 1.21.1 shape). The chart still has to move, because ct lint requires an increment for any chart
-# whose files changed, and CHECK 8 ties the recipes' fluentbitTag to this chart's fluentbit tag byte for byte.
-# ⚠️ CONSEQUENCE, DECIDED, not accidental: CHECK 1c needs BOTH appVersions on this chart's x.y.z core, and the recipes' appVersion is
-# the capabilityVersion the Control Plane shows. So the CP will now read 1.22.3 over 1.22.2 images -- exactly the mismatch the
-# 1.22.2 SPIN entry above reasoned its way out of. The alternative (leave the gateway's fluentbit on 5.1.3) avoided it and was
-# offered; the owner chose the full match. Existing 1.22.2 instances are offered the upgrade; the 1.22.0 and 1.22.2 catalog
-# directories are not retired.
-# Inputs re-checked immediately before push: highest PUBLISHED tp-mcp-gateway GA tag is 1.22.2 (1.22.1 was never published);
-# `tp-mcp-gateway-1.22.3` returns 404 on the exact ref; no open PR claims it (all 402 open PRs swept).
-# 1.22 RESPIN candidate 1 (PCP-27433, carrier PCP-27265, 2026-10-27): 1.22.3 -> 1.22.4-alpha.1, a CCRB CANDIDATE alpha, not a GA cut.
-# Content: the ten first-party pins move to releases-1.22-0aa6010 BY DIGEST (#613 PCP-27071 trunk fix, #616 PCP-27431 the 1.22
-# blocker: per-gateway PLUGINS_OPERATOR_OWNED_ENFORCED, #617 PCP-27185). No template or plugins.config change. appVersion is the
-# x.y.z core 1.22.4 (CHECK 1c), so the recipe advertises capabilityVersion 1.22.4 and existing 1.22.x instances are offered the
-# upgrade. The GA version, promotion, air-gap and bundles are the release owner's, not this PR's.
-# Inputs re-checked immediately before push: highest PUBLISHED tp-mcp-gateway on this line is 1.22.3; no 1.22.4* tag exists.
-# 1.22 RESPIN candidate 2 (PCP-27433, carrier PCP-27265, 2026-10-28): 1.22.4-alpha.1 -> 1.22.4-alpha.2, a CCRB CANDIDATE alpha, not a GA cut.
-# Content: the ten first-party pins move to releases-1.22-f4a4dc0 BY DIGEST = candidate 1 plus tp-mcp-gateway #621: the PCP-27431
-# follow-up (floor record fixes, the single-team start-up line becomes a WARNING), msgpack 1.2.3 (PCP-27071) and go-jose/v4
-# 4.1.6 in the proxy (PCP-27466). No template or plugins.config change. appVersion stays 1.22.4 (CHECK 1c). The GA version,
-# promotion, air-gap and bundles are the release owner's, not this PR's.
-# Inputs re-checked immediately before push: highest PUBLISHED tp-mcp-gateway on this line is 1.22.4-alpha.1; no 1.22.4-alpha.2 tag exists.
-# 1.22.4 GA (PCP-25657, 2026-10-28): 1.22.4-alpha.2 -> 1.22.4, the CLEAN GA chart of 1.22 respin candidate 2 (PCP-27433). The content
-# is candidate 2's, unchanged: only the pins' tag text moves, from releases-1.22-f4a4dc0 to the customer-facing tag 1.22.4, minted by
-# tibco/tp-mcp-hub release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving aliases in -dev only). Every digest stays and
-# now names the SAME image under both tags; all five promoted tags were re-resolved in the registry (gateway e995b0a8, discovery
-# 61999ded, proxy 9c4ee0b3, dialhome ea867437, hub 502400dd). CHECK 4 applies from here (a clean GA version): the pins must equal 1.22.4.
-# appVersion stays 1.22.4. Inputs re-checked before push: no tp-mcp-gateway-1.22.4 tag or index entry exists; highest published is 1.22.4-alpha.2.
-version: 1.22.4
-appVersion: "1.22.4"
+# PCP-26618: .37 -> .41 on main's current line (2026-10-21), above published .37, main .37 and the
+# highest open claim (.40, #11345); the full rationale is in the PR. ⚠️ A behaviour change: with
+# ingressController "openshiftRouter" (matched case-insensitively) the public OpenShift Routes now
+# render, and an unknown ingressController fails the render by name. See dev/plan/PCP-26618-plan.md.
+# (History: that bump left this chart at 1.22.0-alpha.41 on main.)
+# PCP-26598: the 1.23 LINE-OPEN on main. 1.22.0-alpha.41 -> 1.23.0-alpha.6, appVersion "1.22.0" ->
+# "1.23.0". The release lane already publishes this chart on the 1.23 line (1.23.0-alpha.1..4),
+# but release-alpha writes `version:` and never `appVersion:`, so every one of those tags
+# advertises "1.22.0", and dev/check-mcp-version-sync.sh CHECK 1c is RED on each. The lane
+# inherits appVersion from main, so the fix belongs here. This appVersion only feeds the
+# app.kubernetes.io/version label of a CP-provisioned instance. The capability version the CP
+# stores comes from mcp-hub-recipes' appVersion, which moves in the same change.
+# The same PR moves the image pins in values.yaml to the PUBLISHED 1.23.0-alpha.4 tree's tags
+# (main-cfe19f4), tag-only as main always is (LANE-RULES 81). So main's own publish of this number
+# does not ship 1.22 images.
+# `.6` was re-picked AFTER the alpha.4 cut, from three inputs read on 2026-10-21:
+#   * highest published tag: tp-mcp-gateway-1.23.0-alpha.4 (git-refs API);
+#   * main: 1.22.0-alpha.41 (#11397, on the 1.22 counter: the 1.23 line is numbered separately,
+#     and any 1.23.0-alpha.N sorts above 1.22.0-alpha.41, so ct's increment gate is satisfied);
+#   * open-PR claims, read with gh pr diff over the PRs updated since 2026-10-14: #11377 claims
+#     `.5` for this chart (and #11386 `.5` for the umbrella), so `.6` clears them. A few PRs'
+#     diffs could not be read, so this input is a lower bound.
+# PCP-26598 (alpha.7 pin PR, LANE-RULES 81): .6 -> .9 on the 1.23 line, with main's image pins
+# moved to the PUBLISHED 1.23.0-alpha.7 tags (main-c1d5ca0), tag-only. Re-picked 2026-10-22 from:
+#   * highest published tag: tp-mcp-gateway-1.23.0-alpha.7 (git-refs API);
+#   * main: 1.23.0-alpha.6 (#11368);
+#   * open-PR claims read with gh pr diff (PRs updated since 2026-10-20): #11418 claims `.8`, so
+#     `.9` clears it; #11377's `.7` is now published. PROVISIONAL (LANE-RULES 78): re-picked if a
+#     competing claim lands first.
+# PCP-26787: .9 -> .11, PROVISIONAL (LANE-RULES 78: re-picked against the line main is on at merge, and this
+# comment removed in the same push). Template + values: the public Traefik IngressRoute no longer pins
+# `entryPoints: [websecure]` (the pin of 1.22.0-alpha.16 - alpha.37, which 404'd every public MCP endpoint
+# behind a load balancer that terminates TLS and forwards 443 to Traefik's `web` entrypoint, dp-config-aws).
+# It binds every default entrypoint again, as the plain Ingress did, unless publicApi.traefikEntryPoints
+# lists some. ⚠️ A behaviour change: an install that relied on the pin to keep the gateway off plain HTTP on
+# `web` serves it there too (it did up to 1.22.0-alpha.15); publicApi.traefikEntryPoints: ["websecure"] keeps
+# the pin. Inputs read 2026-10-22: highest published tp-mcp-gateway-1.23.0-alpha.9; main .9. The number follows
+# the merge order #11439 -> #11443 -> #11406 -> #11418 (sprint122-chart): this PR takes gateway `.11` with
+# hub `.12`.
+# PCP-26712: 1.23.0-alpha.11 -> 1.23.0-alpha.12, PROVISIONAL (LANE-RULES 78). The private OpenShift Route (routeResources ingressController
+# openshiftRouter) names its Service port (`cp-internal`) instead of the number 81, which matched no endpoint, so every
+# CP->DP request on that route got the router's 503. See templates/private-route.yaml and dev/plan/PCP-26712-plan.md.
+# Inputs re-read 2026-10-22: highest published tp-mcp-gateway-1.23.0-alpha.11 (#11443 merged, tag in git ls-remote); main 1.23.0-alpha.11.
+# Planned merge order of the open gateway-chart PRs: #11443 (PCP-26787, took `.11`, merged), then this PR (`.12`), then #11418
+# (PCP-26761, `.13`). Re-picked at merge if the order changes or a competing claim lands first.
+# PCP-26916: 1.23.0-alpha.12 -> 1.23.0-alpha.14, PROVISIONAL (LANE-RULES 78). Adds README.md, which points at the
+# MCP Hub environment-requirements page (PostgreSQL / Redis versions, built-in vs external, minimums); no
+# template or value changes. Inputs read 2026-10-22: highest published tp-mcp-gateway-1.23.0-alpha.12; main .12;
+# #11418 (PCP-26761) plans `.13`, so this takes `.14`. Re-picked at merge if a competing claim lands first.
+# PCP-26950 (alpha.15 pin PR, LANE-RULES 81): 1.23.0-alpha.14 -> 1.23.0-alpha.17, PROVISIONAL (LANE-RULES 78), with main's
+# image pins moved to the PUBLISHED 1.23.0-alpha.15 tags (main-6d65d64), tag-only. Inputs read 2026-10-23:
+#   * highest published tag: tp-mcp-gateway-1.23.0-alpha.15 (git-refs API);
+#   * main: 1.23.0-alpha.14 (#11450);
+#   * open-PR claims, read from the PR heads that list this Chart.yaml: #11459 claims `.16`, so `.17` clears it (a
+#     number equal to an open claim would merge clean there and publish nothing, under skip_existing); #11454's
+#     `.15` is already published. Re-picked at merge if a competing claim lands first.
+# PCP-26950: 1.23.0-alpha.17 -> 1.23.0-alpha.18, PROVISIONAL (LANE-RULES 78: re-picked against the line main is on at merge, and
+# this comment removed in the same push). A FULL gateway is published only on the private path on the OpenShift public Route and on
+# Gateway API TIER 2 (those two edges cannot express the exact per-server path): it no longer renders `<pathPrefix>/servers` there,
+# and publicApi.gatewayApiAllowlistEnabled=false is refused for a FULL gateway on TIER 2. LITE, Gateway API TIER 1 and the Ingress
+# edges are unchanged. ⚠️ A behaviour change: a FULL gateway behind the OpenShift router or a TIER 2 controller has no public MCP
+# endpoint any more; it stays reachable on the private path. Inputs read 2026-10-23: highest published tp-mcp-gateway-1.23.0-alpha.15
+# (git ls-remote); main .17 (#11462); open-PR claims read with gh api: #11454 (PCP-26923) is re-picking above this PR, so `.18` is
+# taken here and `.19` is left to it.
+# PCP-26923: 1.23.0-alpha.18 -> 1.23.0-alpha.19, PROVISIONAL (LANE-RULES 78: re-picked against the line main is on at merge, and
+# this comment removed in the same push). Template + render test: with the BUNDLED Redis serving TLS (redis.serverTls.enabled)
+# the RateLimiterPlugin config now carries redis_ssl_ca_certs = /tls/<serverTls.caKey>, so the limiter's own client can verify the
+# self-signed cert (without it the plugin fails UnknownIssuer: fail_mode open enforces no limit, closed refuses every call).
+# Nothing else renders differently: the default (serverTls OFF) render is unchanged. Inputs read 2026-10-23 after #11459 merged:
+# highest published tp-mcp-gateway-1.23.0-alpha.17 (git ls-remote); main .18 (#11459); open-PR claims read with gh api: none above
+# `.17`, so `.19` clears them all.
+# PCP-26131: 1.23.0-alpha.19 -> 1.23.0-alpha.20, PROVISIONAL (LANE-RULES 78: re-picked against the line main is on at merge, and
+# this comment removed in the same push). The trusted-CA bundle (global.tibco.mcpHub.trustedCA.certificates -> TLS_EXTRA_CA_CERTS,
+# read by the gateway since tp-mcp-gateway#535) in lite and full mode; nothing renders while it is unset. Moves with recipes
+# mcpGateway.helmChartVersion and the umbrella's exact pin. The image pins move from main-6d65d64 to main-8dfc494 (main@8dfc4946,
+# the first published main build with #535), tag-only, at all 10 sites (CHECK 2/7): on main-6d65d64 the gateway would get the
+# value and silently ignore it. Inputs read 2026-10-23 after merging main a01d205fd0: highest published
+# tp-mcp-gateway-1.23.0-alpha.19 (git ls-remote); main .19; open-PR claims read from the PR heads that list this Chart.yaml: none
+# above `.10`, so `.20` clears them all.
+# PCP-25555: 1.23.0-alpha.20 -> 1.23.0-alpha.21, PROVISIONAL (LANE-RULES 78: re-picked against the line main is on at merge, and
+# this comment removed in the same push). templates/oauth-configmap.yaml now writes APP_ROOT_PATH unconditionally, so a full-mode
+# gateway with a public origin and an EMPTY publicApi.pathPrefix advertises a routable RFC 9728 resource. A RUNTIME behaviour
+# change with an operator-facing consequence list below; moves with recipes mcpGateway.helmChartVersion and the umbrella's exact
+# pin. Inputs read 2026-10-23: highest published tp-mcp-gateway-1.23.0-alpha.20 (git ls-remote); main .20; open-PR claims read
+# from the PR heads that list this Chart.yaml: none above `.12`, so `.21` clears them all.
+# ⚠️ What 1.23.0-alpha.21 CARRIES is a RUNTIME behaviour change, not a packaging bump.
+# templates/oauth-configmap.yaml now writes APP_ROOT_PATH UNCONDITIONALLY -- including "" -- rather
+# than only when publicApi.pathPrefix is non-empty. A FULL-mode gateway with a public origin and an
+# EMPTY publicApi.pathPrefix therefore runs with APP_ROOT_PATH="" instead of the unrelated
+# /tibco/agent/integration/mcp-gateway it inherited from this chart's own values.yaml pin, so the
+# RFC 9728 resource it advertises is at last routable by the root-anchored discovery rule all four
+# public edges already render.
+# ⚠️ "A public origin" means global.cp.resources.ingress.fqdn (or the Gateway API host, or
+# publicApi.appDomain) RESOLVES -- it does NOT require a public edge to render. A full-mode install
+# with an ingress fqdn but no ingressController / gatewayAPIControllerName renders no public route at
+# all and is flipped the same way. That is deliberate: APP_DOMAIN and APP_ROOT_PATH are written
+# together from the same trigger (PCP-20050), and leaving APP_DOMAIN at the public origin while
+# APP_ROOT_PATH kept the internal literal is the very incoherence this fixes. Only an install with NO
+# fqdn and NO prefix (the bare `helm install`) renders no <release>-oauth and is untouched.
+# Five operator-facing consequences; (3) is the mitigation for (1), (2), (4) and (5):
+#  1. THE ENFORCED INBOUND OAuth AUDIENCE MOVES WITH IT. The gateway builds the advertised PRM URL
+#     and the `aud` it VALIDATES from the same settings.app_root_path (_build_server_resource_url),
+#     so the enforced audience moves from
+#       https://<host>/tibco/agent/integration/mcp-gateway/servers/<id>/mcp
+#     to
+#       https://<host>/servers/<id>/mcp
+#     Any audience-bound token already issued, any IdP-side resource registration, and any row where
+#     PCP-24439's learner pinned oauth_config["resource"] to the prefixed URL will 401 until
+#     re-issued. NOT reachable through MCP Hub -- it returns 409 rather than ship an empty prefix --
+#     so hand-managed standalone full-mode installs are the exposed population.
+#  2. IT TAKES EFFECT AT THE NEXT POD RESTART FOR ANY REASON, NOT at `helm upgrade`. <release>-oauth
+#     has a STABLE name (unlike the content-addressed <release>-gateway-cfg-<sha8>) and nothing
+#     checksums it into the pod template, so the ConfigMap updates immediately while running pods
+#     keep the old env. The flip then lands on a node drain, an eviction, an OOMKill, a cluster
+#     upgrade or an unrelated image bump -- possibly weeks later, with nothing to correlate the 401s
+#     against. Do not read that delay as safety. Either
+#       kubectl rollout restart deployment/<release>-mcp-stack-mcpgateway -n <ns>
+#     immediately and re-issue tokens in a controlled window, or expect the flip at an arbitrary
+#     later restart.
+#  3. IF YOU ARE NOT READY, TAKE THE FIX WITHOUT THE FLIP. BEFORE upgrading, pin
+#       global.tpMcpGateway.config.APP_ROOT_PATH: /tibco/agent/integration/mcp-gateway
+#     That renders into the content-addressed <release>-gateway-cfg-<sha8>, which is mounted LAST in
+#     envFrom and so still outranks the new key -- and because the name is content-addressed it also
+#     rolls the pods, so the pin takes effect AT the upgrade instead of silently later.
+#  4. COOKIE SCOPE MOVES WITH IT. The gateway derives the Path of its jwt_token / session_id cookies
+#     from the same settings.app_root_path (mcpgateway/utils/security_cookies.py: `path =
+#     settings.app_root_path or "/"`), so with an empty prefix they become Path=/ on whatever host
+#     served them -- including the shared CP->DP tunnel vhost. jwt_token is an accepted credential.
+#     This only matters where the admin UI or SSO is ENABLED (MCPGATEWAY_UI_ENABLED / SSO_ENABLED are
+#     both "false" in the default full-mode render, and none of the cookie-setting routes is in any
+#     public allowlist), and the CSRF cookie is already hardcoded to Path=/. If you run either on a
+#     shared host, keep the prefix with the pin in (3) or accept host-wide session cookies.
+#  5. THE PRIVATE LEG ADVERTISES AN UNPREFIXED PRM URL. The private CP->DP route strips
+#     /tibco/agent/integration/mcp-gateway before the pod sees it, which is the case root_path exists
+#     for: the app builds the advertised URL from the inbound host plus APP_ROOT_PATH, so a 401 served
+#     over the tunnel now points at https://<tunnel-host>/.well-known/... rather than the prefixed
+#     path. The same asymmetry already ships for every NON-empty publicApi.pathPrefix (the Hub's
+#     public prefix differs from the private one); this extends it to the empty case.
+# PCP-23208: 1.23.0-alpha.21 -> 1.23.0-alpha.22, PROVISIONAL (re-pick against the line main is on at merge).
+# PCP-27147 (alpha.26 pin PR, LANE-RULES 81): 1.23.0-alpha.31 -> 1.23.0-alpha.34, PROVISIONAL (LANE-RULES 78: re-picked at merge, and this
+# comment removed in the same push), with main's image pins moved to the PUBLISHED 1.23.0-alpha.23 tags (main-8cb51de), tag-only, at all 10
+# sites (CHECK 2/7). No template or value change besides the pins. Inputs read 2026-10-24: highest published tp-mcp-gateway-1.23.0-alpha.23
+# (git ls-remote); main .31 (#11503); open-PR claims (read from the PR heads that list this Chart.yaml): up to .33 (#11512), so `.34` clears
+# them all. Re-picked at merge if a competing claim lands first.
+# PCP-27147 (alpha.38 pin PR, LANE-RULES 81): 1.23.0-alpha.34 -> 1.23.0-alpha.36, PROVISIONAL (LANE-RULES 78: re-picked at merge, and this
+# comment removed in the same push), with main's image pins moved to the PUBLISHED 1.23.0-alpha.35 tags (main-cc5c0b2), tag-only, at all 10
+# sites (CHECK 2/7). No template or value change besides the pins. Inputs read 2026-10-24 22:31Z: highest published tp-mcp-gateway-1.23.0-alpha.35
+# (git ls-remote); main .34 (#11520); open-PR claims (read from the PR heads that list this Chart.yaml): up to .33 (#11512), so `.36` clears
+# them all. Re-picked at merge if a competing claim lands first.
+# PCP-27103: 1.23.0-alpha.36 -> 1.23.0-alpha.37 (re-picked 2026-10-24 after merging main d5c3b0e5af, the cut-2 pin PR #11523 that carries `.36`).
+# Inputs read 2026-10-24 22:50Z: main .36 (#11523, merged 22:43Z; its publish is pending); highest published tp-mcp-gateway-1.23.0-alpha.35
+# (git ls-remote); open-PR claims (read from the PR heads that list this Chart.yaml): up to .33 (#11512), so `.37` clears them all. The
+# tp-mcp-gateway-proxy sidecar receives this gateway's own data plane and subscription (global.cp.dataplaneId / global.cp.subscriptionId) as
+# TIBCO_PROXY_DATAPLANE_ID / TIBCO_PROXY_SUBSCRIPTION_ID, lite and full; apart from that and the chart-version values this bump moves
+# (helm.sh/chart and version labels, GATEWAY_CHART_VERSION), nothing renders differently.
+# PCP-27147 (alpha.42 pin PR, LANE-RULES 81): 1.23.0-alpha.37 -> 1.23.0-alpha.39, PROVISIONAL (LANE-RULES 78: re-picked at merge, and this
+# comment removed in the same push), with main's image pins moved to the PUBLISHED 1.23.0-alpha.38 tags (main-a5c6f0d), tag-only, at all 10
+# sites (CHECK 2/7). No template or value change besides the pins. Inputs read 2026-10-25 01:18Z: highest published tp-mcp-gateway-1.23.0-alpha.38
+# (git ls-remote); main .37 (#11509); open-PR claims (read from the PR heads that list this Chart.yaml): up to .33 (#11512), so `.39` clears
+# them all. Re-picked at merge if a competing claim lands first.
+# PCP-27147 (alpha.45 pin PR, LANE-RULES 81): 1.23.0-alpha.39 -> 1.23.0-alpha.41, PROVISIONAL (LANE-RULES 78: re-picked at merge, and this
+# comment removed in the same push), with main's image pins moved to the PUBLISHED 1.23.0-alpha.40 tags (main-e97ef48), tag-only, at all 10
+# sites (CHECK 2/7). No template or value change besides the pins. Inputs read 2026-10-25 02:39Z: highest published tp-mcp-gateway-1.23.0-alpha.40
+# (git ls-remote); main .39 (#11527); open-PR claims (read from the PR heads that list this Chart.yaml): up to .33 (#11512), so `.41` clears
+# them all. Re-picked at merge if a competing claim lands first.
+# PCP-25586: 1.23.0-alpha.41 -> 1.23.0-alpha.42, PROVISIONAL. lite.secretRetainOnUninstall (default true = unchanged) lets the Hub recipe drop the `keep` policy on the lite credential Secret so an undeploy leaves none behind. Re-pick at merge.
+# PCP-26460: 1.23.0-alpha.42 -> 1.23.0-alpha.45, PROVISIONAL (LANE-RULES 78: re-picked at merge). global.tpMcpGateway.config now pins
+# LLMCHAT_ENABLED="false": lite/CP/standalone rendered no such key and so served the LLM chat proxy via the gateway code default (true).
+# A RUNTIME change for those three modes (proxy routes disappear). Inputs read 2026-10-25: published/main .42; main .44 (#11492); open claims none above, so .45 clears them.
+# PCP-25519: 1.23.0-alpha.45 -> 1.23.0-alpha.48, PROVISIONAL (LANE-RULES 78: re-picked against the line main is on at
+# merge, and this comment removed in the same push). Pod-template change only: the lite pod gains the cluster-egress label
+# (parity with full mode; NOT a connectivity fix -- see templates/lite-deployment.yaml). Every chart version bump already
+# rolls the lite pod (helm.sh/chart is a pod-template label), so this adds no rollout of its own. Moves with recipes
+# mcpGateway.helmChartVersion and the umbrella's exact pin (CHECK 1 / 1b). Inputs read 2026-10-26: highest published
+# tp-mcp-gateway-1.23.0-alpha.45 (git-refs API, UNSCOPED prefix); main .45; open-PR claims read by value from the 19 PR
+# heads that list this or the umbrella Chart.yaml: highest .47 (#11551), so .48 clears them all.
+# PCP-27135: 1.23.0-alpha.48 -> 1.23.0-alpha.49, PROVISIONAL (LANE-RULES 78: re-picked at the final head). A render that cannot see the
+# cluster no longer generates the values this chart reuses across upgrades (the lite and full-mode keys, the bundled Redis password and
+# server certificate, the nginx certificate), and the nginx certificate is generated once and kept.
+# Inputs re-read 2026-10-26 at the merge of main 0cf7ae9f61: highest published tibco-cp-mcp-hub-1.23.0-alpha.62 and
+# tp-mcp-gateway-1.23.0-alpha.48 (git ls-remote); main hub .62 / gateway .48; open-PR claims read by value from every
+# open PR head that lists these Chart.yaml files: hub up to .63 (#11568), gateway up to .48 (#11568); so `.49` clears
+# them all.
+# PCP-27121: 1.23.0-alpha.49 -> 1.23.0-alpha.50, re-picked under LANE-RULES 78 at 2026-10-26T15:08Z after merging main 3690787a53 (#11525
+# took `.49`; its publish is pending). The discovery sidecar of a gateway pod now also trusts the bundle in global.tibco.mcpHub.trustedCA.certificates,
+# in lite and full mode; nothing renders while the value is unset. Template-only: no new value, no image move. Moves with recipes
+# mcpGateway.helmChartVersion and the umbrella's exact pin (CHECK 1 / 1b). Inputs read 2026-10-26T15:08Z: highest published
+# tp-mcp-gateway-1.23.0-alpha.48 (git ls-remote); main .49; open-PR claims read by value from every open PR head that lists this or the
+# umbrella Chart.yaml: none above .48 (#11568 .48, #11551 .47), so .50 clears them all. If a gateway-chart PR merges first, re-pick past it.
+# PCP-27259: 1.23.0-alpha.50 -> 1.23.0-alpha.51, PROVISIONAL (LANE-RULES 78: re-picked at merge). global.otel.metrics wires the gateway's
+# tool-invocation RED metrics on a Data Plane: OTLP push to otel-userapp-metrics ON by default, an optional unauthenticated
+# RED-only scrape port (monitor-metrics, OFF, lite only) on a dedicated ClusterIP Service. Takes effect only with a gateway image that
+# carries tp-mcp-gateway #598 (PCP-27258); an older image ignores the env. A RUNTIME change for DP gateways (new OTEL_METRICS_* /
+# TOOL_RED_* env); a gateway without global.cp.dataplaneId renders as before. Live-proven on mcp-2 (W2, 2026-10-26).
+# Re-picked 2026-10-26 after merging main: highest published tp-mcp-gateway .50 / tibco-cp-mcp-hub .78 (git ls-remote); main gateway .50 / hub .78 / mcp-stack RC-48; open-PR claims up to gateway .50 / hub .79 (#11584) / mcp-stack RC-48.
+# PCP-27147 (alpha.83 pin PR, LANE-RULES 81): 1.23.0-alpha.51 -> 1.23.0-alpha.53, PROVISIONAL (LANE-RULES 78: re-picked at merge, and this
+# comment removed in the same push), with main's image pins moved to the PUBLISHED tags of the lane's newest cut, 1.23.0-alpha.83 (gateway family
+# main-d497d52, the images chart 1.23.0-alpha.52 published), tag AND the digest the cut recorded, at all 10 sites (CHECK 2/7). No template or value
+# change besides the pins. Inputs read 2026-10-27 17:08Z: highest published tp-mcp-gateway-1.23.0-alpha.52 (git ls-remote); main .51 (#11551); open-PR
+# claims (read from the PR heads that list this Chart.yaml): up to .46 (#11560), so `.53` clears them all. Re-picked at merge if a competing claim
+# lands first.
+# PCP-27147 (alpha.88 pin PR, LANE-RULES 81): 1.23.0-alpha.53 -> 1.23.0-alpha.55, PROVISIONAL (LANE-RULES 78: re-picked at merge, and this
+# comment removed in the same push), with main's image pins moved to the PUBLISHED tags of the lane's newest cut, 1.23.0-alpha.88 (gateway family
+# main-c90b2ab, the images chart 1.23.0-alpha.54 published), tag AND the digest the cut recorded, at all 10 sites (CHECK 2/7). No template or value
+# change besides the pins. Inputs read 2026-10-28 01:39Z to 02:21Z: highest published tp-mcp-gateway-1.23.0-alpha.54 (git ls-remote); main .53 (#11618); open-PR
+# claims (read from the REST file list of every open PR updated since 2026-10-26 that lists this Chart.yaml): up to .46 (#11560, draft), so `.55` clears them all.
+# Re-picked at merge if a competing claim lands first.
+# PCP-27159: 1.23.0-alpha.61 -> 1.23.0-alpha.62, PROVISIONAL (LANE-RULES 78: re-picked at merge). A no-op upgrade (a Hub Redeploy) of a FULL
+# gateway no longer resets its scale or replaces its pods: with the HPA on, the gateway Deployment renders the live replica count, and a first
+# install's checksum/redis-secret hashes the password the Secret stores (mcp-stack RC-50). Re-picked 2026-10-30 before merge: highest published tp-mcp-gateway .61 / tibco-cp-mcp-hub .166 (git ls-remote; .60/.128 were overtaken); main gateway .61 / hub .166 (#11707 merged) / mcp-stack RC-49 / mcp-stack RC-49.
+# PCP-27654: 1.23.0-alpha.65 -> 1.23.0-alpha.66, PROVISIONAL (LANE-RULES 78: re-picked at merge). ⚠️ A SECURITY-POSTURE change, not a
+# packaging bump: FULL mode now defaults to AUTH_REQUIRED "true", MCP_REQUIRE_AUTH "true", ALLOW_UNAUTHENTICATED_ADMIN "false" (the vendored
+# sub-chart's own defaults, and lite's), closing the "(AUTH_REQUIRED et al.) ... DEFERRED to 1.23" note above. An upgrade with
+# --reuse-values keeps a release's old values; MCP Hub's recipe pins the pair for the gateways it installs (tibco-cp-mcp-hub, same PR).
+# Re-picked 2026-10-30 ~17:2xZ after merging main (the alpha.173 pin, #11727): highest published tp-mcp-gateway .65 (gh-pages index); main .65;
+# open-PR claims (read by value from the head of every open PR that lists this file): up to .64 (#11725), so `.66` clears them all.
+# PCP-26713: 1.23.0-alpha.66 -> 1.23.0-alpha.67 (mcp-stack RC-51), PROVISIONAL (LANE-RULES 78: re-picked at merge). The client IP a
+# token's ip_restrictions are checked against can no longer be chosen by the caller: the gateway container renders TRUSTED_PROXIES and
+# FORWARDED_ALLOW_IPS (loopback behind the tp-mcp-gateway-proxy sidecar, global.tpMcpGateway.gatewayTrustedProxies otherwise), the sidecar
+# renders TIBCO_PROXY_TRUSTED_PROXIES / TIBCO_PROXY_TRUSTED_HOPS (tibcoProxy.* lite, global.tpMcpGateway.tibcoProxy.* full), and a "*" or /0
+# value fails the render. No image re-pin here: the images that read the new variables (tibco/tp-mcp-gateway#651, main@edf2e90) reach main with the next cut's pin PR.
+# Inputs read 2026-10-30: highest published tp-mcp-gateway .61 / tibco-cp-mcp-hub .166 (git ls-remote); main gateway .62 / hub .168 / mcp-stack RC-50; open-PR claims up to gateway .63 / hub .170 (#11722) / mcp-stack RC-50.
+# Re-picked 2026-10-30 ~18:5xZ after merging main (#11722 .66): highest published tp-mcp-gateway .65; main .66; open-PR claims up to .66 (#11713), so `.67` clears them all.
+# PCP-26082: 1.23.0-alpha.67 -> 1.23.0-alpha.68, PROVISIONAL (LANE-RULES 78: re-picked at merge). plugins.config's SecretsDetection
+# hex_secret_32/base64_24 now default OFF, matching the gateway's own plugins/config.yaml (PCP-21372). Re-picked 2026-10-30 after
+# merging main: main .67; open-PR claims up to .66 (#11713, #11302), so `.68` clears them all.
+# PCP-25655: 1.23.0-alpha.68 -> 1.23.0-alpha.69, PROVISIONAL (LANE-RULES 78: re-picked at merge). Every private CP->DP routing object
+# (private-route.yaml) now carries platform.tibco.com/private-route-exposure ("shared"|"possible"|"not-detected") and, when shared or possible,
+# a warning annotation + NOTES warning. Reporting only; the bundled default route is untouched. Re-picked 2026-10-30 after merging main:
+# main .68 (PCP-26082); open-PR claims read from the head of every open PR that lists this file: up to .59 (#11706), so `.69` clears them.
+# PCP-27253: 1.23.0-alpha.73 -> 1.23.0-alpha.76 (mcp-stack RC-52), PROVISIONAL (LANE-RULES 78: re-picked at merge). The keys record is on
+# by default; both chart Secrets carry platform.tibco.com/keys-generation and a render after a helm rollback refuses to write older keys
+# over newer ones; with the option named a kept chart Secret holding keys is compared; a pre-* migration hook refuses on other keys.
+# Re-picked 2026-11-02: highest published tp-mcp-gateway .73 / tibco-cp-mcp-hub .187 (git refs API); main gateway .73 / hub .187 / mcp-stack RC-51; no open PR claims a later number, so `.76` / `.190` / RC-52 clear them with room.
+# PCP-27712: 1.23.0-alpha.76 -> 1.23.0-alpha.77 (mcp-stack RC-53), PROVISIONAL (LANE-RULES 78: re-picked at merge). One scrape of
+# /metrics/prometheus reports every gunicorn worker (PROMETHEUS_MULTIPROC_DIR on an emptyDir, default on); the opt-in ServiceMonitor
+# targets the sidecar's authenticated `external` port; opt-in prometheus.io/* annotations. Inputs read 2026-11-03: highest published tp-mcp-gateway .74 / tibco-cp-mcp-hub .188 (git ls-remote); main gateway .76 / hub .190 / mcp-stack RC-52; open-PR claims on the gateway Chart.yaml: up to .74 (#11764), so `.77` / `.191` / RC-53 clear them.
+# PCP-26327: 1.23.0-alpha.76 -> 1.23.0-alpha.78 (mcp-stack RC-53), PROVISIONAL (LANE-RULES 78: re-picked at merge). A SECURITY-POSTURE
+# change: FULL mode now defaults global.tpMcpGateway.tibcoProxy.trustCPNetwork to false (verified mode), so the sidecar's cp-internal
+# port no longer gives every in-cluster caller the platform-admin identity; lite's top-level default is unchanged. Pairs with
+# tp-mcp-hub's verified-mode pre-flight (same ticket), which must merge first. Inputs read 2026-11-02: highest published
+# tp-mcp-gateway .74 (tag list); main .76 (PCP-27253 took mcp-stack RC-52, so this is RC-53); open-PR claims up to .77 (#11706), so `.78` clears them all. Re-picked 2026-11-03 after PCP-27712 (#11774) took gateway .77 / hub .191 / mcp-stack RC-53 on main. mcp-stack -> RC-55 (#11777 claims RC-54).
+# (HISTORY) PCP-27732: 1.23.0-alpha.76 -> 1.23.0-alpha.82 (mcp-stack RC-56), PROVISIONAL (LANE-RULES 78: re-picked at merge; main lane, even). A FULL
+# gateway behind an OpenShift router gets a public MCP endpoint again: the tp-mcp-gateway-proxy opens a third, filtered listener (ext-public,
+# global.tpMcpGateway.tibcoProxy.ports.externalPublic, default 8882) that admits only <pp>/servers/<id>/(mcp|sse|message), and a
+# `<pp>/servers` Route targets that port alone (global.tpMcpGateway.tibcoProxy.extAllowlist, "auto" by default, "off" keeps PCP-26950).
+# Needs the proxy image that has the listener; an older one never binds the port and `<pp>/servers` answers 503 (fail closed).
+# Inputs read 2026-11-02/03: highest published tp-mcp-gateway .74 / tibco-cp-mcp-hub .188 (git ls-remote + gh-pages index); origin/main gateway .76 / hub .190 / mcp-stack RC-52 (#11765, merged after this branch's base 0584c24); open-PR claims read by value from the head of every open PR that lists these files: up to gateway .77 (#11706) / hub .191 (#11706), so `.78` cleared them then. Re-picked 2026-11-03 after resync: tags to tp-mcp-gateway .79 / tibco-cp-mcp-hub .193; open-PR claims to gateway .80 (#11706) / hub .194 / mcp-stack RC-53 (#11772, #11774), so `.82` / `.196` / RC-54.
+# (HISTORY) PCP-25915: 1.23.0-alpha.82 -> 1.23.0-alpha.86 (mcp-stack unchanged, RC-56), PROVISIONAL (LANE-RULES 78: re-picked at merge; main
+# lane, even). A lite install with no CP->DP route (haproxy.enabled=false) no longer publishes or listens on the sidecar's cp-internal
+# port (TIBCO_PROXY_CP_INTERNAL_ENABLED=false), and values-standalone.yaml requires authentication. Inputs re-read 2026-11-03 at the merge of origin/main (PCP-27732 #11777): highest published tp-mcp-gateway .79 / tibco-cp-mcp-hub .193 (git ls-remote); main gateway .82 / hub .200 / mcp-stack RC-56; open-PR claims read by value from the head of every open PR updated since 2026-10-25: gateway up to .84 (#11792; .83 #11706), hub up to .202 (#11792; .201 #11706), so `.86`.
+# (HISTORY) PCP-26531: 1.23.0-alpha.86 -> 1.23.0-alpha.88, PROVISIONAL (LANE-RULES 78: re-picked at merge). values.yaml: the PIIFilterPlugin
+# entry declares resource_post_fetch, so resources/read content is PII-inspected (the gateway guard's hook, tp-mcp-gateway#683,
+# image main-3075ef7). No template change; mcp-stack unchanged. Inputs read 2026-11-03: highest published tp-mcp-gateway .79 /
+# tibco-cp-mcp-hub .193 (tag refs); main gateway .86 / hub .204 (after PCP-25915); highest published .85 / .203; open-PR claims up to gateway .87 / hub .205 (#11764), so `.88` clears them (main lane, even).
+# PCP-27136: 1.23.0-alpha.88 -> 1.23.0-alpha.89. templates/mode-validate.yaml reads full mode from the sub-charts Helm loaded
+# (.Subcharts) rather than from mcp-stack.enabled, so lite with mcp-stack.enabled 0, blank or null (which Helm installs) is refused
+# as both modes. Inputs read 2026-11-02 after merging main: highest published tibco-cp-mcp-hub .188 / tp-mcp-gateway .74 (git ls-remote); main hub .187 / gateway .73; open-PR claims read by value from the head of every open PR that lists either Chart.yaml: up to hub .190 / gateway .76 (#11765), so `.77` cleared them then. Re-picked 2026-11-03 after merging main again: highest published hub .193 / gateway .79 (git ls-remote); main hub .190 / gateway .76; open-PR claims up to hub .193 / gateway .79 (#11773, #11764), so `.80` cleared them then. Re-picked 2026-11-03 after merging main a third time: highest published hub .193 / gateway .79; main hub .191 / gateway .77; open-PR claims up to hub .196 / gateway .82 (#11777), so `.197` / `.83` clear them all. Re-read 2026-11-03 ~16:5xZ after merging main a fourth time (#11772): main hub .192 / gateway .78; highest published .193 / .79; open-PR claims still up to .196 / .82 (#11777), so `.197` / `.83` still clear them all.
+# Re-picked 2026-11-03 ~21:1xZ after merging main a sixth time (PCP-25915, PCP-26531): highest published hub .203 / gateway .85 (git ls-remote); main hub .206 / gateway .88; open-PR claims up to hub .208 (#11798) / gateway .87 (#11764), so `.209` / `.89` clear them all.
+# PCP-27711 (no version change: under PCP-28007 the next release-alpha cut publishes it; mcp-stack RC-56 -> RC-57). OBSERVABILITY_ENABLED
+# (the gateway's in-DB recording of traces and metrics, which feeds the Hub Dashboard and Traces views) now follows configuration in
+# both modes: global.tpMcpGateway.config over the per-mode map, and global.otel.enabled ("true"/"false") when neither sets it or the
+# value is the "auto" / "" sentinel (resolved in every render path, never handed to the gateway), which is what an install that
+# configures nothing ran before. global.otel.enabled controls only the OTLP export. Known change: a non-Hub FULL install upgraded with
+# --reuse-values keeps the sub-chart's old coalesced "false" and stops recording unless the key is set (NOTES.txt warns; Hub gateways
+# are pinned "auto" by the recipe, which follows otel and masks that "false"). The first cut that carries this change is the first
+# tp-mcp-gateway version above every one published before it merges; the Hub recipe's mcpGateway.observabilityAutoMinChartVersion
+# names it (1.23.0-alpha.94: tags up to .93 were published 2026-11-05 from main without this change; #11835 pinned main to .93).
+# PCP-28208 (no version change: under PCP-28007 the next release-alpha cut publishes it; mcp-stack RC-57 -> RC-58). Trust mode is
+# retired: no template renders TIBCO_PROXY_TRUST_CP_NETWORK, tibcoProxy.trustCPNetwork and global.tpMcpGateway.tibcoProxy.trustCPNetwork
+# are removed (values.yaml, values-standalone.yaml, values-cp-platform.yaml), a leftover true prints one NOTES line and never fails
+# (assertTrustPathReachable and its ports-validation.yaml include are gone), NOTES warn when a cp-internal listener lacks its identity
+# values (503), the dial-home command matches the Hub's flags, the insecureLocalDev line says the proxy-fronted gateway gives no
+# anonymous administrator. Breaking: mcp-stack.mcpContextForge.extraContainers fails while the proxy or discovery fronts the pod (or TRUST_PROXY_AUTH* is on), and
+# the fluent-bit OTel output host/port are validated (no whitespace, no loopback host while the proxy fronts the pod, port 1-65535).
+# Image pin unchanged by this change (the pinned gateway build already carries the runtime guard and the loopback-only discovery).
+# PCP-28566 (no version change: under PCP-28007 the next release-alpha cut publishes it; mcp-stack RC-58 -> RC-59). values.yaml
+# plugins.config ships OutputLengthGuardPlugin mode "disabled" (was "enforce" with conditions []), so a Virtual Server with no
+# binding no longer cuts every tool result to 15,000 characters; a per-VS binding still activates it and inherits max_chars 15000.
+# Known change: a non-Hub install upgraded with --reuse-values keeps its coalesced plugins.config (and the old cut) until re-applied.
+# PCP-28559 (no version change: under PCP-28007 the next release-alpha cut publishes it; mcp-stack unchanged). lite readiness/liveness
+# probes get explicit timeoutSeconds 10 (was the k8s default 1s, below the 5000ms SQLite busy_timeout a /health answer can wait behind),
+# readiness failureThreshold 6 (~60s before NotReady, the single-replica outage) and liveness keeps 3 x 30s; all dig-defaulted.
+# PCP-28528 (no version change: under PCP-28007 the next release-alpha cut publishes it; mcp-stack RC-59 -> RC-60). A tag and a
+# digest from different builds no longer compose. Both image helpers compare the effective pair to the pair this chart ships,
+# read from the new generated templates/_image-pins.tpl (dev/gen-mcp-gateway-image-pins.sh from values.yaml; CHECK 10 of
+# dev/check-mcp-version-sync.sh holds them equal): a shipped digest beside another tag was inherited and is dropped (a tag-only
+# override now runs the named build, unpinned, where it ran the default build); this chart's OWN tag beside a digest it does
+# not ship FAILS the render, naming every values key of the image. BREAKING: a mirror's digest kept beside this chart's tag
+# now fails; set the mirror's own tag beside its digest, or tag "" for digest-only (not dialHome, which requires a tag). Known
+# issues (README "Image tag and digest"): an explicit older pair plus a third tag still mixes; an alias tag beside the
+# shipped digest renders unpinned; a digest-less recipe over a stored older pair now fails. Full mode: an app tag override
+# alone leaves the migration Job on the shipped build. Image pins unchanged by this change.
+# PCP-28007: on main ONLY the release-alpha pin PR changes the version below, and only to a version its cut published
+# (tag tp-mcp-gateway-<version>), so main always shows an installable version. Do not bump it by hand: lint-test does
+# not ask for a bump on this chart, and a PR into main that changes it to an unpublished version fails lint-test
+# (dev/mcp-hub-render-tests/mcp-chart-version-published-assert.sh). (The provenance notes above are history.)
+# 1.23.0 GA (PCP-25657, 2026-11-30): 1.23.0-alpha.106 -> 1.23.0, content of releases/1.23 @ tp-mcp-gateway e13bf62.
+# First-party pins move from main-e13bf62 to the customer-facing tag 1.23.0 (release-promote-images.yml run 46478637516;
+# digest-preserving aliases, every digest unchanged and re-resolved in the registry). fluentbit 5.1.2 -> 5.2.1 to match
+# tibco-cp-base on releases/1.23. Before push: no tp-mcp-gateway-1.23.0 tag or index entry existed.
+version: 1.23.0
+appVersion: "1.23.0"
 
 dependencies:
   - name: mcp-stack
-    # Moves with charts/mcp-stack/Chart.yaml (PCP-25210: RC-38 -> RC-39). These two are the only
-    # two occurrences of the mcp-stack version in the repo and must never be bumped apart.
-    version: "1.0.0-RC-39"
+    # Moves with charts/mcp-stack/Chart.yaml (PCP-26131: RC-39 -> RC-41; open #11418 claims RC-40). These two
+    # are the only two occurrences of the mcp-stack version in the repo and must never be bumped apart.
+    # PCP-27103: RC-42 -> RC-45 with charts/mcp-stack/Chart.yaml (RC-44 is claimed by open #11512).
+    # PCP-27135: RC-45 -> RC-46 with charts/mcp-stack/Chart.yaml, PROVISIONAL (open PRs claim up to RC-44, #11512).
+    # PCP-27121: RC-46 -> RC-48 with charts/mcp-stack/Chart.yaml (RC-47 is claimed by open #11551).
+    # PCP-27259: RC-48 -> RC-49 with charts/mcp-stack/Chart.yaml.
+    # PCP-27159: RC-49 -> RC-50 with charts/mcp-stack/Chart.yaml.
+    # PCP-26713: RC-50 -> RC-51 with charts/mcp-stack/Chart.yaml.
+    # PCP-27253: RC-51 -> RC-52 with charts/mcp-stack/Chart.yaml.
+    # PCP-27712: RC-52 -> RC-53 with charts/mcp-stack/Chart.yaml.
+    # PCP-26327: RC-53 -> RC-55 with charts/mcp-stack/Chart.yaml.
+    # PCP-27732: RC-55 -> RC-56 with charts/mcp-stack/Chart.yaml (RC-55 is on main via PCP-26327 #11772; re-picked at the 2026-11-03 resync).
+    # PCP-27711: RC-56 -> RC-57 with charts/mcp-stack/Chart.yaml (re-read 2026-11-06 on origin/main 1a43b4ee81: main RC-56; open-PR claims up to RC-51, #11733).
+    # PCP-28208: RC-57 -> RC-58 with charts/mcp-stack/Chart.yaml (read 2026-11-11 on origin/main eb9c160a71: main RC-57; open-PR claims up to RC-41, #11502; open #11927 touches mcp-stack without an RC: the second to merge re-picks).
+    # PCP-28566: RC-58 -> RC-59 with charts/mcp-stack/Chart.yaml (read 2026-11-13 on origin/main 26a2dfc3c70: main RC-58; no open-PR claim above RC-58).
+    # PCP-28528: RC-59 -> RC-60 with charts/mcp-stack/Chart.yaml (rebased 2026-11-13 onto main RC-59 from PCP-28566; open-PR claims up to RC-41, #11502).
+    version: "1.0.0-RC-60"
     repository: "file://charts/mcp-stack"
     condition: mcp-stack.enabled
 
