@@ -13,7 +13,7 @@ Table of Contents
   * [Command Line Tools required](#command-line-tools-required)
   * [Recommended Roles and Permissions](#recommended-roles-and-permissions)
   * [Export Required Variables](#export-required-variables)
-  * [Regarding Custom Cluster Domain](#regarding-custom-cluster-domain)
+  * [Domain Options](#domain-options)
   * [Register Resource Providers](#register-resource-providers)
   * [Download Pull Secret](#download-pull-secret)
   * [Pre Cluster Creation Scripts](#pre-cluster-creation-scripts)
@@ -43,13 +43,13 @@ In order to deploy the TIBCO® Control Plane and/or Data Plane, you need to have
 
 The steps mentioned below were run on a Macbook Pro linux/amd64 platform. The following tools are installed using [brew](https://brew.sh/):
 * envsubst (0.24.1, part of homebrew gettext)
-* jq (1.8.0)
-* yq (v4.45.4)
+* jq (1.8.2)
+* yq (v4.47.2)
 * bash (5.2.37)
-* az (az-cli/2.88.0)
-* kubectl (v1.34.3)
-* helm (v3.18.0)
-* oc (4.18.17)
+* az (az-cli/2.93.0)
+* kubectl (v1.37.2)
+* helm (v3.18.4)
+* oc (4.18.26)
 
 For reference, [Dockerfile](../../Dockerfile) with [alpine 3.22](https://hub.docker.com/_/alpine) can be used to build a docker image with all the tools mentioned above, pre-installed.
 All the CLI commands in this workshop can be executed inside the container created using the docker image.
@@ -109,11 +109,14 @@ export TP_FILES_RESOURCE_GROUP="openshift-azure" # use a different resource grou
 
 ## Cluster configuration specific variables
 export TP_CLUSTER_NAME="aroCluster"
-export TP_CLUSTER_VERSION="4.16.30" # 4.17.27, 4.16.39
+export TP_CLUSTER_VERSION="4.18.26" # run 'az aro get-versions --location ${TP_AZURE_REGION}' to list supported versions
 
 ## Cluster Domain specific variables
-export TP_CLUSTER_DOMAIN="aro.example.com" # replace it with your DNS Zone name
-export TP_DNS_RESOURCE_GROUP="" # replace with name of resource group containing dns record sets
+## OPTIONAL: only needed for a custom (vanity) cluster domain with Azure DNS. The cluster's own apps domain
+## (*.apps.<id>.<region>.aroapp.io) works for both Control Plane and Data Plane without a custom domain -
+## see "Domain Options" below.
+# export TP_CLUSTER_DOMAIN="aro.example.com" # your DNS Zone name
+# export TP_DNS_RESOURCE_GROUP="" # resource group containing the DNS record sets
 
 ## Service principal specific to cluster creation
 export TP_AZURE_SERVICE_PRINCIPAL_CLIENT_ID=""
@@ -135,18 +138,27 @@ export TP_WORKER_VM_SIZE="Standard_D8s_v5"
 export TP_WORKER_VM_DISK_SIZE_GB="128"
 ```
 
-> [!IMPORTANT]
-> For the scope of this document, we use Azure DNS Service for DNS hosting, resolution.
+## Domain Options
 
-## Regarding Custom Cluster Domain
+There are two ways to expose the Control Plane and Data Plane on an ARO cluster:
 
-> [!IMPORTANT]
-> Please note that we are using custom domain while deploying Control Plane in the ARO cluster and we are managing the
-> record sets using Azure DNS. However, this is not a strict requirement if you can register and manage wildcard domains in
-> your ARO cluster and create/modify required ingress controller(s).
+1. **ARO apps domain (default, recommended).** Use the cluster's own apps domain
+   (`*.apps.<id>.<region>.aroapp.io`). It is served by the ingress controller's default `*.apps` wildcard
+   certificate and works for both Control Plane and Data Plane on fixed host prefixes, with **no custom DNS,
+   no custom certificates, and no ingress-controller patching**.
+2. **Custom (vanity) domain.** Use your own domain, typically automated with **cert-manager** (certificate
+   issuance and renewal), **external-dns** (DNS record automation) and a DNS provider such as **Azure DNS**
+   (certificates and records may also be created manually). With a custom domain you supply your own
+   certificates and may need to patch the ingress controller (see the Control Plane / Data Plane READMEs).
 
-For the scope of the workshop, we have used Let's Encrypt certificates for the custom domains with Azure DNS Zones.
-You will have to create the certificates and adjust the DNS record sets for the domains in Azure portal.
+> [!NOTE]
+> This workshop uses the **ARO apps domain** by default. Any step that references `TP_CLUSTER_DOMAIN`, Azure
+> DNS record sets or custom certificates applies **only** to the custom-domain option and can be skipped
+> otherwise.
+
+If you choose the custom-domain path: for the scope of the workshop, we have used Let's Encrypt certificates for
+the custom domains with Azure DNS Zones. You will have to create the certificates and adjust the DNS record sets
+for the domains in the Azure portal.
 
 Here is a document that covers the steps required for [Deploying ARO clusters with Custom Domains](https://cloud.redhat.com/experts/aro/custom-domain-private-cluster/).
 We recommend that you go through the step (3) in the document - Generate Let’s Encrypt Certificates for API Server and default Ingress Router, if you want to generate the certificates.
@@ -262,7 +274,12 @@ It will take approximately 30 to 45 minutes to create an ARO cluster.
 
 ## Configure Ingress Router and API Server with Custom Domain Certificates
 
-Please perform the following steps, if you have used custom cluster domain and managing the DNS record sets using Azure DNS Zones
+> [!NOTE]
+> This section applies ONLY to the OPTIONAL custom-domain path. **Skip it entirely when using the default
+> apps domain** - the `*.apps` DNS records and the default `*.apps` / `api` certificates already exist on the
+> ARO cluster.
+
+Please perform the following steps, if you have used a custom cluster domain and are managing the DNS record sets using Azure DNS Zones.
 
 Run the following commands to add the record sets
 

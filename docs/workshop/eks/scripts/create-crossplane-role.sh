@@ -9,7 +9,8 @@ echo "Export Global variables"
 export TP_CLUSTER_NAME=${TP_CLUSTER_NAME:-"${CLUSTER_NAME}"}
 export TP_CLUSTER_REGION=${TP_CLUSTER_REGION:-"${CLUSTER_REGION}"}
 _role_name="${TP_CLUSTER_NAME}-crossplane-${TP_CLUSTER_REGION}"
-export TP_CROSSPLANE_ROLE="${CROSSPLANE_ROLE:-${_role_name}}"
+# TP_CROSSPLANE_ROLE (as exported in the workshop and read by clean-up-control-plane.sh); CROSSPLANE_ROLE still works
+export TP_CROSSPLANE_ROLE="${TP_CROSSPLANE_ROLE:-${CROSSPLANE_ROLE:-${_role_name}}}"
 
 [ "${TP_CLUSTER_NAME}" != "" ] || { echo "Cluster name is not specified"; exit 1; }
 [ "${TP_CLUSTER_REGION}" != "" ] || { echo "Cluster region is not specified"; exit 1; }

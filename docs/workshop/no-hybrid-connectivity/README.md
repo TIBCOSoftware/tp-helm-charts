@@ -263,7 +263,7 @@ Use the base helm install command of `dp-configure-namespace` chart provided by 
 
 #### Control Tower Data Plane Deployment
 
-When deploying Control Tower Data Plane on MicroK8s with no hybrid connectivity, the cluster creation steps are different. Follow the cluster creation steps from the [Control Tower Data Plane documentation](../microk8s/bare-metal-data-plane/README.md).
+When deploying Control Tower Data Plane on MicroK8s with no hybrid connectivity, the cluster creation steps are different. Follow the cluster creation steps from the [Control Tower Data Plane documentation](../microk8s/control-tower-data-plane/README.md).
 
 **Follow these steps:**
 

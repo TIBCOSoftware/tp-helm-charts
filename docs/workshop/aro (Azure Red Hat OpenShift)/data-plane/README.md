@@ -71,7 +71,10 @@ export TP_TIBCO_HELM_CHART_REPO=https://tibcosoftware.github.io/tp-helm-charts #
 export TP_ES_RELEASE_NAME="dp-config-es" # name of dp-config-es release name
 
 ## Domain specific variables
-export TP_DOMAIN="apps.example.com" # domain to be used for elastic and your data plane
+## DEFAULT (recommended): use the ARO cluster's own apps domain (no Azure DNS, no custom certificates needed).
+export TP_DOMAIN=$(oc get ingresscontroller -n openshift-ingress-operator default -o jsonpath='{.status.domain}') # e.g. apps.<id>.${TP_AZURE_REGION}.aroapp.io, domain to be used for elastic and your data plane
+## OPTIONAL: custom (vanity) domain managed in Azure DNS. Overrides the apps domain above.
+# export TP_DOMAIN="apps.example.com"
 
 # Storage specific variables
 export TP_DISK_STORAGE_CLASS="azure-disk-sc" # name of azure disk storage class
@@ -81,7 +84,14 @@ export TP_DISK_STORAGE_CLASS="azure-disk-sc" # name of azure disk storage class
 
 ### Ingress Controller
 For the purpose of this data plane workshop, we are using the default ingress controller available with the ARO cluster.
-Please refer to [ARO Ingress Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.15/html/networking/configuring-ingress#nw-ne-openshift-ingress_configuring-ingress)
+Please refer to [ARO Ingress Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.19/html/networking/configuring-ingress#nw-ne-openshift-ingress_configuring-ingress)
+
+> [!NOTE]
+> A single-namespace Data Plane on the cluster apps domain needs **no** ingress-controller patch. The only
+> case that requires patching is a Data Plane that uses a **secondary namespace sharing a host** with another
+> namespace - then enable `namespaceOwnership: InterNamespaceAllowed` on the ingress controller (see the
+> [route admission spec](https://docs.redhat.com/en/documentation/openshift_container_platform/4.19/html/operator_apis/ingresscontroller-operator-openshift-io-v1#spec-routeadmission)).
+> `wildcardPolicy` is never needed for the Data Plane.
 
 Use the following command to get the ingress class name.
 ```bash
@@ -103,6 +113,11 @@ For the purpose of this data plane workshop, we are using default DNS provisione
 oc get ingresscontroller -n openshift-ingress-operator default -o json | jq -r '.status.domain'
 ```
 It should be something like "apps.<random_alphanumeric_string>.${TP_AZURE_REGION}.aroapp.io"
+
+> [!NOTE]
+> This workshop uses the ARO apps domain by default - no custom DNS and no custom certificates are required.
+> To use a custom (vanity) domain instead, set `TP_DOMAIN` to your domain and automate certificates and DNS
+> records with tooling such as **cert-manager**, **external-dns** and a DNS provider such as **Azure DNS**.
 
 ## Install Storage class
 
@@ -431,7 +446,7 @@ EOF
 To configure a prometheus query on data plane Monitoring, Openshift doesn't have username/password support by default.
 In order to configure the query, we can use a token
 
-[accessing-metrics-from-outside-cluster_accessing-monitoring-apis-by-using-the-cli](https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/monitoring/accessing-metrics#accessing-metrics-from-outside-cluster_accessing-monitoring-apis-by-using-the-cli )
+[accessing-metrics-from-outside-cluster_accessing-monitoring-apis-by-using-the-cli](https://docs.redhat.com/en/documentation/openshift_container_platform/4.19/html/monitoring/accessing-metrics#accessing-metrics-from-outside-cluster_accessing-monitoring-apis-by-using-the-cli )
 
 **Option 1: Long-lived Service Account Token (Recommended)**
 

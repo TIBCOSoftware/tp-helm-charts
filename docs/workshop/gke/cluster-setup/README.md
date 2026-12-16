@@ -36,15 +36,14 @@ In order to deploy Data Plane, you need to have a Kubernetes cluster and install
 ## Command Line Tools required
 
 The steps mentioned below were run on a Macbook Pro linux/amd64 platform. The following tools are installed using [brew](https://brew.sh/):
-* envsubst (part of homebrew gettext)
-* jq (1.7)
-* yq (v4.35.2)
-* bash (5.2.15)
-* gcloud (498.0.0)
-* kubectl (v1.30.2)
-* helm (v3.14.2)
+* envsubst (0.24.1, part of homebrew gettext)
+* jq (1.8.2)
+* yq (v4.47.2)
+* bash (5.2.37)
+* kubectl (v1.37.2)
+* helm (v3.18.4)
 
-For reference, [Dockerfile](../../Dockerfile) with [apline 3.19](https://hub.docker.com/_/alpine) can be used to build a docker image with all the tools mentioned above, pre-installed.
+For reference, [Dockerfile](../../Dockerfile) with [alpine 3.22](https://hub.docker.com/_/alpine) can be used to build a docker image with all the tools mentioned above, pre-installed.
 The subsequent steps can be followed from within the container.
 
 > [!IMPORTANT]
@@ -54,7 +53,7 @@ The subsequent steps can be followed from within the container.
 A sample command on Linux AMD64 is
 ```bash
 docker buildx build --platform=${platform} --progress=plain \
-  --build-arg KUBECTL_VERSION=${KUBECTL_VERSION} \
+  --build-arg KUBECTL_VERSION=1.37.2 \
   -t workshop-cli-tools:latest --load .
 ```
 And then below command to run a container
@@ -84,7 +83,7 @@ export GCP_PROJECT_ID="" #GCP project ID
 
 ## Cluster configuration specific variables
 export TP_CLUSTER_NAME="tp-cluster" # name of the cluster to be prvisioned, used for chart deployment
-export TP_CLUSTER_VERSION="1.30.5-gke.1014001" # please refer: https://cloud.google.com/kubernetes-engine/versioning#specifying_cluster_version
+export TP_CLUSTER_VERSION="1.37.1-gke.1552000" # please refer: https://cloud.google.com/kubernetes-engine/versioning#specifying_cluster_version
 export KUBECONFIG=`pwd`/${TP_CLUSTER_NAME}.yaml # kubeconfig saved as cluster name yaml
 
 ## Network specific variables
