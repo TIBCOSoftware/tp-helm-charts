@@ -1,0 +1,613 @@
+recipe:
+  # EMS-style direct install: the orchestrator installs the BCCE umbrella chart
+  # directly (no bcprovisioner). Two independent naming layers give each instance a
+  # user-provided name (EMS parity) while staying multi-instance safe:
+  #
+  #   1. Helm RELEASE name = releaseName: ${BCCE_NAME} + the orchestrator ALWAYS
+  #      appending the capability-instance-id -> final release ${BCCE_NAME}-<xid>
+  #      (capabilityinstances.go:6324-6335). The xid guarantees true per-instance
+  #      uniqueness; the name is only the human-readable prefix.
+  #      NB: ${BCCE_NAME} is NOT an orchestrator-native token (unlike ${NAMESPACE} /
+  #      ${HELM_REPO}, which the orchestrator resolves). It is substituted by
+  #      bc-webserver substituteChartTokens() (BCCE-5678) from the wizard name field
+  #      (BCCE-5677); until those land, this ConfigMap carries the literal ${BCCE_NAME}
+  #      string (recipe stays valid — helm just renders the token verbatim).
+  #
+  #   2. k8s RESOURCE names = global.instanceName: ${BCCE_NAME} (NO -<xid>) -> friendly
+  #      <name>-<chart> (e.g. <name>-bcce-cms) via the A5 fullname/selector helpers
+  #      (BCCE-5674). Because these names omit the xid, the name must be unique per
+  #      namespace + length-bounded so name + longest suffix stays <= 63 chars
+  #      (validated in the wizard, BCCE-5677).
+  #
+  # allowMultipleInstances: true (package.json above) is the SINGLE orchestrator gate
+  # that permits a 2nd BCCE instance on a DP (enforced capabilityinstances.go:1234-1251);
+  # no orchestrator change is needed. Monitoring matches each package.json services[].name
+  # against the workload's app.kubernetes.io/name label, scoped by the
+  # platform.tibco.com/capability-instance-id label — NOT the Deployment name.
+  helmCharts:
+    - name: bcce
+      releaseName: ${BCCE_NAME}
+      namespace: ${NAMESPACE}
+      version: {{ .ver.chartVersion | quote }}
+      repository:
+        chartMuseum:
+          # Must stay ${HELM_REPO} (parameterized): the orchestrator only populates the repo
+          # credential + runs encryptHelmRepoPasswordInConcreteRecipe on the parameterized path;
+          # a hardcoded host leaves the credential nil and panics the orchestrator. ${HELM_REPO}
+          # is resolved from the subscription's helm_repo_preference (set to the local mirror for
+          # this env), falling back to the compiled-in default otherwise.
+          host: ${HELM_REPO}
+      values:
+        - content: |
+            # Per-instance concrete config — image registry/tag, DB + Elasticsearch
+            # connection and CREDENTIALS — is supplied at PROVISION TIME via the
+            # wizard / bc-webserver, NOT baked into this recipe. Keep secrets out of
+            # the chart (use the wizard values editor or an existingSecret for a real
+            # ship). For local kind bring-up, apply the values recorded in the hub
+            # overlay: ~/cpbcce/bcceworkdir/local-bcce-recipe-values.SECRET.yaml
+            # (per-subchart image.tag is REQUIRED by the umbrella values.schema.json).
+            global:
+              namespace: ${NAMESPACE}
+              imageTag: {{ .ver.imageTag | quote }}
+              # NO REGISTRY IS SET HERE, DELIBERATELY (BCCE-6322). The registry, its
+              # repository path and the pull credential all arrive on CHANNEL 5 — the
+              # orchestrator's resource injection — as `global.cp.containerRegistry`:
+              #
+              #     url:        <the DP's registry host>
+              #     repository: <the repository path within it>
+              #     secret:     <the DP's pull Secret; == ${DP_ID} today>
+              #
+              # That block is injected into EVERY capability release on a Data Plane, BCCE's
+              # included. Measured 2026-10-09 on the live release acme01-db42fo4efm3c73aciuvg
+              # in dp2-my-ns, and byte-identical on the BW release beside it — BW reads it and
+              # sets no registry of its own at all. Across all 13 capability chart directories
+              # BCCE was the only recipe that named a registry.
+              #
+              # WHAT USED TO BE HERE, AND WHY IT WENT. Three lines, all hand-rolled copies of
+              # the block above: `global.imageRegistry` and
+              # `global.helperImages.helperUtility.registry`, each typed out as
+              # url + "/" + repository, plus `global.imagePullSecrets: [{name: "${DP_ID}"}]`
+              # as a third copy of `secret`. One fact, four sources, and a dev JFrog URL
+              # frozen into a shipped recipe. The chart now reads the platform contract
+              # itself — bcceCommon.effectiveImageRegistry
+              # (global.imageRegistry > cp-injected > "") feeds both image resolvers, and
+              # bcceCommon.mergedImagePullSecrets appends the injected secret in cp mode.
+              #
+              # ⚠ THESE DELETIONS ARE COUPLED TO THE CHART PIN — DO NOT COMMIT THEM ON THEIR
+              # OWN. They are correct only when catalog/1.8.0/core.yaml's chartVersion pins a
+              # chart that actually DEFINES bcceCommon.effectiveImageRegistry. VERIFY the pinned
+              # tgz, never infer it from a higher version number — the resolver landed in
+              # BCCE-6322 and no chart published before it has one:
+              #     tar -xzOf bcce-<ver>.tgz bcce/charts/bcce-common/templates/_helpers.tpl \
+              #       | grep -c effectiveImageRegistry        # 0 => these lines CANNOT go yet
+              # Pinned without the resolver, this file renders images unqualified (-> Docker Hub)
+              # and drops the pull secret, with helm reporting success and the failure surfacing
+              # later at the kubelet. That is code-review finding R-1. The authoritative account,
+              # with the measurements, is the DO NOT COMMIT banner above `chartVersion` in
+              # catalog/1.8.0/core.yaml — do not copy its numbers here; read them there.
+              #
+              # ⚠ MEASURED EQUIVALENCE, not assumed: the full cp -all render of the umbrella
+              # with these three lines present (old chart) is BYTE-IDENTICAL — 48 documents,
+              # 132521 bytes — to the render with them absent (new chart), with the injected
+              # block supplied in both.
+              #
+              # ⚠ global.imageRegistry still WINS if anything sets it, so an operator can
+              # still point one instance at a different registry. Do not re-add it here to
+              # do that: this recipe is shared by every Data Plane.
+              helperImages:
+                helperUtility:
+                  # TAG ONLY — the helper's REGISTRY now comes from the injected block above.
+                  # The tag cannot: the helper is on a separate VERSION line from the ten
+                  # images service-image-builder builds at imageTag above, so it comes from
+                  # the catalog's own helperImageTag, and the umbrella ships no default at all
+                  # (an empty value fails the chart render rather than emit
+                  # `bcce-helper-utility:`). The wizard leaves this key alone:
+                  # applySelectionToRecipe overwrites global.imageTag and each subchart's
+                  # image.tag, and round-trips everything else in `global` untouched.
+                  tag: {{ .ver.helperImageTag | quote }}
+              # instanceName: user-provided name (${BCCE_NAME}); drives friendly
+              # resource names <name>-<chart> via the A5 helpers (BCCE-5674) with NO
+              # -<xid> suffix. Substituted by bc-webserver (BCCE-5678); literal until then.
+              instanceName: ${BCCE_NAME}
+              # installMode: cp activates the CP-mode defaults for all of Group A —
+              # ClusterIP exposure (BCCE-5671) + PVC/RWX storage (BCCE-5669/5672).
+              # This is the single switch that turns on the dormant CP-mode chart work.
+              installMode: cp
+              # BCCE-6103: the chart's OWN default for the CP Data-Plane-shared license
+              # fallback is false — a bare `helm install` (standalone, no recipe involved)
+              # has no "Data Plane" at all, so reaching for a fixed name like
+              # cp-license-file-secret by default would be meaningless there, and could even
+              # coincidentally mount an unrelated secret of that name in a shared cluster.
+              # CP is exactly the context where that Secret is real (every namespace on a
+              # Data Plane carries it once an operator uploads a license), so THIS recipe —
+              # not an installMode branch inside the chart — is what turns it on for every
+              # CP-provisioned BCCE instance. Round-trips untouched by the wizard, same as
+              # helperImageTag above: applySelectionToRecipe only overwrites global.imageTag
+              # and each enabled subchart's image.tag.
+              license:
+                useDataPlaneLicense: true
+              # Artifact delivery — ONE KEY PER ARTIFACT KIND (BCCE-5896). Controls whether
+              # protocol / supplement payloads arrive as Kubernetes image volumes (k8s >= 1.35
+              # with containerd), via init containers + emptyDir (works on every runtime,
+              # Docker Desktop / cri-dockerd included), or — supplements only — fetched from
+              # the DP's Artifact Manager.
+              # ⚠ These names must match the chart: it RETIRED `artifactDeliveryMode` and
+              # hard-fails on it, so emitting the old key here breaks every provision.
+              #
+              # BOTH ARE PROVISION-TIME TOKENS (BCCE-6322) — bc-webserver substitutes them from
+              # the wizard's provision-schema, exactly as it does ${BCCE_NAME} and
+              # ${INGRESS_PATH_PREFIX}, and ALWAYS substitutes them: the chart `fail`s on an
+              # unknown mode, so a surviving literal would break the render rather than degrade
+              # quietly. core.yaml still declares both — it is read for the wizard DEFAULT now,
+              # not rendered here, and it rides out in catalog.json for that purpose.
+              #
+              # ⚠ THEY SHARE THIS CHANNEL FOR DIFFERENT REASONS, which is worth knowing before
+              # anyone collapses them into one key.
+              #   protocolDeliveryMode varies along the DATA PLANE axis: the k8s version and
+              #   container runtime of the cluster this instance lands on. It was rendered here
+              #   from core.yaml as a per-VERSION constant until BCCE-6322, and that is exactly
+              #   the failure shape BCCE-5980 hit — a value frozen on the version channel works
+              #   on one cluster and breaks on the next, with helm reporting success and the
+              #   pods then sitting in CreateContainerError. One recipe is shared by every Data
+              #   Plane, so a value rendered here cannot follow the cluster.
+              #   supplementDeliveryMode varies along the INSTANCE axis: one instance uploads
+              #   its own JDBC driver (artifactManager) while the instance beside it — same BCCE
+              #   version, same Data Plane, same recipe — still names a prebuilt supplements
+              #   image.
+              # ⚠ artifactManager IS SUPPLEMENT-ONLY and the chart's protocol key REJECTS it:
+              # protocols ship as OCI images we build, so they have no Artifact Manager arm;
+              # the JDBC/FESI jars are the operator's to supply, which is why supplements do.
+              protocolDeliveryMode: ${PROTOCOL_DELIVERY_MODE}
+              supplementDeliveryMode: ${SUPPLEMENT_DELIVERY_MODE}
+              # ─── BCCE LOG LEVELS ────────────────────────────────────────────────────────
+              #
+              # ⚠ YOU ARE READING THIS IN THE WIZARD. Unlike every other comment in this file,
+              # this block has a NON-ENGINEER audience: the step-4 "Preview / Customize Recipe"
+              # editor shows the recipe text verbatim, comments and all, so an operator sees
+              # these lines at provision time. Plain language first; the recipe-author detail
+              # is further down, after the "FOR WHOEVER MAINTAINS THIS RECIPE" marker.
+              #
+              # WHAT THESE TWO LINES DO
+              #   rootLevel       how much BCCE's OWN code logs. The "Enable debug logging"
+              #                   switch on the Capability Configuration step sets it: DEBUG
+              #                   when on, empty (meaning the normal level, INFO) when off.
+              #                   You can also type a level here by hand.
+              #   frameworkLevel  how much the third-party libraries BCCE embeds log — Spring
+              #                   and Hibernate. Separate on purpose, and NOT raised by the
+              #                   switch. Leave it empty for the normal level (ERROR). It
+              #                   reaches bcce-cms, bcce-is, bcce-gs, bcce-ps and bcce-cas;
+              #                   bcce-as, bcce-pmp and fsrest do not read it.
+              #
+              # IF YOU ARE DIAGNOSING A DATABASE OR TRANSACTION PROBLEM, rootLevel alone will
+              # not show it. The Spring and Hibernate loggers are the ones that report it, and
+              # they follow frameworkLevel. Set it here — e.g. frameworkLevel: "WARN" — because
+              # there is no switch for it.
+              #
+              # TO RAISE ONE SERVICE ONLY, add the same `logging:` block under that service
+              # instead of here (for example a `bcce-cms:` block). A value set on one service
+              # wins over the value here.
+              #
+              # Levels, quietest to loudest: OFF FATAL ERROR WARN INFO DEBUG TRACE ALL. Quote
+              # them. Changing a level later, from Update Configuration, restarts the services
+              # it affects; a service that is not running produces no extra output either way.
+              #
+              # ─── FOR WHOEVER MAINTAINS THIS RECIPE ──────────────────────────────────────
+              #
+              # The chart half shipped in BCCE-4941: bcceCommon.logging.rootLevel resolves
+              #     <subchart>.logging.rootLevel  >  global.logging.rootLevel  >  "INFO"
+              # and frameworkLevel the same way down to "ERROR". Both ship EMPTY rather than as
+              # literal defaults, because an empty value and an explicitly-defaulted one are
+              # different states in the values tree — that difference is what makes the
+              # per-service override and fsrest's raw escape hatch work. Nothing in the recipe
+              # exposed either key until now, so the only route to a BCCE log level was
+              # hand-editing values on the Data Plane.
+              #
+              # CHANNEL 2 — bc-webserver ${TOKEN}, the same channel as ${BCCE_NAME} and
+              # ${INGRESS_PATH_PREFIX}. The axis is the OPERATOR'S DIAGNOSTIC INTENT, per
+              # instance, at any moment: one instance is being debugged while the one beside it
+              # — same BCCE version, same Data Plane, same recipe — is not. Channel 3 would
+              # freeze one level per capability version across every Data Plane, which is the
+              # failure shape protocolDeliveryMode had before this ticket moved it off ch 3.
+              # The wizard sends a BOOLEAN (`debug-logging-enabled`); capability-provision.js
+              # maps it to one of two module constants and substitutes that.
+              #
+              # ⚠ rootLevel IS QUOTED, for two independent reasons.
+              #   1. The substituted value may be EMPTY ("" = take the chart's default). Bare,
+              #      that renders `rootLevel:` — a YAML null, not an empty string, and the
+              #      chart's `| default ""` then reads it as unset by luck rather than by
+              #      contract.
+              #   2. YAML 1.1 — which Helm's Go parser is — reads a bare OFF / ON / NO as a
+              #      BOOLEAN. MEASURED against 1.8.933: `rootLevel: OFF` unquoted does NOT
+              #      reach log4j2 as `false` — it FAILS the render, rc=1, "at
+              #      '/global/logging/rootLevel': got boolean, want string". Loud, not silent.
+              #      Still quote it: reason 1 above is the silent one.
+              # ⚠ AND QUOTING IS NOT WHAT MAKES THIS SAFE. A `"` inside the value closes the
+              # scalar and injects sibling keys into `global` exactly as a bare newline would.
+              # The real guarantee is upstream: the payload key is a boolean, so the string
+              # written here is one of two COMPILE-TIME CONSTANTS in capability-provision.js
+              # ('DEBUG' or ''), never operator-derived text. Anything else is a 400 naming the
+              # key. Do not relax that to a string key on the strength of these quotes.
+              #
+              # ⚠ frameworkLevel IS A PLAIN LITERAL "", NOT A TOKEN — deliberately. There is no
+              # wizard field for it (Shiv, 2026-10-12: one switch, root only), so a ${...} here
+              # would survive substitution and reach log4j2 as a level NAME. Emitted anyway,
+              # empty, so the key is DISCOVERABLE in the stored concrete recipe: raising
+              # rootLevel does NOT raise the framework loggers — springframework.transaction,
+              # .orm.jpa, hibernate and hibernate.orm.connections.pooling are each pinned
+              # additivity="false" at BCCE_FRAMEWORK_LOG_LEVEL — and those are exactly the
+              # loggers a DB problem needs. ⚠ MEASURED, the count VARIES BY SERVICE and no
+              # single number is right: those four on bcce-cms/is/cas, but bcce-gs and bcce-ps
+              # pin SIX, adding Http11Processor and HttpURLConnection. Those two are INERT —
+              # they route through java.util.logging and no image carries an active JUL bridge
+              # — so frameworkLevel moves four of them wherever it is read.
+              # This line is where an operator finds the knob, in
+              # the step-4 Preview / Customize Recipe editor.
+              #
+              # ⚠ THE CHART DOES NOT VALIDATE THE VOCABULARY ON THE CP PATH. Both keys are
+              # `type: string` in the umbrella schema with no enum; the only subchart that
+              # parses a level name is fsrest, and THIS recipe disables fsrest. So a bad level
+              # reaches log4j2 rather than failing the render — another reason the value is
+              # constant-derived rather than passed through.
+              #
+              # ⚠ COUPLED TO THE CHART PIN, and this coupling is the quiet one. A chart without
+              # bcceCommon.logging.rootLevel ACCEPTS this key (the root schema declares `global`
+              # with no additionalProperties, which defaults to true) and renders NOTHING from
+              # it, at exit 0. VERIFY the pinned tgz; never infer it from a higher version
+              # number — 1.8.930 carries this resolver and none of the three image ones:
+              #     tar -xzOf bcce-<ver>.tgz bcce/charts/bcce-common/templates/_helpers.tpl \
+              #       | grep -c 'bcceCommon.logging.rootLevel'   # 0 => the switch is a LIE
+              # The coupling ledger (four columns, five since BCCE-6564) lives FURTHER DOWN THIS FILE, at the `NO image: BLOCK
+              # HERE` comment — that is its durable home, because the DO NOT COMMIT banner in
+              # catalog/1.8.0/core.yaml is bounded by the local-test pin and dies with it. The
+              # banner carries the same table as the pre-commit checkpoint; the two must agree.
+              logging:
+                rootLevel: "${BCCE_ROOT_LOG_LEVEL}"
+                frameworkLevel: ""
+                # Fluent Bit sidecar on every BCCE service (BCCE-6564). The wizard's "Logs Processing" switch sets it.
+                # UNQUOTED on purpose: it must reach the chart as a YAML boolean (the schema rejects "true").
+                # Not a log level: a sibling of the two keys above. The chart reads ONLY this key; the Data Plane
+                # flag the orchestrator writes into helmChartsCommon (global.cp.logging.fluentbit.enabled) is ignored.
+                # Coupled to the chart pin -- see the fbSwitch column of the coupling ledger further down.
+                fluentbit:
+                  enabled: ${ENABLE_APPS_FLUENTBIT_SIDECAR}
+                  image:
+                    # The CP side owns this tag: catalog/1.8.0/core.yaml fluentbitImageTag, read like chartVersion,
+                    # imageTag and helperImageTag (this recipe reads nothing but its own catalog, no .Values).
+                    # Frozen into each instance at provision, so a later bump reaches NEW instances only.
+                    # A missing or empty fluentbitImageTag fails the tibco-cp-bc render.
+                    tag: {{ required "BCCE-6564: catalog/1.8.0/core.yaml has no fluentbitImageTag" .ver.fluentbitImageTag | toString | quote }}
+              # BCCE-5757/5872: DP-side UI exposure — shared host + <prefix>/<instance>/<seg> subpath.
+              # fqdn/ingressClassName/ingressController are injected by the orchestrator (declared
+              # INGRESS dependency) — do NOT set them here.
+              cp:
+                capability:
+                  # BCCE-5872: the user-configurable head of the ingress path. bc-webserver
+                  # substitutes ${INGRESS_PATH_PREFIX} (the wizard's provision-schema path-prefix,
+                  # default /tibco/bcce/<dp_id>) into the recipe CONTENT at provision time — the
+                  # same server-side substitution as ${BCCE_NAME}. Delivering it here (recipe
+                  # content) — not only via helmChartsCommon — is what actually reaches the chart:
+                  # the orchestrator drops the helmChartsCommon global.cp copy on provision, and
+                  # its own capability.pathPrefix injection is gated on a non-empty value the
+                  # provision path never sets. bcceCommon.capabilityPathPrefix reads this key.
+                  # NOTE: no basePath here — global.cp.resources.ingress is rebuilt by the
+                  # orchestrator (fqdn/className/controller only), so a recipe basePath never
+                  # reaches the chart; and pathPrefix is always supplied in cp mode. The chart
+                  # keeps a hardcoded "/tibco/bcce" default for direct/standalone installs.
+                  pathPrefix: ${INGRESS_PATH_PREFIX}
+              # ----------------------------------------------------------------
+              # BCCE-5706 (R1) — SEARCH BEHAVIOUR DEFAULTS FOR CP LIVE HERE, NOT IN THE CHART.
+              #
+              # The chart's rule is that cp mode selects a value's SOURCE and never dictates
+              # BEHAVIOUR: an `installMode == cp` branch in bcceCommon.search.* is unoverridable
+              # by anyone — not by this recipe, not by the wizard's values editor, not by --set.
+              # Both keys below used to be exactly that, forced literals inside the chart. They
+              # are now ordinary global.search.* values read in both modes, and CP's answer is
+              # stated here where it is visible in the concrete recipe and can be overridden.
+              #
+              # Channel matters: this is helmCharts[].values[].content, the SAME delivery path
+              # ${INGRESS_PATH_PREFIX} above had to move to. helmChartsCommon is NOT usable —
+              # the orchestrator drops its global.cp copy on provision (see the pathPrefix note).
+              #
+              # NOTE these are BEHAVIOUR defaults only. The connection itself — engine, endpoint,
+              # port, scheme, auth type, credentials, TLS material and index — is never set here:
+              # it arrives from the attached SEARCHCONFIG resource via the orchestrator's generic
+              # injection at global.cp.resources.searchconfig.*.
+              search:
+                # No CP field exists for this. "false" matches the chart's own shipped default
+                # and the Java client's long-standing effective behaviour. Raising it to "true"
+                # is a genuine hardening and is a supported override.
+                hostnameVerification: "false"
+                # CP DELETED sslRejectUnauthorized from the Search Resource, deliberately: its
+                # PRD states trust is enforced by the CA it now makes mandatory whenever SSL is
+                # on, and that "certificate validation is always active — there is no override
+                # toggle". This states that contract in values form. The chart previously read
+                # the deleted field and hard-failed every cp render with a Search Resource
+                # attached — the blocking defect BCCE-5706 clears.
+                validateCertificate: true
+              {{- /* With global.bcce.edi.enabled false the recipe sends global.storage.edi.enabled, so the bcce chart pinned in catalog/1.8.0/core.yaml must declare it. */}}
+              {{- if eq .ediEnabled "false" }}
+              # EDI is switched off on this Control Plane (tibco-cp-bc global.bcce.edi.enabled=false).
+              storage:
+                edi:
+                  enabled: false
+              {{- end }}
+            # Phase 1 — configuration services enabled; runtime (is/gs/ps) disabled.
+            # BCCE 1.8.0 consolidation: bcce-aus folded into bcce-cms; auditsafe-ds and
+            # auditsafe-ws folded into bcce-cms + bcce-as. Those three subcharts no longer
+            # exist in the 1.8.0 umbrella, so their blocks are gone — including the `tas`
+            # ingress route. MEASURED: a leftover block for a non-existent subchart is
+            # accepted SILENTLY (byte-identical render, exit 0, no stderr) because the
+            # umbrella root values.schema.json declares only `global` and does not set
+            # additionalProperties. Nothing downstream will catch a stale block.
+            bcce-cms:
+              enabled: true
+              # BCCE-5694 / D-1: STATED EXPLICITLY so the stored concrete_recipe says what
+              # this service's replica count IS, rather than leaving it implied by the chart
+              # default. The Services & Health page's stale-base guard compares the stored
+              # recipe against the observed workload and SKIPS any subchart the recipe states
+              # no count for — the chart default is a fact about the CHART, and the document
+              # the page is about to copy is the RECIPE, so comparing a guessed 1 against an
+              # observed 1 would manufacture agreement out of an assumption. Without this
+              # line bcce-cms is excluded from the comparison entirely, which is a hole in
+              # the one service that REPORTS the others.
+              #
+              # ⚠️ THE VALUE IS NOT A CHOICE. It must equal the chart default so the change
+              # is render-identical. MEASURED on bcce `wip/bcce-service-lifecycle`: all eight
+              # subcharts default to `replicaCount: 1`, and `1` satisfies every schema that
+              # sets a minimum (bcce-as and bcce-cms are `minimum: 1`, the rest `0`; bcce-pmp
+              # ships no schema; bcce-ps caps at 1). MEASURED render: umbrella with all eight
+              # subcharts enabled, with and without these five lines, is BYTE-IDENTICAL —
+              # 48 documents, 128316 bytes each — against a control in which
+              # `bcce-cms.replicaCount=2` does change the output.
+              replicaCount: 1
+              # NO `image:` BLOCK HERE — ON PURPOSE (BCCE-6322). This recipe used to pin
+              # `image.repository: "bcce-cms-es9"` under a comment calling it a BCCE-5706
+              # LOCAL TEST. That test pin became the shipped default, and it is a defect:
+              # BCCE ships THREE bcce-cms images differing only in the bundled search client
+              # (bcce-cms = es8/RHLC, bcce-cms-es9, bcce-cms-os), the CP Search Resource lets
+              # the operator choose the engine, and a hardcoded repository meant an operator
+              # who picked OpenSearch silently received the Elasticsearch client.
+              #
+              # THE CHART NOW DERIVES IT, from the same injected resource it already reads:
+              #
+              #     Search Resource   ->  image repository
+              #     none attached         bcce-cms       (correct — no backend, no client
+              #                                           to get wrong; search is optional)
+              #     Elasticsearch         bcce-cms-es9   (CP offers es9 only, never es8)
+              #     OpenSearch            bcce-cms-os
+              #
+              # via bcceCommon.cmsImageVariantSuffix, keyed on whether a SEARCHCONFIG
+              # resource is attached and then on its `engine` — NOT on the chart's resolved
+              # searchType, which falls through to "elasticsearch" when no resource is
+              # attached. cp-only; standalone is untouched.
+              #
+              # ⚠️ THIS DELETION IS COUPLED TO THE CHART, AND TO `chartVersion` IN
+              # catalog/1.8.0/core.yaml. bcceCommon.cmsImageVariantSuffix exists in NO chart
+              # published to ChartMuseum, JFrog or gh-pages. Pointed at a chart without it,
+              # this deletion silently reverts every CP instance to the es8 `bcce-cms` image —
+              # including the Elasticsearch ones, which then cannot do API-Key auth. It is the
+              # same sequencing trap, and the same rule, as the three registry deletions above —
+              # but it is a SEPARATE coupling with a SEPARATE resolver, so verify it separately.
+              # A chart can satisfy one and not the other:
+              #     tar -xzOf bcce-<ver>.tgz bcce/charts/bcce-common/templates/_helpers.tpl \
+              #       | grep -c cmsImageVariantSuffix        # 0 => THIS deletion cannot go yet
+              # MEASURED 2026-10-10, re-measured 2026-10-12 across all 40 bcce umbrella charts
+              # in the local mirror. ⚠️ THERE ARE NOW FOUR COUPLINGS, NOT TWO (FIVE since BCCE-6564 —
+              # the fbSwitch column, explained under the table) — BCCE-6322 part B
+              # added the logging one, and it is the only one that fails SILENTLY (the other
+              # three render something WRONG; see the DO NOT COMMIT banner in catalog/1.8.0):
+              #                     effImgReg  cmsVar  artImg  logRoot  fbSwitch
+              #     1.8.0-alpha.10      0        0       0        0        0    <- COMMITTABLE value
+              #     1.8.930             0        0       0        5        0
+              #     1.8.931            13        0       0        5        0    <- earlier local pin
+              #     1.8.932            13        6       0        5        0    <- earlier local pin
+              #     1.8.933            14        6       7        5        0    <- CURRENT local pin
+              # Of those 40 charts, the number carrying each resolver is: effImgReg 3, cmsVar 2,
+              # artImg 1, logRoot 4. Only 1.8.933 carries all four — which is why it is the pin.
+              #
+              # ⚠️ [BCCE-6564] THE fbSwitch COLUMN IS A FIFTH COUPLING, AND IT RUNS THE OTHER WAY.
+              # It belongs to the `logging.fluentbit` block above, which ADDS a key rather than
+              # deleting one. That addition is INERT on a chart without the BCCE-6564 gate (such a
+              # chart never reads global.logging.fluentbit; its sidecar follows the Data Plane flag,
+              # exactly as before), so this block lands BEFORE any pin moves. The trap is the
+              # reverse pairing: a 6564 chart with a recipe that lacks this block renders NO sidecar,
+              # silently, because a missing switch means off. Landing the block first closes that by
+              # order. What is still required is that the commit moving chartVersion to a 6564 chart
+              # (together with the webserver tag that reads this key) pins a chart that HAS the gate:
+              #     tar -xzOf bcce-<ver>.tgz bcce/charts/bcce-common/templates/_helpers.tpl \
+              #       | grep -c 'BCCE-6564: chart-level'      # 0 => do NOT pin it with this recipe
+              # MEASURED 2026-11-02: 0 on all 46 bcce-*.tgz in the local mirror (the 5 rows above
+              # included, and the deployed 1.8.0-alpha.16), 1 on a `helm package` of the BCCE-6564
+              # branch. The DO NOT COMMIT banner in catalog/1.8.0/core.yaml gains this column in that
+              # same pin commit; until then it carries four.
+              #
+              # ⚠️ THE LOCAL PIN SATISFIES ALL FOUR; THE COMMITTABLE VALUE SATISFIES NONE,
+              # which is the whole point of the DO NOT COMMIT banner. At
+              # 1.8.0-alpha.10 these deletions hand a cp + Elasticsearch provision the es8
+              # `bcce-cms:1.8.0` image, which cannot do API-Key auth, with helm reporting
+              # success — and strip the registry from 25 of 27 images on top. At the previous
+              # pin 1.8.931 the registry half was satisfied and this one was not: that is the
+              # asymmetry the grep above exists to catch, and it is why one grep is not enough.
+              # ALL FOUR greps must be non-zero on the pinned chart before any of these
+              # deletions are committed, and before the deferred live phase is run.
+              # ⚠️ The logging one is the easiest to skip and the worst to get wrong: the other
+              # three render something visibly broken, while a missing logging resolver renders
+              # NOTHING and reports success, so the CP operator is shown a control that cannot
+              # work. Grep for it by name, never infer it from a version number.
+              # The DO NOT COMMIT banner above `chartVersion` in catalog/1.8.0/core.yaml
+              # now carries the full four-column table. This is the durable home of the coupling
+              # ledger: the banner's lifetime is bounded by the local-test pin and it dies with
+              # it, so do not move this account into it.
+              #
+              # ⚠️ THE 1.7.x CHART LINE CANNOT DO ANY OF THIS, and that is why BCCE-6322
+              # DELETED capability version 1.7.1 rather than carry it. It pinned the
+              # published, IMMUTABLE bcce-1.7.16, and MEASURED in that tarball's
+              # values.schema.json the round-6 artifact contract is rejected outright:
+              #     global.protocols[]    required [id, version, image], additionalProperties
+              #                           false, properties [id, image, pullPolicy, version]
+              #     global.supplements[]  required [id, image], additionalProperties false,
+              #                           properties [id, image, pullPolicy]
+              # The wizard now emits {id, version, repo, tag, pullPolicy}, so an install there
+              # fails twice over — missing `image`, and `repo`/`tag` not allowed. The only
+              # alternatives were version-gating the wizard (restoring the two ways to spell an
+              # artifact that this ticket exists to remove) or shipping a selectable version
+              # that fails at install. Keep this note if a 1.7.x version is ever reinstated.
+              # MEASURED in the published bcce-1.7.16.tgz: its umbrella tier declares
+              # `bcce-cms.image.repository: "bcce-cms"` (the es8/RHLC client), it defines no
+              # cmsImageVariantSuffix, and the string `bcce-cms-es9`/`bcce-cms-os` does not
+              # occur anywhere in it. No tier on that line names a variant — not the recipe,
+              # not the umbrella values, not the Chart.Name fallback — so es8 is what it
+              # resolves to. (That tarball's SUBCHART tier also carries a stale `bcce-aus`,
+              # which its umbrella tier overrides; noted so it is not read as a variant.)
+              # Pinning `bcce-cms-es9` on that line would NOT select a variant: with no derive
+              # the chart takes the literal, a behaviour change in service of a wizard choice
+              # 1.7.16 cannot act on.
+              #
+              # Chart-level image.registry is hard-failed by assertRemovedValues, so the
+              # whole instance still pulls from ONE registry — bcceCommon.effectiveImageRegistry,
+              # i.e. the orchestrator-injected global.cp.containerRegistry (BCCE-6322).
+              #
+              # TO OVERRIDE THE DERIVE, pin a repository here: the suffix is appended only
+              # while the base is the unmodified chart name, so an explicit `bcce-cms-es9`
+              # stays `bcce-cms-es9` rather than becoming `bcce-cms-es9-es9`.
+              # AuditSafe is served IN-PROCESS by bcce-cms from 1.8.0. Search connectivity
+              # (BCCE-5706) is now OPTIONAL and driven entirely by whether a Search Resource
+              # (SEARCHCONFIG) is attached at provision time — if one is, the orchestrator's
+              # generic resource injection writes global.cp.resources.searchconfig.* here,
+              # which bcce-common's bcceCommon.search.* helpers read directly. Nothing
+              # static belongs in this shared recipe.
+              # REMOVED (BCCE-5706): the old chart-local `elasticsearch:` block
+              # (searchType/type/schema/port) that used to live here. Those are chart-level
+              # `elasticsearch.*` keys, which bcce-common's assertRemovedValues now hard-fails
+              # on post-rename ("Use global.search.searchType", etc.) — leaving this block in
+              # aborts the Helm render for EVERY BCCE 1.8.0 provision, not just search-related
+              # ones.
+              #
+              # AUTH MODE (updated 2026-09-09). The chart no longer forces authMode=apiKey in
+              # cp: it reads the Search Resource's own Authentication Type field, defaulting to
+              # apiKey exactly as CP does. Both modes are usable — apiKey needs an operator to
+              # mint the key out-of-band and hand-create a Secret holding Elasticsearch's
+              # `encoded` form, base64(id:api_key); basic needs a Secret named by the resource's
+              # basicAuthKey field holding exactly `username` and `password` (CP PRD).
+              #
+              # IMAGE VARIANT — CLOSED (BCCE-6322). This block used to say the variant was
+              # "still an open item, not something this recipe can pin … Helm cannot see the
+              # variant", tracked as BCCE-5706 open question Q4. BOTH HALVES ARE NOW WRONG,
+              # and the second one was the load-bearing claim: Helm CAN see it. The engine
+              # arrives on the SAME injected resource the search settings already come from
+              # (global.cp.resources.searchconfig.engine), so the chart derives the matching
+              # client itself — see the no-`image:` note above for the table. The engine the
+              # operator picks and the client compiled into the image can no longer disagree
+              # on a cp instance, which is what Q4 was about.
+              # The apiKey constraint that drove the old es9 pin is therefore satisfied
+              # structurally rather than by a literal: apiKey auth exists only in the ES9 CMS
+              # client (the es8 variant loud-fails on it by design, BCCE-6043), and an
+              # Elasticsearch Search Resource now always resolves to bcce-cms-es9. Basic auth
+              # has no such constraint. CP supports es9 and os only.
+              #
+              # INDEX. The Search Resource's Index field is optional and now selects the index
+              # MODE: set => one fixed index of exactly that name; blank => the legacy
+              # per-tenant monthly-rolling index. Same rule in standalone. Nothing to set here.
+            bcce-as:
+              enabled: true
+              # BCCE-5694 / D-1: explicit so the stale-base guard can compare this row. Value
+              # fixed at the chart default — see the note on bcce-cms above.
+              replicaCount: 1
+              # BCCE-5946: CP terminates TLS at the ingress, so run the admin-console
+              # backend as plain HTTP. LOAD-BEARING — bcce-as ships ssl.enabled=true by
+              # default in 1.8.0; MEASURED: omit this and the render ABORTS at
+              # charts/bcce-as/templates/ingress.yaml:18 "does not support backend-HTTPS".
+              ssl:
+                enabled: false
+              # BCCE-5757/5872: expose the admin console at <prefix>/<instance>/as.
+              # UNVERIFIED (see spec Risks): the AuditSafe transaction UI is believed to
+              # have moved under /as/dataviewer, which is why 1.8.0 has no `tas` route.
+              ingress:
+                enabled: true
+                pathSegment: as
+                rewriteMode: spa
+            bcce-pmp:
+              enabled: true
+              # BCCE-5694 / D-1: explicit so the stale-base guard can compare this row. Value
+              # fixed at the chart default — see the note on bcce-cms above. ⚠️ bcce-pmp ships
+              # NO values.schema.json, so nothing would have caught a wrong value here.
+              replicaCount: 1
+              # BCCE-5757/5872: expose PMP/TCM at <prefix>/<instance>/pmp
+              ingress:
+                enabled: true
+                pathSegment: pmp
+                rewriteMode: spa
+            # Phase 2 runtime tier — PROVISIONED, PARKED AT ZERO (BCCE-5694).
+            #
+            # enabled: true gives each service a Deployment, so bcce-cms reports a row for
+            # it instead of nothing at all — which is what makes a Start OFFERABLE on the
+            # Services & Health page. ⚠️ Offerable, not yet offered on every source: see the
+            # last note in this block. replicaCount: 0 is what
+            # makes the start the USER'S action: BCCE is a two-phase product — the config
+            # tier comes up, the user imports CSX / enters EMS details, and only then starts
+            # is → gs → ps by hand, in their own time. The phase is NEVER inferred.
+            #
+            # ⚠️ replicaCount: 0 IS NOT OPTIONAL. The umbrella defaults all eight subcharts
+            # to replicaCount: 1, so enabled: true alone would start the whole runtime tier
+            # at provision and break the two-phase model outright.
+            #
+            # ⚠️ GATED ON A PUBLISHED CHART CARRYING bcce-is's NEW SCHEMA FLOOR. bcce-is
+            # shipped values.schema.json replicaCount.minimum: 1 until BCCE-5694 lowered it
+            # to 0. The data plane validates against the PUBLISHED umbrella at the catalog's
+            # chartVersion, not the working tree — so landing this block against a chart
+            # older than 1.8.0-alpha.11 fails provisioning outright with
+            # `at '/replicaCount': minimum: got 0, want 1`.
+            #
+            # ⚠️ CORRECTED HERE (BCCE-5694): the previous comment claimed "LOAD-BEARING in
+            # 1.8.0: bcce-is and bcce-gs now default to enabled: TRUE (both were false in
+            # 1.7.x)" and justified these lines as render guards. MEASURED FALSE on bcce
+            # trunk — values.yaml carries bcce-is.enabled: false and bcce-gs.enabled: false
+            # (712a6c0fc flipped both back), so those gates were render-INERT, exactly like
+            # the fsrest one below still is.
+            #
+            # BCCE-6503: is/gs/ps parked at zero desired replicas read "stopped" on the CP, not
+            # red. CP renders a zero-replica service "stopped" only when package.json declares
+            # it `optional` (tp-cp-monitoring-service monitorAgentServer/dpCheckup.go:503); an
+            # `essential` one with no healthy replica is red (:644). So only bcce-cms and
+            # bcce-as - the config tier, which must always run - are `essential`, and every
+            # other service is `optional`. A default provision reads green.
+            #
+            # ⚠️ THE ACCEPTED COST: a gs/is that was STARTED and then loses every replica also
+            # reads "stopped", not red - on the CP, and in the BCCE instance roll-up, which
+            # counts essential services only. Telling "not started yet" from "died" needs a
+            # start phase the CP does not carry (a startsInPhase field through recipe ->
+            # orchestrator -> monitoring service). That ask was never filed under PCP-18485.
+            #
+            # ⚠️ The priorities are COPIED into each instance's metadata at provision time: an
+            # instance provisioned before BCCE-6503 keeps is/gs `essential` (and red while
+            # parked) until it is re-provisioned.
+            bcce-is:
+              enabled: true
+              replicaCount: 0
+            bcce-gs:
+              enabled: true
+              replicaCount: 0
+            bcce-ps:
+              enabled: true
+              replicaCount: 0
+            # Default-false already; listed explicitly so a future default flip cannot
+            # switch it on silently. Render-inert today. This is the APPLICABILITY axis —
+            # "this instance will never have it" — which is a different question from phase,
+            # and is why it does NOT move with the block above.
+            # NB it ships no values.schema.json, so if a later phase enables it without an
+            # image.tag there is no schema guard at all.
+            # BCCE-5694 / D-1: it carries `replicaCount: 1` too, even though `enabled: false`
+            # makes the key INERT today — it never becomes a row, so nothing reads it. It is
+            # here because a later wizard flip that enables it must find it already comparable
+            # by the stale-base guard, and a half-applied convention is the thing that decays.
+            # Value fixed at the chart default — see bcce-cms above.
+            # BCCE-6352: there is no bcce-cas block. CAS is not supported in BCCE on CP phase 1,
+            # so the recipe neither declares nor configures it; the umbrella's own default
+            # (bcce-cas.enabled: false) keeps it off.
+            fsrest:
+              enabled: false
+              replicaCount: 1
+      flags:
+        install: true
+        createNamespace: false
+        dependencyUpdate: true

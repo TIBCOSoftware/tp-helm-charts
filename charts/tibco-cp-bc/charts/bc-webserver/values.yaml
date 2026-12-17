@@ -1,0 +1,165 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# Global section will apply to this chart and all of its subcharts.
+global:
+  tibco:
+    containerRegistry:
+      url: ""
+      username: ""
+      password: ""
+      repository: ""
+      imagePullSecretName: ""
+    controlPlaneInstanceId: ""
+    enableResourceConstraints: true
+    serviceAccount: ""
+    logging:
+      fluentbit:
+        enabled: true
+        image:
+          name: "common-fluentbit"
+          registry: ""
+          repo: ""
+          tag: 5.1.5
+          pullPolicy: IfNotPresent
+        resources:
+          requests:
+            cpu: 50m
+            memory: 100Mi
+          limits:
+            cpu: 100m
+            memory: 150Mi
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+              - CAP_NET_RAW
+        probes:
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /api/v1/uptime
+              port: 2020
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+  external:
+    storage:
+      pvcName: "control-plane-pvc"
+    environment: ""
+
+config:
+  HTTP_REQUEST_TIMEOUT: "120000"
+  # Master switch for the web-server's own logging. Only a literal "false" turns it off — an
+  # unset, empty or malformed value keeps logging enabled. When off, no log file is created at
+  # all; start-up and crash messages are still printed so a failing pod stays diagnosable.
+  WEB_SERVER_LOG_ENABLED: "true"
+  # Logging threshold: DEBUG | INFO | WARN | ERROR. Replaces LOG_LEVEL (BCCE-6195/6200), which
+  # the chart pinned to a literal "INFO" and never exposed. An unrecognised value warns once at
+  # start-up and falls back to INFO — it does NOT enable DEBUG.
+  WEB_SERVER_LOG_LEVEL: "INFO"
+  BC_WEBSERVER_IMAGE_TAG: "058"
+  # "true" retains supplement uploads staged on the config PVC for the life of the
+  # instance; unset or anything else applies the web-server's 24h sweep. Left UNSET here on
+  # purpose — the env var is only rendered when it has a value, so the web-server's own default
+  # remains the one place "off" is defined. ⚠️ On, this retains EVERY staged upload.
+  BCCE_KEEP_STAGED_UPLOADS: ""
+  # Which source the BCCE instance pages (Services & Health, Overview) read runtime state from:
+  # "monitoring" is the monitoring-agent + o11y promQL path; "cms" is the BCCE-6226 CMS endpoint
+  # (GET /v1/instances/:id/services), which needs neither. An unrecognised value falls back to
+  # "monitoring" in the web-server.
+  #
+  # ⚠️ PREREQUISITE — the CMS path needs `pods: list` and `deployments: list` in the data-plane
+  # namespace, granted by dp-configure-namespace/templates/bcce-role.yaml (which ships from this
+  # same repo). Without that Role the endpoint answers 503 and every instance page loses its
+  # runtime data. Verified present on the DP this was enabled against.
+  #
+  # ⚠️ "monitoring" cannot verify configuration freshness: it carries no DESIRED replica counts,
+  # so the page's freshness guard reports NOT_APPLICABLE and applies updates unchecked
+  # (BCCE-6231). "cms" supplies them, which is what lets that guard function at all.
+  BCCE_INSTANCE_RUNTIME_SOURCE: "cms"
+
+replicaCount: 1
+
+hpa:
+  cpu: 70
+  memory: 70
+  maxReplicas: 3
+  minReplicas: 1
+
+volumes:
+  bcwebserver:
+    mountPath: /usr/share/nginx/html
+    subPath: integration
+
+# Pod Security Context configuration
+# This configuration ensures that the pod is run with non-root privileges for enhanced security.
+# The user, group, and filesystem group IDs are all set to 1000.
+# The filesystem group change policy is set to "Always", meaning the filesystem group is always set to the fsGroup.
+# The seccomp (secure computing mode) profile is set to RuntimeDefault, which means it uses the default profile provided by the runtime.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: "Always"
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  # It specifies that privilege escalation is not allowed for security reasons.
+  # Additionally, it drops all capabilities, which is a common security practice to minimize potential risks.
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+      - CAP_NET_RAW
+
+bcwebserver:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1024Mi
+
+probes:
+  readinessProbe:
+    httpGet:
+      scheme: HTTP
+      path: "/api/v1/version"
+      port: 4000
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 1
+    successThreshold: 1
+  livenessProbe:
+    httpGet:
+      scheme: HTTP
+      path: "/api/v1/version"
+      port: 4000
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    successThreshold: 1
+    failureThreshold: 1
+  startupProbe: {}
+
+nodeSelector:
+  kubernetes.io/os: linux
+
+affinity: {}
+
+tolerations: []
+
+#topologySpreadConstraints: []
