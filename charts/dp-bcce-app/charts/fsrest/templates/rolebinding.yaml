@@ -1,0 +1,28 @@
+{{- /*
+  [BCCE-4742] NO RoleBinding is created on cp, for the same reason as role.yaml: CP infra
+  binds the shared Data Plane service account to the per-DP `<dataPlaneId>-bcce` Role, and
+  that SA is what bcceCommon.serviceAccountName hands every pod spec in this mode.
+
+  THE GATE MUST MATCH role.yaml EXACTLY. A RoleBinding whose Role did not render is not an
+  apply-time error -- it is a binding to a non-existent Role that authorizes nothing and
+  reports nothing.
+
+  Standalone is untouched: rbac.create alone still decides, as before.
+*/ -}}
+{{- if and .Values.rbac.create (ne (include "bcceCommon.installMode" .) "cp") -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "fsrest.fullname" . }}
+  namespace: {{ include "fsrest.namespace" . }}
+  labels:
+    {{- include "fsrest.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "fsrest.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "fsrest.serviceAccountName" . }}
+    namespace: {{ include "fsrest.namespace" . }}
+{{- end }}

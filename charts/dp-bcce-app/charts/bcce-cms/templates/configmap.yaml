@@ -1,0 +1,226 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bcce-cms.fullname" . }}-configmap
+  namespace: {{ include "bcce-cms.namespace" . }}
+  labels:
+    {{- include "bcce-cms.labels" . | nindent 4 }}
+  {{- /*
+    BCCE-6147 (design §3.3, Design_Review_Artifact.md R2.7 item 1) — a RENDERED signal for the
+    "client-cert material configured but mTLS is off, so it is unused" case, alongside (not
+    instead of) the NOTES.txt warning below. NOTES.txt emits zero bytes under `helm template`
+    (measured) — invisible to CI, GitOps renders and `--show-only` diffs, which is inadequate as
+    the SOLE signal for a silent security-relevant downgrade. This annotation lands in
+    `helm template` output, `kubectl get -o yaml` and GitOps diffs, and does not block the render
+    either way. Same predicate as the NOTES.txt block — standalone, mTLS resolves off, and at
+    least one client-identity key (reference OR create mode) resolves non-blank.
+  */ -}}
+  {{- if and (ne (include "bcceCommon.installMode" .) "cp") (eq (include "bcce-cms.searchMtlsEnabled" .) "false") (or (include "bcce-cms.searchMtlsClientPrivateKeySecretKey" .) (include "bcce-cms.searchMtlsClientCertSecretKey" .)) }}
+  annotations:
+    bcce.tibco.com/search-mtls-material-unused: "true"
+  {{- end }}
+  # schemaInit hooks removed
+data:
+  # Max bcce login calls per second from each pod
+  bcce.rest.rate.limit: {{ .Values.bcce.rest.rateLimit | quote }}
+  
+  # Database configuration
+  {{- /*
+    ⚠ BCCE-6036's note here said this key was MODE-INVARIANT and carried "no cp
+    gate because there is nothing left for a gate to switch between". BCCE-5896
+    MADE that distinction exist, so the claim is retired: profile is now
+    mode-branched like url/driver/username/password, and only showSql and
+    hikariPoolSize remain mode-invariant in this block.
+
+    KNOWN GAP CLOSED — BCCE-5896, the third arrival. BCCE-6029 deferred it to
+    BCCE-6036, BCCE-6036 deferred it again, and the note left here said a third
+    deferral was the signal to stop punting and own it outright. It is now
+    derived: bcceCommon.db.springProfile reads global.database.profile if set
+    (explicit wins, both modes) and otherwise — IN cp MODE ONLY — takes DBCONFIG's
+    persistenceType, translating the one name the two vocabularies spell
+    differently, mssql -> sqlserver. The shipped "mysql" default is gone.
+
+    ⚠ THE DERIVATION IS cp-ONLY BEHAVIOUR BY DECISION (Shiv, 2026-09-21), gated on
+    installMode rather than on the presence of the DBCONFIG tree. A standalone
+    install MUST therefore state the dialect: blank is a hard render error there
+    even if a dbconfig tree happens to be present. See the helper — Ground rule 3
+    is knowingly overridden there, not missed.
+
+    Both reasons the earlier tickets declined it are answered rather than
+    ignored. (1) It DOES change cp-mode rendered output for any non-MySQL
+    DBCONFIG — that is the point, and BCCE-5896 accepts it deliberately where
+    BCCE-6036's byte-identical-cp constraint could not. (2) The enum mapping had
+    a product decision taken: mssql -> sqlserver, and postgres passes through
+    UNMAPPED on purpose (Shiv, 2026-09-21) so QA observes AuditSafe's real
+    behaviour instead of the chart hiding it. See the helper for why.
+
+    Scope note: 1.8.0 folded AuditSafe DS into bcce-cms, so this key serves the
+    consolidated dataserver. The consolidated WEBSERVER lives in bcce-as, which
+    emits no spring_profiles_active at all and therefore still falls back to
+    DBType.mysql in code — a separate instance of this same defect, deliberately
+    NOT fixed here.
+  */}}
+  # Spring profile selecting the active database dialect: mysql | oracle | sqlserver | postgres
+  # BLANK IN VALUES = DERIVED from the cp Database Resource — see above.
+  spring_profiles_active: {{ include "bcceCommon.db.springProfile" . | quote }}
+  {{- /*
+    BCCE-5906 / BCCE-6029: the URL and driver come from the umbrella's DB
+    ConfigMap in BOTH modes, mapped onto these same property names as explicit env
+    entries in the Deployment. They are deliberately not emitted here — there is
+    no chart-level database.url/driver left to read, and duplicating them would
+    leave the pod relying on env-beats-envFrom precedence to pick a winner.
+
+    BCCE-6036: the two keys below moved to global.database.* alongside profile.
+    They are tuning, not connection, so they are NOT carried on the umbrella's DB
+    ConfigMap with the url and driver — they stay plain entries in this per-service
+    ConfigMap and are read straight from the global tier. bcce-cms is their only
+    consumer; is and ps have no equivalent setting to wire.
+  */}}
+  cms.show.sql: {{ .Values.global.database.showSql | quote }}
+  cms.hikari.poolSize: {{ .Values.global.database.hikariPoolSize | quote }}
+  
+  # Server configuration
+  cms.server.port: {{ .Values.cms.server.port | quote }}
+  
+  # UAC configuration
+  cms.disableuac: {{ .Values.cms.disableUac | quote }}
+  
+  # BCCE installation configuration
+  bcce.installation.prefix: {{ .Values.bcce.installation.prefix | quote }}
+  bcce.installation.name: {{ .Values.bcce.installation.name | quote }}
+  
+  # Admin password expiry configuration
+  # If month <= 0 or month > 240, it will be set to 240 months
+  # The default is 6 months
+  bcce.admin.pwd.expired.month: {{ .Values.bcce.admin.pwdExpiredMonth | quote }}
+
+  # TCTA rate limit
+  tcta_rest_rate_limit: {{ .Values.tcta.restRateLimit | quote }}
+
+  # TAS resend delay (minutes)
+  tas_resend_delay_time: {{ .Values.tas.resendDelayTime | quote }}
+
+  # Elasticsearch / OpenSearch configuration
+  {{- /*
+    BCCE-6042: source re-tiered to global.elasticsearch.* (bcce-cms is the sole
+    consumer either way). ConfigMap KEY NAMES are frozen — they are unchanged
+    from before this move. elasticsearch_schema is the one frozen-name exception
+    worth calling out explicitly: the VALUES-TIER field was renamed to `scheme`,
+    but this wire-level key and the Java @Value binding it feeds stay
+    elasticsearch_schema/elasticsearch.schema, because
+    ElasticSearchConfig.java/OpenSearchConfig.java bind that property with NO
+    default — renaming the ConfigMap key would crash-loop CMS at Spring context
+    refresh.
+
+    opensearch_ssl_host_verification USED TO bind to a Spring property nothing produced
+    (opensearch.ssl.host.verification — ElasticSearchConfig/OpenSearchConfig actually read
+    elasticsearch.ssl.host.verification). BCCE-6048 fixes this by dual-emitting the value
+    under both its frozen, values-facing key (kept for continuity) and the correctly-named
+    key the code actually binds.
+
+    elasticsearch_auth_mode (BCCE-6043) is new and was named so its dot-
+    transform (elasticsearch.auth.mode) actually matches this key.
+
+    BCCE-5706: source re-tiered to the mode-aware bcceCommon.search.* helpers
+    (global.elasticsearch -> global.search). New that ticket: elasticsearch_mtls_enabled,
+    elasticsearch_validate_certificate, elasticsearch_include_system_trust (§3.3/§3.7) — no
+    legacy key to freeze, so these are named plainly.
+
+    BCCE-6140 (design §3.3/§7.2) — elasticsearch_type/elasticsearch_verification DELETED.
+    They carried global.search.type, itself retired outright (D2): PEM is the only trust
+    mechanism on both engines now (D1), so OpenSearchClient's ESType switch these two keys
+    fed is deleted too, and global.search.type hard-fails at render time on any value
+    (bcceCommon.assertRemovedGlobals) rather than reaching this ConfigMap. Also new this
+    ticket: elasticsearch_mtls_enabled below now resolves through bcce-cms.searchMtlsEnabled,
+    not bcceCommon.search.mtlsEnabled directly, so it reflects the search-cert CREATE mode
+    (§5.3) as well as the original reference mode.
+
+    BCCE-6140 (design §2.1/§7.3, P3) — the search_* keys below are NEW, following the
+    BCCE-6047/6048 dual-emit precedent already in this block (opensearch_ssl_host_verification/
+    elasticsearch_ssl_host_verification above). Every frozen elasticsearch_* / opensearch_* key
+    stays exactly as it was — this is additive, not a replace — but every one of them now also
+    has a search_*-named twin, so ElasticSearchConfig/OpenSearchConfig's search.* nested-default
+    aliases (§2.1) have a value to resolve under the new name without waiting on the old one.
+    search_type is NOT duplicated — it is already named in the new namespace and is unchanged
+    (§2.1: "search.type (unchanged — engine selector)"). search_schema/search_host/search_port
+    stay frozen (the ※ no-inner-default bindings, §2.1) precisely because they have no default —
+    dual-emitting search_scheme/search_host/search_port alongside them lets the ALIAS satisfy
+    that no-default constraint via the new name, without ever renaming the frozen wire-level key
+    a bare Spring @Value binds directly.
+  */}}
+  search_type: {{ include "bcceCommon.search.searchType" . | quote }}
+  {{- /* BCCE-6370: rdbms has no search engine — search_type is the only search key CMS needs
+         (its ES/OS config beans are @ConditionalOnProperty on search.type and never load). */}}
+  {{- if ne (include "bcceCommon.search.isRdbms" .) "true" }}
+  elasticsearch_schema: {{ include "bcceCommon.search.scheme" . | quote }}
+  search_scheme: {{ include "bcceCommon.search.scheme" . | quote }}
+  elasticsearch_host: {{ include "bcceCommon.search.host" . | quote }}
+  search_host: {{ include "bcceCommon.search.host" . | quote }}
+  elasticsearch_port: {{ include "bcceCommon.search.port" . | quote }}
+  search_port: {{ include "bcceCommon.search.port" . | quote }}
+  opensearch_ssl_host_verification: {{ include "bcceCommon.search.hostnameVerification" . | quote }}
+  elasticsearch_ssl_host_verification: {{ include "bcceCommon.search.hostnameVerification" . | quote }}
+  search_hostname_verification: {{ include "bcceCommon.search.hostnameVerification" . | quote }}
+  elasticsearch_auth_mode: {{ include "bcceCommon.search.authMode" . | quote }}
+  search_auth_mode: {{ include "bcceCommon.search.authMode" . | quote }}
+  elasticsearch_fixed_index_mode: {{ include "bcceCommon.search.fixedIndexMode" . | quote }}
+  search_fixed_index_mode: {{ include "bcceCommon.search.fixedIndexMode" . | quote }}
+  elasticsearch_index: {{ include "bcceCommon.search.index" . | quote }}
+  search_index: {{ include "bcceCommon.search.index" . | quote }}
+  elasticsearch_mtls_enabled: {{ include "bcce-cms.searchMtlsEnabled" . | quote }}
+  search_mtls_enabled: {{ include "bcce-cms.searchMtlsEnabled" . | quote }}
+  elasticsearch_validate_certificate: {{ include "bcceCommon.search.validateCertificate" . | quote }}
+  search_validate_certificate: {{ include "bcceCommon.search.validateCertificate" . | quote }}
+  elasticsearch_include_system_trust: {{ include "bcceCommon.search.includeSystemTrust" . | quote }}
+  search_include_system_trust: {{ include "bcceCommon.search.includeSystemTrust" . | quote }}
+  {{- /* BCCE-6306: AuditSafe transaction-write refresh policy (WAIT_UNTIL|IMMEDIATE|NONE),
+         dual-emitted under the search_ and elasticsearch_ names per the BCCE-6140 twin
+         convention above. The helper never emits blank (default WAIT_UNTIL), so the DAO's
+         @Value binding never WARNs. */}}
+  elasticsearch_refresh_policy: {{ include "bcceCommon.search.refreshPolicy" . | quote }}
+  search_refresh_policy: {{ include "bcceCommon.search.refreshPolicy" . | quote }}
+  {{- /*
+    BCCE-6043 (R10-2): this fail() is MANDATORY, not a nice-to-have — render-time beats
+    pod-runtime for an operator-fixable error. It is necessary but NOT sufficient on its own:
+    the only search-engine knob Helm can see is searchType (elasticsearch|opensearch) — which
+    es8/es9 *client build variant* is deployed is chosen at image-build time
+    (search_server_version=es8|es9|os, build/config/configuration.properties) and is
+    invisible to helm template. So "searchType: opensearch + authMode: apiKey" is catchable
+    here; "an es8 image + searchType: elasticsearch + authMode: apiKey" is NOT catchable in
+    Helm, ever — that combination can only be caught in Java (CMS/es8/ElasticSearchClient.java's
+    own guard). The two guards are complements, not alternatives.
+
+    Gated on authMode being explicitly "apiKey", not merely non-"basic" — fail() aborts the
+    entire umbrella render, so a loose condition (e.g. ne authMode "basic") would abort every
+    render for any future third authMode value, or for unset/blank inputs handled elsewhere.
+
+    BCCE-5706: both guards below now read through the mode-aware helpers (bcceCommon.search.*)
+    instead of raw .Values.global.elasticsearch.*, so they see the SAME resolved value the
+    ConfigMap keys above do, in either install mode — this is Revision 2's B2 fix, renamed.
+  */}}
+  {{- if eq (include "bcceCommon.search.authMode" .) "apiKey" }}
+  {{- if eq (include "bcceCommon.search.searchType" .) "opensearch" }}
+  {{- fail "BCCE: global.search.authMode=apiKey is not supported with searchType=opensearch. OpenSearch's security plugin has no API-Key authenticator before version 3.7, and OpenSearch is basic-auth only in BCCE by policy (BCCE-6140 design D4) — this is not a temporary gap awaiting a follow-up. ES9 supports API-Key auth today. Set authMode to \"basic\", or searchType to \"elasticsearch\"." }}
+  {{- end }}
+  {{- end }}
+  {{- /*
+    BCCE-5706 (C15, 2026-09-09): the "fixedIndexMode=true requires index" fail that used to sit
+    here is GONE, because that state is now unrepresentable. fixedIndexMode is DERIVED from the
+    index being non-blank, so `true` with no name cannot occur — the guard could only ever have
+    fired on a contradiction the resolver no longer allows. Dead code that claims to guard
+    something is worse than no code, so it was deleted rather than left as belt-and-braces.
+
+    The regex below is now the load-bearing guard for this value, and it covers MORE ground than
+    before: it is reached whenever an index is supplied from EITHER source, so it now validates
+    CP-supplied names too. That matters — CP's `index` field ships `regex: ""` (the validation
+    slot exists and is empty), so an operator can type "MyIndex" or "orders-*" into the CP form,
+    pass its validation, and arrive here. Failing at render is the right answer; getting the CP
+    to populate that regex would be better still, and is filed as a candidate PCP.
+  */}}
+  {{- if eq (include "bcceCommon.search.fixedIndexMode" .) "true" }}
+  {{- $idx := include "bcceCommon.search.index" . }}
+  {{- if not (regexMatch "^[a-z0-9][a-z0-9_.-]*$" $idx) }}
+  {{- fail "BCCE: global.search.index must be a literal lowercase COMPLETE index name matching ^[a-z0-9][a-z0-9_.-]*$ (no wildcards * or ?, no commas, no uppercase, no leading -/_/+, no ES-reserved characters). Under fixedIndexMode=true this value IS the entire, final index name — no tenant subId or monthly-rollover suffix is ever appended to it (see BCCE-6044's design doc §1.2) — so a wildcard or pattern value here would defeat CMS's isManagedIndex() equality check and/or be rejected outright by the search backend's createIndex()/verifyIndex() calls at startup (§4.2)." }}
+  {{- end }}
+  {{- end }}
+  {{- end }}

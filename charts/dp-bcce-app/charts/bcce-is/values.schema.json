@@ -1,0 +1,129 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BCCE Interior Server (IS) Configuration Schema",
+  "type": "object",
+  "required": [
+    "resources"
+  ],
+  "properties": {
+    "labels": {
+      "type": "object",
+      "description": "Chart-level labels, merged with global.labels by bcceCommon.objectLabels onto the metadata of every object this chart renders (never onto pod templates). Add-only: chart-owned keys — helm.sh/chart, app.kubernetes.io/{name,instance,version,managed-by,part-of,component,instance-name}, bcce.tibco.com/instance and every platform.tibco.com/* key — cannot be set here, and a render that tries fails, naming the key (BCCE-6247).",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "annotations": {
+      "type": "object",
+      "description": "Chart-level annotations (merged with global annotations if umbrella deployed)",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 0,
+      "title": "Pod Replica Count",
+      "description": "BCCE-5694 lowered this floor from 1 to 0, and it was the hard blocker: at minimum: 1 helm REJECTED the render before any template ran (at '/replicaCount': minimum: got 0, want 1), so the CP recipe could not park the service at all. BCCE is a two-phase product -- the configuration tier (bcce-cms, bcce-as) starts first, the user imports CSX / enters EMS details, and only then starts the runtime tier by hand. bcce-is is enabled at provision so it HAS a Deployment, which is what makes bcce-cms report a row for it and the Services & Health page offer a Start, and parked at replicaCount: 0 so the start stays the USER'S action. The phase is never inferred. ⚠ minimum: 0 does NOT mean CP will render the instance as 'stopped': the catalog marks bcce-is monitoringPriority 'essential', and CP reports an essential service at zero desired replicas as RED. That is the known and accepted cost of keeping is/gs honestly essential (BCCE-5694 option B); the CP-side fix is the startsInPhase ask under PCP-18485. The offerable space lives in web-server/update-rules/bcce-update-rules.js REPLICA_LIMITS, which authors min: 0 / stoppable: true for this chart; the schema only sets the renderable space."
+    },
+    "restartedAt": {
+      "type": "string",
+      "title": "Restart nonce",
+      "description": "Server-stamped RFC-3339 timestamp. Changing it changes the pod template and rolls the Deployment; it configures nothing. Written only by the BCCE webserver's applyRestart (BCCE-5717)."
+    },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "description": "Optional: leave unset to inherit global.imageTag. BCCE-6027 moved the non-empty check to bcceCommon.imageTag, which accepts either value and fails the render if neither is set — a schema cannot see the global tier."
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "Kubernetes resource requests and limits (REQUIRED, BCCE-6131 — bcce-is previously had no resources node in this schema at all).",
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory request (e.g., 2560Mi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU request (e.g., 500m)",
+              "minLength": 1
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "required": ["memory", "cpu"],
+          "properties": {
+            "memory": {
+              "type": "string",
+              "description": "Memory limit (e.g., 4096Mi)",
+              "minLength": 1
+            },
+            "cpu": {
+              "type": "string",
+              "description": "CPU limit (e.g., 1000m)",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "javaOpts": {
+      "type": "string",
+      "description": "Java options to pass to the JVM (BCCE-6131). Consumed by bcceCommon.renderEnvWithJavaTZ."
+    },
+    "logging": {
+      "type": "object",
+      "description": "BCCE-4941: per-service log-level overrides. Empty string = inherit global.logging.* (INFO/ERROR if that's also unset). A non-empty value here wins over the global switch.",
+      "properties": {
+        "rootLevel": {
+          "type": "string",
+          "description": "The Root logger / BCCE's own code. Effective default: INFO."
+        },
+        "frameworkLevel": {
+          "type": "string",
+          "description": "The FOUR controllable third-party loggers: org.springframework.transaction, org.springframework.orm.jpa, org.hibernate, org.hibernate.orm.connections.pooling. Effective default: ERROR. This chart pins only those four; its log4j2.xml has no Tomcat/JDK JUL loggers."
+        }
+      }
+    }
+  }
+  ,
+  "anyOf": [
+    {
+      "required": ["global"],
+      "properties": {
+        "global": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "imageRegistry": { "type": "string" },
+            "imagePullSecrets": { "type": "array" },
+            "registryCredentials": { "type": "object" },
+            "helperImages": { "type": "object" }
+          }
+        }
+      }
+    },
+    {
+      "required": [],
+      "properties": {
+        "imageCredentials": { "type": "object" }
+      }
+    }
+  ]
+}
