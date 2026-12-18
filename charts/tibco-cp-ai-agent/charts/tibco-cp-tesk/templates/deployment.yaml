@@ -1,0 +1,145 @@
+{{- if .Values.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tibco-cp-tesk.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-tesk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runtime
+spec:
+  replicas: {{ .Values.replicaCount }}
+  # In-memory MCP sessions and one in-process Jobs scheduler: never run two pods at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "tibco-cp-tesk.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runtime
+  template:
+    metadata:
+      labels:
+        {{- include "tibco-cp-tesk.labels" . | nindent 8 }}
+        app.kubernetes.io/component: runtime
+        {{- if .Values.embedding.provider }}
+        networking.platform.tibco.com/internet-egress: enable
+        {{- end }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      {{- with (include "tibco-cp-tesk.service-account-name" .) }}
+      serviceAccountName: {{ . }}
+      {{- end }}
+      imagePullSecrets:
+        - name: {{ include "tibco-cp-tesk.container-registry.secret" . }}
+      securityContext:
+        {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
+      initContainers:
+        # Schema bootstrap from TESK's own image (v4-schema.sql ships inside it). Idempotent:
+        # every statement is IF NOT EXISTS / converging, so it runs safely on every start.
+        - name: schema-bootstrap
+          image: {{ include "tibco-cp-tesk.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          workingDir: /app
+          # The runtime image has no shell: node runs the bootstrap CLI and retries until Postgres accepts it.
+          command: [{{ .Values.image.nodeBinary | quote }}, "-e"]
+          args:
+            - |
+              const { spawnSync } = require('node:child_process');
+              for (let i = 1; i <= 60; i++) {
+                const r = spawnSync(process.execPath, ['packages/cli/dist/index.js', 'db', 'bootstrap'], { stdio: 'inherit' });
+                if (r.status === 0) process.exit(0);
+                console.error(`[tesk] waiting for postgres (${i})`);
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+              }
+              console.error('[tesk] schema bootstrap failed after 60 attempts');
+              process.exit(1);
+          env:
+            {{- include "tibco-cp-tesk.db.env" . | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: tesk
+          image: {{ include "tibco-cp-tesk.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - {name: TESK_PROFILE, value: {{ .Values.env.profile | quote }}}
+            - {name: SERVER_HOST, value: "0.0.0.0"}
+            - {name: SERVER_PORT, value: {{ .Values.service.restPort | quote }}}
+            - {name: MCP_HOST, value: "0.0.0.0"}
+            - {name: MCP_PORT, value: {{ .Values.service.mcpPort | quote }}}
+            - {name: MCP_PATH, value: {{ .Values.service.mcpPath | quote }}}
+            - {name: TESK_MCP_SESSION_IDLE_TIMEOUT_MS, value: {{ .Values.env.mcpSessionIdleTimeoutMs | quote }}}
+            - {name: TESK_APM_DOCUMENT_PROCESSING_JOBS_ENABLED, value: {{ .Values.env.apmDocumentProcessingJobsEnabled | quote }}}
+            {{- include "tibco-cp-tesk.db.env" . | nindent 12 }}
+            {{- if .Values.facts.enabled }}
+            {{- $svc := include "tibco-cp-tesk.fullname" . }}
+            {{- $port := .Values.service.restPort }}
+            {{- $hosts := .Values.facts.trustedHosts }}
+            {{- if not $hosts }}
+            {{- $hosts = list (printf "%s:%v" $svc $port) (printf "%s.%s.svc:%v" $svc .Release.Namespace $port) (printf "%s.%s.svc.cluster.local:%v" $svc .Release.Namespace $port) }}
+            {{- end }}
+            - {name: TESK_FACTS_COLLECTION_ENABLED, value: "true"}
+            - {name: TESK_FACTS_COLLECTION_CP_HOST, value: {{ default (printf "tp-cp-web-server.%s.svc.cluster.local" .Release.Namespace) .Values.facts.cpHost | quote }}}
+            - {name: TESK_FACTS_COLLECTION_CP_PORT, value: {{ .Values.facts.cpPort | quote }}}
+            - {name: TESK_FACTS_COLLECTION_COLLECTOR_DIR, value: {{ .Values.facts.collectorDir | quote }}}
+            - {name: TESK_FACTS_COLLECTION_OUTPUT_ROOT, value: {{ .Values.facts.outputRoot | quote }}}
+            - {name: TESK_FACTS_COLLECTION_MAX_CONCURRENT, value: {{ .Values.facts.maxConcurrent | quote }}}
+            - {name: TESK_FACTS_COLLECTION_TRUSTED_HOSTS, value: {{ join "," $hosts | quote }}}
+            {{- if .Values.facts.scopeBindings }}
+            - {name: TESK_FACTS_SCOPE_BINDINGS, value: {{ .Values.facts.scopeBindings | toJson | quote }}}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.auth.mcpBearerRequired }}
+            - name: TESK_MCP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tibco-cp-tesk.secret.name" . }}
+                  key: TESK_MCP_AUTH_TOKEN
+            {{- end }}
+            {{- with .Values.embedding }}
+            {{- if .provider }}
+            - {name: TESK_FINDENTITIES_EMBEDDING_PROVIDER, value: {{ .provider | quote }}}
+            - {name: TESK_FINDENTITIES_EMBEDDING_MODEL, value: {{ required "embedding.model is required when embedding.provider is set" .model | quote }}}
+            - {name: TESK_FINDENTITIES_EMBEDDING_VERSION, value: {{ required "embedding.version is required when embedding.provider is set" .version | quote }}}
+            - {name: TESK_FINDENTITIES_EMBEDDING_DIMENSIONS, value: {{ required "embedding.dimensions is required when embedding.provider is set" .dimensions | quote }}}
+            - {name: TESK_FINDENTITIES_EMBEDDING_ENDPOINT, value: {{ required "embedding.endpoint is required when embedding.provider is set" .endpoint | quote }}}
+            - name: TESK_FINDENTITIES_EMBEDDING_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "embedding.apiKeySecret.name is required when embedding.provider is set" .apiKeySecret.name }}
+                  key: {{ .apiKeySecret.key }}
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: rest
+              containerPort: {{ .Values.service.restPort }}
+            - name: mcp
+              containerPort: {{ .Values.service.mcpPort }}
+          startupProbe:
+            httpGet: {path: /healthz, port: rest}
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: {path: /healthz, port: rest}
+            periodSeconds: 15
+          readinessProbe:
+            httpGet: {path: /readyz, port: rest}
+            periodSeconds: 10
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

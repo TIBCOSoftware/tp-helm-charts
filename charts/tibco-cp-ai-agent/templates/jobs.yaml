@@ -1,0 +1,203 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- $engine := include "tibco-cp-ai-agent.db.engine" . }}
+{{- if .Values.global.tibco.manageDbSchema }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "tibco-cp-ai-agent.consts.appName" . }}-db-setup-{{ randAlphaNum 4 | lower }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-ai-agent.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600 # Remove the job 1 hour after completion
+  template:
+    metadata:
+      name: {{ include "tibco-cp-ai-agent.consts.appName" . }}-db-setup
+      labels:
+        {{- include "tibco-cp-ai-agent.labels" . | nindent 8 }}
+        networking.platform.tibco.com/kubernetes-api: enable
+        networking.platform.tibco.com/cluster-egress: enable
+        networking.platform.tibco.com/internet-egress: enable
+        networking.platform.tibco.com/database-egress: enable
+    spec:
+      {{- if .Values.global.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "tibco-cp-ai-agent.service-account-name" . }}
+      nodeSelector:
+        kubernetes.io/os: linux
+      restartPolicy: Never
+      {{- if (include "tibco-cp-ai-agent.container-registry.secret" .) }}
+      imagePullSecrets:
+        - name: {{ include "tibco-cp-ai-agent.container-registry.secret" . }}
+      {{- end }}
+      containers:
+      - name: ai-agent-db-setup
+        {{- if .Values.global.containerSecurityContext }}
+        securityContext:
+          {{- toYaml .Values.global.containerSecurityContext | nindent 10 }}
+        {{- end }}
+        image: {{ include "tibco-cp-ai-agent.image.registry" .}}{{"/"}}{{ include "tibco-cp-ai-agent.image.repository" .}}{{"/"}}{{ .Values.global.tibco.commonImages.cpScripts.name }}:{{ .Values.global.tibco.commonImages.cpScripts.tag }}
+        imagePullPolicy: {{ default "IfNotPresent" .Values.global.tibco.commonImages.cpScripts.pullPolicy }}
+        env:
+        - name: DB_PREFIX
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+        {{- if eq $engine "oracle" }}
+        {{- /* The Oracle arm, after the MCP Hub schema Job. DB_TYPE is what
+               db-helper.bash routes on; EXPECTED_DB_TYPE is the engine this Job was rendered
+               for, compared in the command below. No ORACLE_PASSWORD: that per-service
+               credential (aiagent-oracle-credential) is created BY this Job's runner. */}}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBType
+              optional: true
+        - name: EXPECTED_DB_TYPE
+          value: "oracle"
+        - name: ORACLE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBHost
+        - name: ORACLE_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBPort
+        - name: MASTER_ORACLE_USER
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: USERNAME
+        - name: MASTER_ORACLE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: PASSWORD
+        - name: MASTER_ORACLE_SERVICE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBName
+        {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+        - name: ORACLE_SERVICE_ALIAS_MODE
+          value: {{ . | quote }}
+        {{- end }}
+        - name: ORACLE_TARGET_CHART_VERSION
+          value: {{ include "tibco-cp-ai-agent.db.oracleTargetVersion" . | quote }}
+        {{- /* The TLS-mode pair for the preflight below. DB_SSL_MODE itself is
+               already projected on both engines further down. */}}
+        {{- include "tibco-cp-ai-agent.db.oracleTls.preflightEnv" . | nindent 8 }}
+        {{- else }}
+        {{- /* db-helper.bash routes on DB_TYPE (main's router contract for charts that ship an
+               Oracle corpus). optional: a PostgreSQL install's own ConfigMap has no DBType
+               key, and db-helper.bash reads an absent or empty DB_TYPE as postgres. */}}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBType
+              optional: true
+        - name: PGHOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBHost
+        - name: PGPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBPort
+        - name: MASTER_PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: USERNAME
+        - name: MASTER_PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: PASSWORD
+        - name: MASTER_PGDATABASE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBName
+        {{- end }}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: AWS_REGION
+          value: {{ .Values.global.tibco.region }}
+        - name: ENVIRONMENT_TYPE
+          value: {{ (.Values.global.external.environment | lower) }}
+        {{- if eq $engine "oracle" }}
+        - name: ORACLE_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/oracle/tibco-cp-ai-agent
+        {{- else }}
+        - name: PSQL_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/postgres/tibco-cp-ai-agent
+        {{- end }}
+        - name: BASE_SCRIPTS_LOCATION
+          value: /opt/tibco/base/scripts
+        - name: DB_SSL_MODE
+          value: {{ .Values.global.external.db_ssl_mode }}
+        - name: DB_SSL_CERT_SECRET_NAME
+          value: {{ .Values.global.tibco.db_ssl_root_cert_secretname }}
+        command:
+          - "/bin/bash"
+          - "-c"
+          - |
+        {{- if eq $engine "oracle" }}
+            # Stop with one line naming both settings when the Control Plane's engine
+            # (DBType) and this chart's (global.external.db_type) disagree, rather than handing
+            # Oracle settings to the PostgreSQL helper. Then the same for the TLS mode.
+            if [ "${DB_TYPE:-postgres}" != "$EXPECTED_DB_TYPE" ]; then
+              echo "ERROR: the control plane database engine is '${DB_TYPE:-postgres}' (DBType in ConfigMap {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}) but this chart rendered its '$EXPECTED_DB_TYPE' environment (global.external.db_type). Set both to the same engine."
+              exit 3
+            fi
+            {{- include "tibco-cp-ai-agent.db.oracleTls.preflight" (dict "phase" "install") | nindent 12 }}
+            /opt/tibco/tsc/scripts/db-helper.bash manageDbSchema "$ORACLE_TARGET_CHART_VERSION"
+        {{- else }}
+            # Check the DB_SSL_MODE
+            if [ $DB_SSL_MODE == "disable"  ]; then
+              echo "No certificate check required. Proceeding"
+            else
+              # Check if the Kubernetes secret exists (using kubectl)
+              if [ -z $DB_SSL_CERT_SECRET_NAME ]; then
+                echo "ERROR: The value for global.tibco.db_ssl_root_cert_secretname cannot be empty when ssl mode is set to $DB_SSL_MODE. Exiting"
+                exit 1
+              else
+                #If the SSL_MODE is not disable then check the presence of the DB SSL secret in the namespace
+                if kubectl get secret $DB_SSL_CERT_SECRET_NAME >/dev/null 2>&1; then
+                    echo "Kubernetes secret $DB_SSL_CERT_SECRET_NAME found. Proceeding..."
+                  else
+                    echo "ERROR: Certificate secret $DB_SSL_CERT_SECRET_NAME not found. Exiting."
+                    exit 2
+                fi
+              fi
+            fi
+            /opt/tibco/tsc/scripts/db-helper.bash upgrade
+        {{- end }}
+        volumeMounts:
+        - name: tmp-volume
+          mountPath: /tmp
+        {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-ai-agent.db.oracleTls.runnerVolumeMount" . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-ai-agent.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
+{{- end }}

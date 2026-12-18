@@ -1,0 +1,183 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- $engine := include "tibco-cp-ai-agent.db.engine" . }}
+{{- if .Values.global.tibco.manageDbSchema }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "tibco-cp-ai-agent.consts.appName" . }}-db-cleanup-{{ randAlphaNum 4 | lower }}
+  annotations:
+    "helm.sh/hook": post-delete
+    "helm.sh/hook-weight": "10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-ai-agent.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600 # Remove the job 1 hour after completion
+  template:
+    metadata:
+      name: {{ include "tibco-cp-ai-agent.consts.appName" . }}-db-cleanup
+      labels:
+        {{- include "tibco-cp-ai-agent.labels" . | nindent 8 }}
+        networking.platform.tibco.com/kubernetes-api: enable
+        networking.platform.tibco.com/cluster-egress: enable
+        networking.platform.tibco.com/internet-egress: enable
+        networking.platform.tibco.com/database-egress: enable
+    spec:
+      {{- if .Values.global.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "tibco-cp-ai-agent.service-account-name" . }}
+      nodeSelector:
+        kubernetes.io/os: linux
+      restartPolicy: Never
+      {{- if (include "tibco-cp-ai-agent.container-registry.secret" .) }}
+      imagePullSecrets:
+        - name: {{ include "tibco-cp-ai-agent.container-registry.secret" . }}
+      {{- end }}
+      containers:
+      - name: ai-agent-db-cleanup
+        {{- if .Values.global.containerSecurityContext }}
+        securityContext:
+          {{- toYaml .Values.global.containerSecurityContext | nindent 10 }}
+        {{- end }}
+        image: {{ include "tibco-cp-ai-agent.image.registry" .}}{{"/"}}{{ include "tibco-cp-ai-agent.image.repository" .}}{{"/"}}{{ .Values.global.tibco.commonImages.cpScripts.name }}:{{ .Values.global.tibco.commonImages.cpScripts.tag }}
+        imagePullPolicy: {{ default "IfNotPresent" .Values.global.tibco.commonImages.cpScripts.pullPolicy }}
+        env:
+        - name: DB_PREFIX
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+        {{- if eq $engine "oracle" }}
+        {{- /* The Oracle arm, after the MCP Hub cleanup Job. DB_TYPE is the
+               rendered engine rather than a ConfigMap read, and every reference is optional:
+               this post-delete hook can run after the ConfigMap and Secret are gone. */}}
+        - name: DB_TYPE
+          value: "oracle"
+        - name: ORACLE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBHost
+              optional: true
+        - name: ORACLE_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBPort
+              optional: true
+        - name: MASTER_ORACLE_SERVICE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBName
+              optional: true
+        {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+        - name: ORACLE_SERVICE_ALIAS_MODE
+          value: {{ . | quote }}
+        {{- end }}
+        - name: MASTER_ORACLE_USER
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: USERNAME
+              optional: true
+        - name: MASTER_ORACLE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: PASSWORD
+              optional: true
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: AWS_REGION
+          value: {{ .Values.global.tibco.region }}
+        - name: DELETE_DB_ON_UNINSTALL
+          value: {{ .Values.global.cp.deleteDBOnUninstall | quote }}
+        - name: ORACLE_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/oracle/tibco-cp-ai-agent
+        - name: BASE_SCRIPTS_LOCATION
+          value: /opt/tibco/base/scripts
+        {{- /* The TLS-mode pair for the preflight, and on verify-full the mode the
+               helper selects TCPS from. */}}
+        {{- include "tibco-cp-ai-agent.db.oracleTls.preflightEnv" . | nindent 8 }}
+        {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+        - name: DB_SSL_MODE
+          value: "verify-full"
+        {{- end }}
+        command: [ "/bin/bash", "-c" ]
+        args:
+        - |
+          {{- include "tibco-cp-ai-agent.db.oracleTls.preflight" (dict "phase" "cleanup") | nindent 10 }}
+          /opt/tibco/tsc/scripts/db-helper.bash delete
+        {{- else }}
+        {{- /* db-helper.bash routes on DB_TYPE (main's router contract for charts that ship an
+               Oracle corpus). optional: a PostgreSQL install's own ConfigMap has no DBType
+               key, and db-helper.bash reads an absent or empty DB_TYPE as postgres. */}}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBType
+              optional: true
+        - name: PGHOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBHost
+        - name: PGPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBPort
+        - name: MASTER_PGDATABASE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.configuration" . }}
+              key: DBName
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: AWS_REGION
+          value: {{ .Values.global.tibco.region }}
+        - name: DELETE_DB_ON_UNINSTALL
+          value: {{ .Values.global.cp.deleteDBOnUninstall | quote }}
+        - name: PSQL_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/postgres/tibco-cp-ai-agent
+        - name: BASE_SCRIPTS_LOCATION
+          value: /opt/tibco/base/scripts
+        - name: MASTER_PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: USERNAME
+        - name: MASTER_PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "tibco-cp-ai-agent.consts.db.credentials" . }}
+              key: PASSWORD
+        command: [ "/bin/bash", "-c" ]
+        args:
+        - "/opt/tibco/tsc/scripts/db-helper.bash delete"
+        {{- end }}
+        volumeMounts:
+        - name: tmp-volume
+          mountPath: /tmp
+        {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-ai-agent.db.oracleTls.runnerVolumeMount" . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-ai-agent.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-ai-agent.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
+{{- end }}

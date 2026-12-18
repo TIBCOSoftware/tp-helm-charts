@@ -1,0 +1,264 @@
+# Copyright (c) 2023-2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+# Default values for tibco-cp-ai-agent.
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+
+# This will set the replicaset count more information can be found here: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/
+replicaCount: 1
+
+# The TIBCO AI Agent container image.
+image:
+  name: tp-ai-agent-distroless
+  tag: 602   # release build of tibco/tp-ai-agent main at d290d390 (TESK merge), agent 0.8.88
+  pullPolicy: IfNotPresent
+
+# Resource values for the agent container. The agent runs a local embedding model on the
+# CPU at start-up and for each request, so its CPU limit is set above its request.
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  limits:
+    cpu: 2000m
+    memory: 1024Mi
+
+# This is to override the chart name.
+nameOverride: ""
+fullnameOverride: "tp-cp-ai-agent"
+serviceAccount: ""
+imagePullSecret: ""
+
+# No container in the agent pod uses the Kubernetes API, so the service account token is
+# not mounted. Set to true only if a container in this pod needs the Kubernetes API.
+automountServiceAccountToken: false
+
+global:
+  tibco:
+    region: "global"
+    serviceAccount: ""
+    # control plane instance Id. Ex: prod, stag, p01, s01. This is to identify multiple cp installation in same cluster.
+    # lowercase alphanumeric string of max 5 chars
+    controlPlaneInstanceId: ""
+    containerRegistry:
+      url: ""
+      username: ""
+      password: ""
+      repository: "tibco-platform-docker-prod"
+    enableResourceConstraints: true
+    logging:
+      fluentbit:
+        enabled: true
+        # OTLP/HTTP port of the platform log collector.
+        otelPort: 4318
+        image:
+          name: common-fluentbit
+          tag: "5.1.5"
+          pullPolicy: IfNotPresent
+        resources:
+          requests:
+            cpu: 50m
+            memory: 100Mi
+          limits:
+            cpu: 100m
+            memory: 150Mi
+    manageDbSchema: true
+    db_ssl_root_cert_secretname: db-ssl-root-cert
+    db_ssl_root_cert_filename: db_ssl_root.cert
+    commonImages:
+      # Database scripts image. It creates and upgrades the TIBCO AI Agent schema on
+      # PostgreSQL and on Oracle.
+      cpScripts:
+        name: "core-cp-scripts"
+        tag: "10065"
+        pullPolicy: IfNotPresent
+  # Pod Security Context configuration
+  # This configuration ensures that the pod is run with non-root privileges for enhanced security.
+  # The user, group, and filesystem group IDs are all set to 1000.
+  # The filesystem group change policy is set to "Always", meaning the filesystem group is always set to the fsGroup.
+  # The seccomp (secure computing mode) profile is set to RuntimeDefault, which means it uses the default profile provided by the runtime.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: "Always"
+    seccompProfile:
+      type: RuntimeDefault
+
+  # Container Security Context configuration
+  # This configuration ensures that containers are run with non-root privileges for enhanced security.
+  # It specifies that privilege escalation is not allowed for security reasons.
+  # Additionally, it drops all capabilities, which is a common security practice to minimize potential risks.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  external:
+    # ai-agent DB resource names
+    db_config_name: "provider-cp-ai-agent-database-config"
+    # Pre-created secret containing master DB credentials (keys: USERNAME, PASSWORD)
+    # This chart does not create this secret.
+    db_secret_name: "provider-cp-ai-agent-database-credential"
+
+    db_host: ""
+    db_master_writer_host: ""
+    db_local_reader_host: ""
+    db_port: ""
+    db_name: ""
+    environment: "production"
+    db_ssl_mode: "disable"
+    # Oracle only. "off": the agent connects through the database's own service (db_name),
+    # which Oracle starts on every restart, so no per-service Oracle service is created or
+    # checked. "manage" and "verify" are the older per-service modes.
+    oracle_service_alias_mode: "off"
+  cp:
+    ## This is used to delete the DB while Uninstalling the Chart. Default it is set to false so it will just take the backup of DB, data in DB will be retained as it is.
+    ## If it is set to true then, it will take the DB backup and wipe-out the DB (i.e. It will clean the schema, database, users. )
+    deleteDBOnUninstall: "false"
+
+checkPodDependencies:
+  resources:
+    requests:
+      cpu: "10m"
+      memory: "20Mi"
+    limits:
+      cpu: "30m"
+      memory: "40Mi"
+
+# Code execution sidecar. It runs Python for exact calculations; the agent reaches it on
+# http://localhost:8050/mcp inside the pod, so no Service is needed.
+codeExecMcp:
+  enabled: true
+  image:
+    name: tp-py-code-exec-mcp-server
+    tag: "40-distroless"
+    pullPolicy: IfNotPresent
+  port: 8050
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+# TibcoRoute configuration
+tibcoRoute:
+  enabled: false
+
+# UI subchart overrides
+tibco-cp-ai-agent-ui:
+  tibcoRoute:
+    enabled: true
+
+# Optional TESK (knowledge graph) subchart: the TESK runtime and its own PostgreSQL, with the schema created
+# by an init container. Off by default. Set tesk.enabled=true on install or upgrade to deploy it next to the
+# agent, then add the TESK MCP server in Settings (the MCP server editor is switched on with it).
+tesk:
+  enabled: false
+  facts:
+    # true lets the Settings page collect Control Plane facts through TESK. Needs a TESK image that contains
+    # the facts collector. When true the agent is pointed at the TESK service (TESK_FACTS_BASE_URL).
+    enabled: false
+
+# Environment variables for the AI Agent container
+env:
+  # true shows the add / edit / remove MCP server editor in Settings (ALLOW_ADDING_MCP_SERVER). It is also
+  # switched on when tesk.enabled is true.
+  allowAddingMcpServer: false
+  # Agent feature configuration
+  conversationStorageMode: pgsql        # csv, pgsql, milvus, pgvector
+  # Read-only mode for the whole deployment. TESSA can read, query and diagnose, but
+  # changes nothing in the Control Plane or the Data Planes: only tools that declare
+  # themselves read-only are loaded. This overrides every other read-only and approval
+  # setting. Set to false at install or upgrade to allow write operations, which then go
+  # through the approval flow.
+  globalReadOnlyMode: true
+  # true turns LLM cost tracking off for the whole deployment: no price is calculated,
+  # logged or shown. Token counts are not affected.
+  disableLlmCostTracking: false
+  # false: deleting a chat keeps its history and uploaded-file summaries in the database
+  # for audit, hidden from users. true: deleting a chat erases them permanently.
+  conversationHardDelete: false
+  # The API documentation routes (/docs, /redoc, /openapi.json). Keep false in production.
+  apiDocsEnabled: false
+  # After a documentation answer, offer to run a matching write operation that the user is
+  # permitted to run, as a follow-up suggestion.
+  actionOfferEnabled: true
+  # Make that offer inside the answer itself. Nothing runs until the user asks for it.
+  # Requires actionOfferEnabled.
+  actionOfferInAnswer: true
+  # Approval checks for write operations. Keep enabled: with it off, every write is
+  # refused. The one-time-code pepper is generated for each install and kept across
+  # upgrades.
+  writeConsent:
+    enabled: true
+    otpPepper: ""                       # set only to pin a value; blank = generated
+    otpPepperSecretName: tp-cp-ai-agent-consent-otp-pepper
+    otpPepperSecretKey: TOOL_CONSENT_OTP_PEPPER
+  # Comma-separated tool names blocked for every subscription on this deployment. A
+  # blocked tool cannot be called or enabled, and shows as unavailable in Settings.
+  blockedTools: "deleteDataPlane,deleteCapabilityInstanceInsideDataPlane,deleteResourceInstance,manageDataPlane,manageCapabilityInstance,linkUnlinkResourceInstancesToDataPlane,bw_deploy_helm_managed_app,flogo_deploy_helm_managed_app"
+  # Memory allocator tuning that keeps the agent's memory use stable under load. Set a
+  # value to "" to use the system defaults.
+  mallocMmapThreshold: "131072"
+  mallocTrimThreshold: "131072"
+  mallocArenaMax: "2"
+  # How long, in seconds, the audit keeps each generated Python program.
+  executePythonAuditTtlSeconds: "300"
+  # Programs longer than this many characters are audited as a hash plus their first and
+  # last 1 KB instead of in full.
+  executePythonAuditMaxCodeChars: "20000"
+  globalLogLevel: INFO                  # DEBUG, INFO, WARNING, ERROR
+  globalShowThoughtProcess: true         # Show agent thought process in responses (set false for production)
+  openaiServiceTier: "priority"            # OpenAI service tier: "default" or "priority"
+  agentType: "tessa"                        # Agent type identifier: "tessa" for TESSA, empty for default (cp-ai-agent)
+
+  # Writable cache location for the embedding libraries, because the container's root
+  # filesystem is read-only.
+  hfHome: "/tmp/hf-cache"
+  transformersCache: "/tmp/hf-cache"
+
+  # Langsmith configuration
+  langsmith:
+    tracing: false
+    endpoint: ""
+    apiKey: ""
+    project: ""
+
+  # Langfuse configuration
+  langfuse:
+    enabled: false
+    secretKey: ""
+    publicKey: ""
+    host: ""
+    promptLabel: ""                        # Prompt label for environment isolation (empty = k8s node name)
+    promptSyncEnabled: false               # Sync prompts to/from LangFuse (disable for production)
+
+  # TIBCO Knowledge: search of TIBCO product documentation.
+  tibcoKb:
+    enabled: true                                   # TIBCO_KB_ENABLED
+    autoProvision: true                             # AUTO_PROVISION_TIBCO_KB: add TIBCO Knowledge to each subscription
+    mcpUrl: "https://knowledge.tibco.com/mcp"       # TIBCO_KB_MCP_URL
+    allowedUrls: "https://knowledge.tibco.com/mcp"  # TIBCO_KB_ALLOWED_URLS
+    saKeyPath: "/secrets/sa.json"                   # SA_KEY_PATH: where the optional service-account key is mounted
+    saSecretName: "tibco-cp-ai-agent-kb-sa"         # Secret the chart creates (empty) and mounts
+    saSecretKey: "sa.json"                          # key within the secret; matches the file name in saKeyPath
+    # Optional service-account key. The chart creates the secret empty and keeps any value
+    # added later. To supply it at install or upgrade time:
+    #   --set-file env.tibcoKb.saKey=/path/to/key.json
+    saKey: ""
+
+# Pod-level host aliases for custom DNS resolution (optional)
+# Use to route traffic via internal network instead of public DNS
+hostAliases: []
+#  - ip: "10.0.0.10"
+#    hostnames:
+#      - "example.internal"

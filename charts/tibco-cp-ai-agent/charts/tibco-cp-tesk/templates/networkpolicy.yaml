@@ -1,0 +1,45 @@
+{{- if and .Values.enabled .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "tibco-cp-tesk.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-tesk.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tibco-cp-tesk.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runtime
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.agentPodLabels | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ .Values.service.restPort }}}
+        - {protocol: TCP, port: {{ .Values.service.mcpPort }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "tibco-cp-tesk.postgres.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tibco-cp-tesk.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tibco-cp-tesk.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "tibco-cp-tesk.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: runtime
+      ports:
+        - {protocol: TCP, port: 5432}
+{{- end }}

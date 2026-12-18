@@ -1,0 +1,142 @@
+# TESK — knowledge/dependency graph service used by the TESSA agent (TESSA-999).
+# One TESK pod (REST :3000, MCP :4000/mcp, Jobs scheduler) and one PostgreSQL pod
+# (pgvector, PostgreSQL 17) owned by this chart. Internal ClusterIP services only.
+
+# Fixed (not the subchart alias) so the selector labels stay the same when this chart is deployed as a subchart.
+nameOverride: "tibco-cp-tesk"
+fullnameOverride: "tp-cp-tesk"
+
+# Deploys nothing unless true. The parent chart sets it through tesk.enabled; the default here keeps an upgrade
+# that reuses old values (which have no tesk key) from switching TESK on.
+enabled: false
+
+# TESK runtime image (distroless: no shell), built from tibco/tp-ai-graph-tesk.
+image:
+  name: tp-ai-graph-tesk
+  nodeBinary: /usr/local/bin/node   # present in both TESK images (distroless and standalone); the init container runs the schema bootstrap with it
+  tag: "268"
+  pullPolicy: IfNotPresent
+
+# MCP sessions are held in memory and the Jobs scheduler runs in-process: exactly one replica.
+replicaCount: 1
+
+serviceAccount: ""
+imagePullSecret: ""
+automountServiceAccountToken: false
+
+# Name of an existing Secret with keys TESK_DB_PASSWORD and TESK_MCP_AUTH_TOKEN.
+# When empty, the chart creates "<fullname>-secrets" with random values kept across upgrades.
+auth:
+  existingSecret: ""
+  # true: the MCP port needs the static bearer token kept in the Secret (TESK_MCP_AUTH_TOKEN), on top of the
+  # caller's sign-in. false (default): no static bearer; the MCP port is then protected by the network alone and the caller's
+  # sign-in (X-Atmosphere-Token, forwarded by the agent) names the scope. Needed when the TESK server is added in
+  # Settings with "Signed-in user's TIBCO Platform sign-in", because that choice sends no static bearer.
+  mcpBearerRequired: false
+
+# Facts collection (Settings > Collect facts). Off by default: it needs a TESK image that contains the facts
+# collector, and an enabled service refuses to start without it. The service accepts only the host names listed
+# in trustedHosts (blank = this service name, with and without the namespace), so keep it reachable from the agent
+# pods only, for example with a network policy: it does not check the JWT signature.
+facts:
+  enabled: false
+  # Which subscriptions may upload facts: a list of {vendorSubscriptionId, tenantId, subscriptionId} (TESK scope =
+  # tenantId + subscriptionId). Without an entry for a scope, TESK refuses that scope's facts upload
+  # (SCOPE_BINDING_MISMATCH). Rendered as TESK_FACTS_SCOPE_BINDINGS.
+  scopeBindings: []
+  cpHost: ""            # blank = tp-cp-web-server.<namespace>.svc.cluster.local
+  cpPort: 3000
+  trustedHosts: []
+  collectorDir: /app/packages/facts-cli
+  outputRoot: /tmp/tesk-facts
+  maxConcurrent: 2
+
+service:
+  restPort: 3000
+  mcpPort: 4000
+  mcpPath: /mcp
+
+env:
+  # TESK refuses TESK_PROFILE=production (production authorization is not implemented in TESK).
+  profile: test
+  apmDocumentProcessingJobsEnabled: true
+  mcpSessionIdleTimeoutMs: 1800000
+
+# Semantic (vector) search for findEntities. Off while provider is empty: TESK then searches
+# lexically only and reports VECTOR_SEARCH_UNAVAILABLE. TESK's validated contract:
+# openai / text-embedding-3-small / v1 / 1536 / https://api.openai.com/v1/embeddings.
+# The API key comes from an existing Secret (create it with kubectl; never put the key in values).
+# Turning it on also lets the TESK pod reach the internet (internet-egress label).
+embedding:
+  provider: ""
+  model: ""
+  version: ""
+  dimensions: ""
+  endpoint: ""
+  apiKeySecret:
+    name: ""
+    key: TESK_FINDENTITIES_EMBEDDING_API_KEY
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+postgres:
+  # pgvector + pg_trgm on PostgreSQL 17 (TESK's required major version).
+  # Pulled from Docker Hub for the alpha; mirror into the platform registry before release.
+  image:
+    repository: pgvector/pgvector
+    tag: 0.8.7-pg17-bookworm
+    pullPolicy: IfNotPresent
+  database: tesk
+  user: tesk
+  storage:
+    size: 5Gi
+    storageClassName: ""   # cluster default when empty
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999         # postgres user in the image
+    runAsGroup: 999
+    fsGroup: 999
+    seccompProfile:
+      type: RuntimeDefault
+
+global:
+  tibco:
+    serviceAccount: ""
+    controlPlaneInstanceId: ""
+    containerRegistry:
+      url: ""
+      username: ""
+      password: ""
+      repository: "tibco-platform-docker-prod"
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: "Always"
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+# Who may reach TESK. TESK's REST and Facts endpoints trust the network, so only the AI Agent pods may connect to
+# TESK and only TESK pods to its PostgreSQL. Needs a CNI that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
+  agentPodLabels:
+    app.kubernetes.io/name: tibco-cp-ai-agent
