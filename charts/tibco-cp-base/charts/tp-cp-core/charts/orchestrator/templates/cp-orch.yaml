@@ -3,6 +3,7 @@
   This file is subject to the license terms contained
   in the license file that is distributed with this file.
 */}}
+{{- $engine := include "tibco-cp-base.db.engine" . }}
 
 ---
 apiVersion: v1
@@ -34,14 +35,6 @@ spec:
     port: 10833
     protocol: TCP
     targetPort: 10833
-  # PCP-21101 (orch-mon merge): TP_CP_MONITORING_HOST was repointed from
-  # tp-cp-monitoring-service to tp-cp-orchestrator, but the BW6 web-server app still has
-  # the old monitoring-service port 7831 hardcoded in its image and is passed no port env.
-  # Without this alias its call to tp-cp-orchestrator:7831/api/v1/dpstatus/... hits no
-  # listener, hangs, and wedges the app before it binds its own listeners.
-  # Aliases onto the management server (8833), which already serves those routes and is
-  # already exposed above, so this grants no new access.
-  # TRANSITIONAL: remove once the BW6 web-server moves to 8833 (or takes a port env).
   - name: monitoring-compat
     port: 7831
     protocol: TCP
@@ -51,27 +44,6 @@ spec:
 
 ---
 {{- if .Values.global.tibco.monitoringServiceCompatAlias }}
-# PCP-19871 / PCP-23723: name alias so callers that still address the deleted
-# tp-cp-monitoring-service keep working without forking each of their charts.
-#
-# The alias above solves the BW6 web-server, which had only the PORT hardcoded — its host was
-# already repointed by env. The hawk querynode is different: it has the whole ADDRESS baked into
-# tibco-cp-hawk's _consts.tpl as tp-cp-monitoring-service.<ns>.svc.cluster.local:7831. Fixing that
-# there meant forking another team's chart and pinning a version (we carried 1.20.7 for exactly
-# one changed line), which has to be redone on every hawk release and leaves us permanently
-# behind — main is already on 1.21.6.
-#
-# So alias the NAME instead. tp-cp-monitoring-service:7831 resolves here and forwards to the
-# orchestrator's management server on 8833, which already serves those routes. hawk needs no
-# change at all, and so does anything else still using the old address.
-#
-# Guarded because the monitoring-service rollback net (tp-cp-core-finops, disabled by default)
-# creates a Service with this exact name. Enabling both would collide and fail the install — and
-# if that chart IS enabled the real service is back, so the alias is not wanted anyway. That value
-# lives in a sibling subchart and is not visible from here, hence the separate global.
-#
-# TRANSITIONAL: delete once tibco-cp-hawk repoints _consts.tpl to tp-cp-orchestrator:8833
-# upstream, the same way PCP-22674 tracks the BW6 web-server.
 apiVersion: v1
 kind: Service
 metadata:
@@ -204,6 +176,52 @@ spec:
         env:
           - name: DB_PREFIX
             value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+          {{- /* db-helper.bash picks the engine helper from DB_TYPE at RUN time, so this has to
+                 be projected on BOTH arms -- the router defaults to postgres when it is unset or
+                 empty, which on an Oracle install would run psql against the TNS listener. Read
+                 from the ConfigMap rather than rendered from $engine so the helper this container
+                 runs and the engine the application container was told about cannot disagree:
+                 both come from the same DBType key. Environment does not cross containers, so
+                 this is a separate projection from the identical one in cporchservice below and
+                 neither is redundant. */}}
+          - name: DB_TYPE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+                key: DBType
+          {{- /* MASTER_ORACLE_SERVICE: the listener only answers for the per-service alias after the schema Job registers it. See global.external.db_name. */}}
+          {{- if eq $engine "oracle" }}
+          - name: ORACLE_HOST
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+                {{- if eq .Values.global.tibco.is_replica_region true }}
+                key: MasterWriterHost
+                {{- else }}
+                key: DBHost
+                {{- end }}
+          - name: ORACLE_PORT
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+                key: DBPort
+          {{- /* ORACLE_PASSWORD is the env name the runner reads; DB_PASSWORD is the KEY the
+                 runner wrote. They are deliberately different and both are load-bearing. */}}
+          - name: ORACLE_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscorch") | nindent 16 }}
+          - name: MASTER_ORACLE_SERVICE
+            valueFrom:
+              configMapKeyRef:
+                name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+                key: DBName
+          {{- /* Emitted only when explicitly set; the runner applies the same default itself. */}}
+          {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+          - name: ORACLE_SERVICE_ALIAS_MODE
+            value: {{ . | quote }}
+          {{- end }}
+          {{- else }}
           - name: PGHOST
             valueFrom:
               configMapKeyRef:
@@ -221,13 +239,36 @@ spec:
           - name: PGPASSWORD
             valueFrom:
               secretKeyRef:
-                name: tscorch-postgres-credential
-                key: PGPASSWORD
+                {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscorch") | nindent 16 }}
+          {{- end }}
+          {{- /* Oracle verify-full only, paired with the oracle-db-ca mount below. */}}
+          {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+          {{- include "tibco-cp-base.db.oracleTls.env" . | nindent 10 }}
+          {{- end }}
         command:
           - "/bin/bash"
           - "-c"
           - |
-            /opt/tibco/tsc/scripts/postgres-helper.bash check-schema-version tscorch
+            {{- /* One line on both arms. db-helper.bash reads DB_TYPE (projected above) and
+                   execs the engine helper with argv passed through unchanged, so
+                   `check-schema-version tscorch` is still the contract -- only the script path
+                   in front of it moved. The router normalises no ENVIRONMENT, which is why the
+                   per-engine block above still emits one spelling per arm. */}}
+            /opt/tibco/tsc/scripts/db-helper.bash check-schema-version tscorch
+        {{- /* The Oracle helper this router execs mktemps a scratch file on the
+               check-schema-version path -- once per attempt, with no fallback -- and this
+               container inherits readOnlyRootFilesystem, so without a writable /tmp it
+               crash-loops on the filesystem long before it reaches the database. Same shape
+               the schema-management Job in tp-cp-core already uses.
+               Mounted on BOTH arms: psql needs no scratch file today, but gating the mount
+               without gating the volume (or the reverse) is an invalid pod spec, and these
+               pods re-roll anyway. */}}
+        volumeMounts:
+          - name: tmp-volume
+            mountPath: /tmp
+          {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+          {{- include "tibco-cp-base.db.oracleTls.volumeMount" . | nindent 10 }}
+          {{- end }}
       {{- if (include "cp-core-configuration.container-registry.secret" .) }}
       imagePullSecrets:
         - name: {{ include "cp-core-configuration.container-registry.secret" . }}
@@ -319,8 +360,6 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-env-configmap" . }}
               key: {{ .Chart.Name }}.dpNameMaxLength
-        # PCP-21101 (orch-mon merge): tunables for the in-process monitoring code. Defaults in
-        # tp-cp-core/files/common.yaml match the values previously hardcoded in the Go source.
         - name: APP_REGISTRATION_BATCH_SIZE
           valueFrom:
             configMapKeyRef:
@@ -336,8 +375,6 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
               key: TP_CP_MONITORING_HOST
-        # PCP-20154 (orch-mon merge): finops Prometheus host for the in-process monitoring code.
-        # FINOPS_PROMETHEUS_PORT is left to the code default (9090).
         - name: FINOPS_PROMETHEUS_HOST
           valueFrom:
             configMapKeyRef:
@@ -358,10 +395,6 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
               key: TP_CP_USER_SUB_HOST
-        # PCP-21101 (orch-mon merge): user-subscriptions host for the in-process monitoring
-        # cpAgent UTM calls. The merged monitoring code reads CP_USER_SUBSCRIPTIONS_HOST
-        # (distinct from TP_CP_USER_SUB_HOST) and appends port 8832 by default. Without it
-        # the calls go to http://:8832/... and fail (PCP-20155 integration finding).
         - name: CP_USER_SUBSCRIPTIONS_HOST
           valueFrom:
             configMapKeyRef:
@@ -399,6 +432,8 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
               key: TP_CP_ALERT_SERVICE_HOST
+        - name: ALERT_RULE_ACTIONS_LIMIT
+          value: {{ .Values.alertRuleActionsLimit | default 5 | quote }}
         - name: TP_CP_EMAIL_SERVICE_HOST
           valueFrom:
             configMapKeyRef:
@@ -438,12 +473,6 @@ spec:
             configMapKeyRef:
               name: {{ include "tp-control-plane-dnsdomain-configmap" . }}
               key: TP_CONTROL_PLANE_NAMESPACE
-        # PCP-21753 (orch-mon merge): hawk querynode + BW/BE webserver endpoints for the
-        # in-process monitoring code (moved here from the decommissioned monitoring-service
-        # StatefulSet). Querynode host comes from the core dns configmap (TP_CP_QUERYNODE_HOST);
-        # the BW5/BW6/BE webserver hosts live only in the finops dns configmap
-        # (tp-cp-finops-dnsdomains, always co-installed). Ports are static, matching the code
-        # defaults in environment/monitoring_environment.go.
         - name: SYSTEM_INTERNAL_HAWK_QUERY_NODE_HOST
           valueFrom:
             configMapKeyRef:
@@ -589,22 +618,37 @@ spec:
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscorchuser
         - name: POSTGRES_USER_SUBSCRIPTION_USERNAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutuser
+        {{- /* The env NAMES below are the application's own contract and do not move with the
+               engine; only the secret the value is read FROM does. Each schema runner writes its
+               own: <service>-postgres-credential/PGPASSWORD on PostgreSQL,
+               <service>-oracle-credential/DB_PASSWORD on Oracle.
+               Note the SERVICE differs between the two refs and is not derivable from this
+               chart's name -- the orchestrator legitimately connects to the user-subscriptions
+               tscutd schema as well as its own tscorch one, so all four credential refs in this
+               container have to be read individually. */}}
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: tscorch-postgres-credential
-              key: PGPASSWORD
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscorch") | nindent 14 }}
         - name: POSTGRES_USER_SUBSCRIPTION_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: tscutd-postgres-credential
-              key: PGPASSWORD
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscutd") | nindent 14 }}
         - name: POSTGRES_DATABASE_NAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscorchdb
         - name: POSTGRES_USER_SUBSCRIPTION_DATABASE_NAME
           value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutdb
+        {{- /* Legacy spelling of DATABASE_DRIVER below, kept for consumers that have not
+               adopted the neutral name. Both resolve from the same ConfigMap key, so the
+               order in which the app falls back between them stops mattering: a divergent
+               literal here would silently select the wrong driver whenever the neutral key
+               is unset. On an Oracle install this reads POSTGRES_DATABASE_DRIVER: oracle,
+               which is correct -- every consumer passes the value verbatim to sql.Open. */}}
         - name: POSTGRES_DATABASE_DRIVER
-          value: postgres
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              key: DBDriver
         - name: WRITE_POSTGRES_DATABASE_SSL_MODE
           value: {{ .Values.global.external.db_ssl_mode }}
         - name: WRITE_POSTGRES_DATABASE_SSL_CERT
@@ -621,6 +665,128 @@ spec:
           value: ""
         - name: READ_POSTGRES_DATABASE_SSL_ROOT_CERT
           value: /private/tsc/certificates/{{ .Values.global.tibco.db_ssl_root_cert_filename }}
+
+        - name: DATABASE_NAME
+          {{- /* On Oracle, DATABASE_NAME is the connection SERVICE name (the last segment of the
+                 go-ora URL), NOT the schema -- the schema owner is carried separately by
+                 DATABASE_ORACLE_SCHEMA below. Point it at the PDB service (ConfigMap DBName, the
+                 same value MASTER_ORACLE_SERVICE and the schema-management Job connect through)
+                 rather than the per-service alias <id>_tscorchdb. The alias is not restart-
+                 persistent: after an Oracle stop/start (notably AWS RDS's maintenance reboot) it
+                 comes back DEFINED but STOPPED, and the app then gets ORA-12514 until the schema Job
+                 is re-run. The PDB default service is always open on PDB re-open, and because the app
+                 connects as <id>_tscorchuser the schema still resolves to that user's objects. On
+                 PostgreSQL <id>_tscorchdb is a real database name, so it is kept there unchanged.
+                 See PCP-28546. */}}
+          {{- if eq $engine "oracle" }}
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              key: DBName
+          {{- else }}
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscorchdb
+          {{- end }}
+        {{- /* In Oracle a schema IS a user, so this must equal the adjacent username.
+               One user per service: the objects are owned by, and read back from, the
+               account the runner creates. There is no separate _tscorchdb schema. */}}
+        - name: DATABASE_ORACLE_SCHEMA
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscorchuser
+        - name: DATABASE_USERNAME
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscorchuser
+        - name: DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscorch") | nindent 14 }}
+        - name: ORCHDB_NOTIFICATION_TABLE
+          value: ORCH_ORACLE_NOTIFICATIONS
+        {{- /* The orchestrator's SECOND Oracle connection -- to the user-subscriptions schema.
+               Same rule as DATABASE_NAME above: on Oracle UTDB_DATABASE_NAME is the connection
+               SERVICE name, so point it at the PDB service (ConfigMap DBName) rather than the
+               non-restart-persistent alias <id>_tscutdb; the schema owner is carried by
+               UTDB_ORACLE_SCHEMA below, and the app connects as <id>_tscutuser. PostgreSQL keeps
+               the real database name <id>_tscutdb. See PCP-28546. */}}
+        - name: UTDB_DATABASE_NAME
+          {{- if eq $engine "oracle" }}
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              key: DBName
+          {{- else }}
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutdb
+          {{- end }}
+        {{- /* In Oracle a schema IS a user, so this must equal the adjacent username. */}}
+        - name: UTDB_ORACLE_SCHEMA
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutuser
+        - name: UTDB_USERNAME
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_tscutuser
+        - name: UTDB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              {{- include "tibco-cp-base.db.credentialRef" (dict "root" $ "service" "tscutd") | nindent 14 }}
+        - name: DB_TYPE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              key: DBType
+        - name: DATABASE_DRIVER
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              key: DBDriver
+        - name: DBHOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              {{- if eq .Values.global.tibco.is_replica_region true }}
+              key: MasterWriterHost
+              {{- else }}
+              key: DBHost
+              {{- end }}
+        - name: DBPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              key: DBPort
+        - name: UTDB_ENDPOINT_URL
+          value: "$(DBHOST):$(DBPORT)"
+        - name: READ_DBHOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              {{- if eq .Values.global.tibco.is_replica_region true }}
+              key: LocalReaderHost
+              {{- else }}
+              key: DBHost
+              {{- end }}
+        - name: READ_DBPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "tp-cp-orchestrator.consts.cp.db.configuration" . }}
+              key: DBPort
+        - name: WRITE_DATABASE_ENDPOINT_URL
+          value: "$(DBHOST):$(DBPORT)"
+        - name: READ_DATABASE_ENDPOINT_URL
+          value: "$(READ_DBHOST):$(READ_DBPORT)"
+
+        - name: WRITE_DATABASE_SSL_MODE
+          value: {{ .Values.global.external.db_ssl_mode }}
+        - name: WRITE_DATABASE_SSL_CERT
+          value: ""
+        - name: WRITE_DATABASE_SSL_KEY
+          value: ""
+        - name: WRITE_DATABASE_SSL_ROOT_CERT
+          value: /private/tsc/certificates/{{ .Values.global.tibco.db_ssl_root_cert_filename }}
+        - name: READ_DATABASE_SSL_MODE
+          value: {{ .Values.global.external.db_ssl_mode }}
+        - name: READ_DATABASE_SSL_CERT
+          value: ""
+        - name: READ_DATABASE_SSL_KEY
+          value: ""
+        - name: READ_DATABASE_SSL_ROOT_CERT
+          value: /private/tsc/certificates/{{ .Values.global.tibco.db_ssl_root_cert_filename }}
+
+
+
         - name: EXTERNAL_IDP_REQUEST_TO_ADDRESSES
           value: {{ (.Values.global.external.externalIdpRequestToAddresses) }}
         - name: EXTERNAL_IDP_REQUEST_CC_ADDRESSES
@@ -766,6 +932,16 @@ spec:
             mountPath: /fluent-bit/etc/
 {{- end }}
       volumes:
+        {{- /* Writable /tmp for the check-sql-schema-version init container, which runs with a
+               read-only root filesystem. Declared ahead of every gate below because that mount is
+               unconditional and the volume backing it has to be too. A Go-template comment, not
+               the "#" style: a "#" comment is emitted into the rendered manifest and would add
+               three lines of noise to every install. */}}
+        - name: tmp-volume
+          emptyDir: {}
+        {{- if include "tibco-cp-base.db.oracleTls.enabled" . }}
+        {{- include "tibco-cp-base.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
 {{- if (include "cp-core-configuration.enableLogging" .) }}
         - name: db
           emptyDir: {}
@@ -876,8 +1052,6 @@ spec:
       allowClientCache: false
       allowXFrameOptions: false
       enableRedirects: false
-# PCP-20154 (orch-mon merge): finops monitoring DP-facing routes, served by the orchestrator
-# published API server (10833). Folded in from the standalone monitoring-service TibcoRoute.
   - path: /finops/monitoring-service/public/v1/dpstatus
     internalPath: /public/v1/dpstatus
     port: 10833
@@ -1122,22 +1296,6 @@ spec:
       allowClientCache: false
       allowXFrameOptions: false
       enableRedirects: false
-  - path: /cp-orchestrator/v1/myaccount/accounts
-    internalPath: /v1/myaccount/accounts
-    port: 7833
-    protocol: http
-    proxies:
-    - listener: virtual
-      config: secure
-      fqdn: ${TSC_DNS_DOMAIN}
-      methods:
-      - POST
-      configVariables:
-        SECURE_REDIRECT_SKIP_EULA_CHECK: "true"
-        SECURE_REDIRECT_SKIP_ORG_CHECK: "true"
-      allowClientCache: false
-      allowXFrameOptions: false
-      enableRedirects: false
   - path: /tsc/public/v1/regions
     internalPath: /v1/tsc/regions
     port: 7833
@@ -1151,19 +1309,6 @@ spec:
       allowClientCache: false
       allowXFrameOptions: false
       enableRedirects: false
-  - path: /api/v1/secrets
-    internalPath: /api/v1/secrets
-    port: 10833
-    protocol: http
-    proxies:
-     - listener: virtual
-       config: secure
-       fqdn: ${TSC_DNS_DOMAIN}
-       methods:
-       - POST
-       allowClientCache: false
-       allowXFrameOptions: false
-       enableRedirects: false
   - path: /cp-orchestrator/v1/dataplanes/([^/]+)/capabilities/([^/]+)/user-namespaces
     internalPath: /v1/dataplanes/$1/capabilities/$2/user-namespaces
     port: 7833

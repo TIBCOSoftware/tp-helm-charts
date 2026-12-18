@@ -4,5 +4,5 @@
   in the license file that is distributed with this file.
 */}}
 
-{{- define "orchestrator.generated.buildNumber" }}9769{{end -}}
-{{- define "orchestrator.generated.buildTimestamp" }}10-28-26_02.13.48_PM{{end -}}
+{{- define "orchestrator.generated.buildNumber" }}10259{{end -}}
+{{- define "orchestrator.generated.buildTimestamp" }}11-30-26_07.23.00_AM{{end -}}

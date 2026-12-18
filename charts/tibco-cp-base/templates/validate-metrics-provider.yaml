@@ -1,0 +1,22 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{/*
+PCP-26412: renders nothing; fails the render when global.tibco.metricsProvider=o11y but the
+o11y-service subchart is disabled. tp-cp-o11y's own gate guard cannot catch that case, because a
+disabled subchart renders none of its templates, yet tp-cp-core would still announce the provider.
+PCP-27125: same for global.tibco.metricsProviderCapabilities, whose gateway lives in tp-cp-o11y while
+tp-cp-core points TP_CP_QUERYNODE_HOST at it; the include also validates the list itself.
+*/}}
+{{- $provider := .Values.global.tibco.metricsProvider | default "querynode" | toString | lower }}
+{{- $o11yEnabled := ne (toString (index (index .Values "tp-cp-o11y" | default dict) "enabled")) "false" }}
+{{- if and (eq $provider "o11y") (not $o11yEnabled) }}
+{{- fail "global.tibco.metricsProvider=o11y requires tp-cp-o11y.enabled=true (PCP-26412)" }}
+{{- end }}
+{{- $capabilities := include "tibco-cp-base.metricsProviderCapabilities" . | fromJsonArray }}
+{{- if and $capabilities (not $o11yEnabled) }}
+{{- fail "global.tibco.metricsProviderCapabilities requires tp-cp-o11y.enabled=true: the querynode gateway is deployed by tp-cp-o11y (PCP-27125)" }}
+{{- end }}

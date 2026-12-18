@@ -155,5 +155,212 @@ versions:
   # accepted: a 1.20 database also runs 7-up.sql. It is a pure data correction for a plugin that
   # cannot block — it touches only rows already stuck at 'enforce', leaves a 1.20 database
   # strictly better off, and is inert where no such row exists.
+  #
+  # PCP-24764 / PCP-27166 bump the VALUE 7 -> 8, again WITHOUT adding a key, for the reasons every
+  # paragraph above gives: appVersion is still pinned at 1.20.0 by PCP-23334,
+  # resolve_target_schema_version keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be
+  # reached; and 8-up.sql ships in the same core-cp-scripts image built from this same tree, so a
+  # cluster cannot resolve target=8 without also having the file to run. 8 is main's next number
+  # (manager-hub, 2026-10-25); it goes to whichever migration pair (with its core-cp-scripts rebuild
+  # and re-pin) is mergeable first. If another lands first, this value, the file names and
+  # metadata.bash take main's next number again, and this paragraph goes below the one that merged.
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave the value behind and the Job resolves the old
+  # target, sees the database already there, early-returns, and GATEWAYS.APPLY_SEQ and the gate
+  # mark never arrive. Nothing fails loudly: the Hub's ledger probes for its columns, and a
+  # database without them refuses every tp-ai-gateway apply by name and sends nothing.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 8-up.sql. Three additive columns, two
+  # nullable and one with a default, and a CHECK that every existing row meets (both NULL); inert
+  # on a release whose code does not read them.
+  #
+  # PCP-25873 bumps the VALUE 8 -> 9, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version
+  # keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be reached; and 9-up.sql ships
+  # in the same core-cp-scripts image built from this same tree, so a cluster cannot resolve
+  # target=9 without also having the file to run. (Written as 7 -> 8; tp-helm-charts#11524 merged 8
+  # first, numbers being claimed at merge, so this one is 9 and its paragraph goes below that one.)
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP, and what it costs THIS time. Leave it at 8 and the Job
+  # resolves target=8, sees current=8, early-returns, and CP_SERVERS.AUTH_OWNER never arrives. The
+  # Hub degrades through lib/column-capability.ts, so nothing errors — and on that CP a manual Pull
+  # from Gateway keeps replacing an operator's un-pushed auth change with the gateway's value, the
+  # behaviour this column exists to end, announced by nothing but one WARN.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 9-up.sql. One additive nullable column,
+  # inert on a release whose code does not read it.
+  #
+  # PCP-25746 bumps the VALUE 9 -> 10, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version
+  # keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be reached; and 10-up.sql ships
+  # in the same core-cp-scripts image built from this same tree, so a cluster cannot resolve
+  # target=10 without also having the file to run. (9 is PCP-25873's #11251, which merges first.)
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave it at 9 and the Job resolves target=9, sees
+  # current=9, early-returns, and 10-up.sql never runs: GATEWAYS.CAPABILITIES,
+  # GATEWAYS.ENGINE_SCHEMA_VERSION and the GATEWAY_SNAPSHOTS table never arrive, and nothing
+  # fails. On that CP the Hub cannot record what a tp-ai-gateway (mcp/B) row has enabled, so it
+  # refuses to create one (it probes the column rather than writing a row that cannot say what
+  # it serves). The AI Gateway is then unusable there, and no failing check says why.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 10-up.sql. Two additive nullable columns
+  # and one new, empty table — inert on a release whose code does not read them.
+  #
+  # PCP-24764 bumps the VALUE 10 -> 11, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version
+  # keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be reached; and 11-up.sql ships
+  # in the same core-cp-scripts image built from this same tree, so a cluster cannot resolve
+  # target=11 without also having the file to run. 11 is its place in window B (2026-10-26: 9 is
+  # #11251's, 10 #11242's, 12 #11531's); it was written as a placeholder 17. 11-up.sql needs the
+  # GATEWAY_SNAPSHOTS table, so it merges after #11242's. If the order changes, the pm's standing rule
+  # (2026-10-25) applies: this value, the file names and metadata.bash take main's next number at
+  # merge, and this paragraph goes below whichever paragraphs merged first.
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave it at 10 and the Job resolves target=10, sees
+  # current=10, early-returns, and the three ledger columns never arrive. Nothing fails loudly: the
+  # Hub's ledger probes for its columns, and a database without them refuses every tp-ai-gateway
+  # apply by name and sends nothing.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 11-up.sql. Three additive nullable columns
+  # with no default, inert on a release whose code does not read them.
+  #
+  # PCP-25748 bumps the VALUE 11 -> 12, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version
+  # keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be reached; and 12-up.sql ships
+  # in the same core-cp-scripts image built from this same tree, so a cluster cannot resolve
+  # target=12 without also having the file to run. (9 is #11251, 10 is #11242 and 11 is #11544; they
+  # merge first, in the same window, and their paragraphs go above this one. 12 is real only at
+  # merge: this was written as 15 and renumbered when that order was set.)
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave it at 11 and the Job resolves target=11, sees
+  # current=11, early-returns, and the two CP_SERVERS columns and OAUTH_JWKS_CACHE never arrive.
+  # Nothing fails loudly: the Hub reads and writes the columns through lib/column-capability.ts, so
+  # on that CP a mcp/B server's Secret name cannot be stored (the write is refused with a named
+  # code) and every OAuth Virtual Server of a tp-ai-gateway is left out of its snapshot for want of
+  # a JWKS, each with a named reason.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 12-up.sql. Two additive nullable columns
+  # and one new table, inert on a release whose code does not read them.
+  #
+  # PCP-25921 bumps the VALUE to 13, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version
+  # keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be reached; and 13-up.sql ships
+  # in the same core-cp-scripts image built from this same tree, so a cluster cannot resolve
+  # target=13 without also having the file to run. 13 is the last file of window B (the F2 lane,
+  # PCP-25746): 9 is #11251, 10 is #11242, 11 is #11544, 12 is #11531 and 13 is this change. It
+  # depends on none of them for content, and whichever of them merge first, their paragraphs go
+  # above this one.
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave it at 12 and the Job resolves target=12, sees
+  # current=12, early-returns, and CP_TOOLS.UPSTREAM_NAME never arrives — silently. The Hub reads
+  # and writes the column through lib/column-capability.ts, so nothing errors: tool sync keeps
+  # working and the published name is simply never stored, announced only by one WARN naming the
+  # column. The consumer that needs it (tp-mcp-hub#1678's tp-ai-gateway driver) reads the column
+  # only when it exists and names a tool without it (engine_vs_tool_upstream_name_missing), so on
+  # that CP the AI Gateway's virtual servers lose those tools with a reason and no check says why
+  # the column is absent.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 13-up.sql. One additive nullable column,
+  # inert on a release whose code does not read it.
+  #
+  # PCP-26328 bumps the VALUE 13 -> 14, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version
+  # keeps only keys <= that, so a "1.23.0" key would never be reached; and 14-up.sql ships in the
+  # same core-cp-scripts image built from this same tree, so a cluster cannot resolve target=14
+  # without also having the file to run. (9 to 13, window B, are claimed below it. All of them
+  # merge first, and their paragraphs go above this one.)
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave it at 13 and the Job resolves target=13, sees
+  # current=13, early-returns, and CP_GATEWAY_TOMBSTONES never arrives. Nothing fails: the Hub
+  # probes for the table through lib/column-capability.ts and, while it is absent, records no
+  # removal. A server that a forced delete left on the gateway, or one that comes back, is then
+  # never removed by a later push; the push's warnings name it, and nothing else does.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 14-up.sql. One additive table, inert on a
+  # release whose code does not read it.
+  #
+  # PCP-24764 (S6) bumps the VALUE 14 -> 15, again WITHOUT adding a key, for the reasons every
+  # paragraph above gives: appVersion is still pinned at 1.20.0 by PCP-23334,
+  # resolve_target_schema_version keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be
+  # reached; and 15-up.sql ships in the same core-cp-scripts image built from this same tree, so a
+  # cluster cannot resolve target=15 without also having the file to run. (15 is window C's number,
+  # PCP-25746. 9 to 14 merge first and their paragraphs go above this one; if the order changes,
+  # this value, the file names and metadata.bash take the new number together.)
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave the value behind and the Job resolves the old
+  # target, sees the database already there, early-returns, and the five LLM_* tables never
+  # arrive. Nothing fails loudly: the Hub probes for the tables before it touches them, so on that
+  # CP every LLM store operation answers `llm_store_unavailable` (503) and the tp-ai-gateway
+  # driver's `llm` section refuses to build. The LLM gateway feature is unusable there, and no
+  # failing check says why.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 15-up.sql. Five new tables, empty and
+  # inert on a release whose code does not read them.
+  #
+  # PCP-25898 P2 / PCP-27447 bump the VALUE to 16, again WITHOUT adding a key, for the reasons every
+  # paragraph above gives: appVersion is still pinned at 1.20.0 by PCP-23334,
+  # resolve_target_schema_version keeps only keys <= that, so a "1.22.0"/"1.23.0" key would never be
+  # reached; and 16-up.sql ships in the same core-cp-scripts image built from this same tree, so a
+  # cluster cannot resolve target=16 without also having the file to run. 16 is window C's allocation
+  # (F2, PCP-25746): 14 (#11507) and 15 (#11654) merge first, and their paragraphs go above this one.
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP, and what it costs THIS time. Leave it at 15 and the Job
+  # resolves target=15, sees current=15, early-returns, and CP_SERVERS.GATEWAY_ENTITY_ID and
+  # HUB_ORIGIN never arrive. The Hub reads them through lib/column-capability.ts, so nothing errors:
+  # no server on that CP records which gateway MCP server it is, and a console delete is refused
+  # (409 gateway_peer_unrecorded, tp-mcp-hub PCP-27447) until a pull re-keys the row, announced only
+  # by one WARN naming the columns.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 16-up.sql. Two additive columns (one
+  # nullable with no default, one defaulting to '') and one partial unique index over NULLs, inert
+  # on a release whose code does not read them.
+  #
+  # PCP-27230 (T0) bumps the VALUE to 17, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version keeps
+  # only keys <= that, so a "1.23.0" key would never be reached; and 17-up.sql ships in the same
+  # core-cp-scripts image built from this same tree, so a cluster cannot resolve target=17 without also
+  # having the file to run. (15 is tibco/tp-helm-charts#11654 and 16 is #11636, window C; both merge
+  # first, and their paragraphs go above this one.)
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave it behind and the Job resolves the old target, sees
+  # the database already there, early-returns, and 17-up.sql's fourteen columns never arrive. Nothing
+  # fails: the Hub asks whether every one of them is there before it names any, and its capture (T5a)
+  # binds and serves no kind-B tool name until they are (fail closed), so every tool of a tp-ai-gateway's
+  # Virtual Servers stays unconfirmed, each with a reason. The one sign is the Hub's DEGRADED warning,
+  # logged once per table, which names the missing columns and this fix.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 17-up.sql. Fourteen additive columns (all
+  # nullable but CAPTURE_SEQ, which reads 0 on every gateway) and a CHECK that every existing row meets
+  # (all NULL), inert on a release whose code does not read them.
+  #
+  # PCP-27232 bumps the VALUE to 18, again WITHOUT adding a key, for the reasons above (appVersion pinned at
+  # 1.20.0 by PCP-23334; 18-up.sql ships in the same core-cp-scripts image built from this tree). Leave the
+  # value behind and the Job early-returns at 17: the stored credential values of AI-gateway servers are
+  # never cleared and the Hub's notice has no table to read. Nothing fails, so nothing reports it.
+  # The 1.20-line consequence: a 1.20 database runs 18-up.sql too. A 1.20 database has no mcp/B gateway
+  # (the kind is unreleased there), so the clear finds nothing; the new table stays empty.
+  #
+  # PCP-27171 (S1) bumps the VALUE 18 -> 19, again WITHOUT adding a key, for the reasons every paragraph
+  # above gives: appVersion is still pinned at 1.20.0 by PCP-23334, resolve_target_schema_version keeps
+  # only keys <= that, so a "1.24.0" key would never be reached; and 19-up.sql ships in the same
+  # core-cp-scripts image built from this same tree, so a cluster cannot resolve target=19 without also
+  # having the file to run. The pm's hold of 2026-10-30 (merge after the MCP Hub 1.23 cut) is superseded by the
+  # owner naming PCP-27171 for main on 2026-11-09; 18 is PCP-27232 (#11824), which landed first, and a
+  # migration that lands before this one takes 19, and this paragraph goes below it.
+  #
+  # ⚠️ THE SAME "WORSE THAN AN ERROR" TRAP. Leave it at 18 and the Job resolves target=18, sees
+  # current=18, early-returns, and AI_GATEWAY_TOKEN_REVOCATIONS never arrives. Nothing fails: the Hub
+  # asks whether the table is there before it reads it, and while it is not, its revocation source gives
+  # no list, so with token revocation on no tp-ai-gateway is armed and an armed one is sent nothing, each
+  # with a named reason and an alert. Token revocation is unusable on that CP, and no failing check says why.
+  #
+  # The 1.20-line consequence: a 1.20 database also runs 19-up.sql. One new, empty table, inert on a
+  # release whose code does not read it.
+  # PCP-27614 P3 moves the existing value 20 -> 21, without adding a version-map key. The new
+  # AI_GATEWAY_AGENT_TOKENS table is inert until a Hub image with its issuer/revocation code ships.
+  # Keep the cpScripts image that carries 21 ordered with that consumer. Re-take the migration number
+  # from origin/main at merge and update this value with metadata.bash and both SQL filenames.
   "1.20.0":
-    mcphub: 7
+    # PCP-27614 P3 provisionally occupies 21; PCP-27171 provisionally 22; P7 kid acknowledgements provisionally 23.
+    # Re-take at merge; whichever migration merges first receives 21 and dependent migrations must be renumbered.
+    mcphub: 23

@@ -429,6 +429,28 @@ createUpdateUserKubernetesSecret() {
         return 0
     fi
     
+    # The password is encoded BEFORE the manifest, not inside it. `base64 -w0` is a GNU
+    # extension: off GNU the call fails and the substitution yields an empty value, and a
+    # substitution inside a heredoc cannot fail the write. An empty value renders
+    # `PGPASSWORD:` with nothing after it, which is a YAML null rather than an empty string,
+    # so kubectl applies `data: {}` with rc 0 - the key is DROPPED, and a re-apply over a
+    # healthy Secret prunes the one that worked. `tr` is hardening, not the fix: this
+    # password is short of every wrap column, so tr makes single-line output a property of
+    # this pipeline rather than of the input length.
+    if [ -z "${service_password}" ]; then
+        echo "******* ERROR: No password was supplied for user '${PGUSER}'"
+        echo "******* Refusing to write secret ${SERVICE_NAME}-postgres-credential with an empty PGPASSWORD."
+        return 1
+    fi
+
+    local _encoded
+    _encoded="$(printf '%s' "${service_password}" | base64 | tr -d '\n\r')"
+    if [ -z "${_encoded}" ]; then
+        echo "******* ERROR: Could not base64-encode the password for user '${PGUSER}'"
+        echo "******* Refusing to write secret ${SERVICE_NAME}-postgres-credential with an empty PGPASSWORD."
+        return 1
+    fi
+
     # Use a variable for the secret YAML content to debug more easily
     secret_yaml=$(cat <<EOF
 apiVersion: v1
@@ -438,7 +460,7 @@ metadata:
   name: ${SERVICE_NAME}-postgres-credential
   namespace: ${POD_NAMESPACE}
 data:
-  PGPASSWORD: $(echo -n "${service_password}" | base64 -w0)
+  PGPASSWORD: ${_encoded}
 EOF
 )
 

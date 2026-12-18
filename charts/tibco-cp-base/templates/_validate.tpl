@@ -10,6 +10,10 @@
 ================================================================   
 */}}
 
+{{/* DEAD CODE: nothing includes tibco-cp-base.validate, so all 18 fail guards below are inert --
+     the default render succeeds with an empty controlPlaneInstanceId. Wiring it up turns them all
+     on at once and needs its own blast-radius review, tracked as a follow-up; until then put new
+     render guards where fail is proven live, e.g. tp-cp-core/templates/jobs.yaml. */}}
 {{- define "tibco-cp-base.validate" -}}
 
 {{- with .Values.global.tibco.containerRegistry }}

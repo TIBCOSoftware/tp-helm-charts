@@ -4,5 +4,5 @@
   in the license file that is distributed with this file.
 */}}
 
-{{- define "identity-provider.generated.buildNumber" }}1335{{end -}}
-{{- define "identity-provider.generated.buildTimestamp" }}09-03-26_07.30.00_PM{{end -}}
+{{- define "identity-provider.generated.buildNumber" }}1353{{end -}}
+{{- define "identity-provider.generated.buildTimestamp" }}11-26-26_12.51.05_AM{{end -}}

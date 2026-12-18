@@ -8,6 +8,12 @@
 # This file maps each released tibco-cp-base chart version to the expected
 # database schema version for each service. Only services whose schema version
 # changed in that release are listed under each version.
+#
+# NOTE: keep a trailing newline at the end of this file. _yaml_get_service_version
+# in postgres-helper.bash reads it with `while IFS= read -r line`, which silently
+# skips a final line that has no newline terminator -- that would make the last
+# version block look empty and resolve the schema version back to the previous
+# release.
 ################################################################################
 
 versions:
@@ -50,27 +56,32 @@ versions:
     idm: 9
     tscutd: 23
 
-  # tscscheduler: -1 signals that the service has been removed (CPS-2661).
+  # tscscheduler: -1 signals that the service has been removed.
   # resolve_target_schema_version treats -1 as "service deleted" and skips it.
   "1.21.0":
     tscscheduler: -1
     tscutd: 24
     idm: 10
 
-# PCP-19871 (orch-mon merge): tscutd 25 is 25-up.sql, which adds the monitoring columns and the
-# MON_* tables. manageDbSchema resolves the target from THIS file, so leaving it at 24 would make
-# 25-up.sql silently never run and the check-sql-schema-version init containers block forever.
-# 25 rather than 24 because main owns 24-up.sql for PCP-20702; the migrate_finops.sh gate in
-# tp-cp-core/templates/jobs.yaml is keyed >=1.22.0 to match.
-#
-# monitoringdb: -1 retires the monitoring database (PCP-23723), following the PCP-6689 pattern
-# used for tscscheduler: resolve_target_schema_version returns empty, so manageDbSchema skips it
-# before any bootstrap or SQL runs. Nothing is dropped — on upgrade the database is simply left
-# orphaned but intact, which is what makes a rollback survivable, since an older core-cp-scripts
-# image resolves monitoringdb to 6 again and finds its data still there. That is why there is no
-# drop script.
   "1.22.0":
-    # PCP-23170: pengine 6 is 6-up.sql, which adds the Application Operator role rows.
+    # pengine 6 is 6-up.sql, which adds the Application Operator role rows.
     pengine: 6
     tscutd: 25
     monitoringdb: -1
+
+# tscutd 26 is 26-up.sql: the license AND token expiration alert rule resource types, the shared
+# generic V3_EXPIRATION_ALERT_NOTIFICATIONS dedup ledger, and the widened alert-rule/receiver
+# materialized views. It also carries the rule-manager changes (service accounts, custom PromQL
+# alert-rule variant, actions, email templates, sa_id). 25 shipped in 1.22.0, so this cannot ride on
+# it. manageDbSchema resolves the target from THIS file, so the 1.23.0 entry MUST read tscutd: 26 or
+# 26-up.sql never runs and the schema-version init containers block.
+# pengine 7 is 7-up.sql, which carries both 1.23.0 pengine changes: it adds 'ct-allow-wildcard':true
+# to the PLATFORM_OPS and DEV_OPS policy rows (control-tower access for their "all data planes"
+# grants) AND migrates Phase-1 BW6 grants to the k8s-aligned entity grammar in place
+# (<dp>|bw6[|<agent>] -> <dp>|bw6|allentities[|<agent>]). 6 shipped in 1.22.0.
+# idm 11 is 11-up.sql, a partial index on OAUTH2_ACCESS_TOKENS for the named-token expiry lookup
+# plus the ALERT_RULE_ID column; idm last shipped 10 in 1.21.0.
+  "1.23.0":
+    pengine: 7
+    tscutd: 26
+    idm: 11

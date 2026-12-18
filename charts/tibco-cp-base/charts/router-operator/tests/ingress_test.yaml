@@ -1,0 +1,59 @@
+# Copyright (c) 2023-2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+suite: router-operator ingress
+templates:
+  - ingress.yaml
+tests:
+  - it: should set traefik router priority annotation by default
+    set:
+      ingress.enabled: true
+      ingress.hosts:
+        - host: "*.example.com"
+          paths:
+            - path: /
+              pathType: Prefix
+              port: 100
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Ingress
+      - equal:
+          path: metadata.annotations["traefik.ingress.kubernetes.io/router.priority"]
+          value: "1"
+
+  - it: should not duplicate annotation when user already sets it
+    set:
+      ingress.enabled: true
+      ingress.annotations:
+        traefik.ingress.kubernetes.io/router.priority: "5"
+      ingress.hosts:
+        - host: "*.example.com"
+          paths:
+            - path: /
+              pathType: Prefix
+              port: 100
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.annotations["traefik.ingress.kubernetes.io/router.priority"]
+          value: "5"
+
+  - it: should not inject priority annotation when routerPriority is 0
+    set:
+      ingress.enabled: true
+      ingress.routerPriority: 0
+      ingress.hosts:
+        - host: "*.example.com"
+          paths:
+            - path: /
+              pathType: Prefix
+              port: 100
+    asserts:
+      - hasDocuments:
+          count: 1
+      - notExists:
+          path: metadata.annotations["traefik.ingress.kubernetes.io/router.priority"]

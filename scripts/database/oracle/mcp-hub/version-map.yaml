@@ -1,0 +1,131 @@
+versions:
+  # ⚠️ THIS FILE LIVES AT GROUP DEPTH — scripts/database/oracle/mcp-hub/version-map.yaml,
+  # BESIDE the mcphub/ service directory and NOT inside it. resolve_version_map_file
+  # (oracle-helper.bash) reads EXACTLY ${ORACLE_SCRIPTS_LOCATION}/version-map.yaml, and
+  # ORACLE_SCRIPTS_LOCATION names the oracle/<chart-group> tree — /opt/tibco/tsc/scripts/oracle/
+  # mcp-hub. One level deeper is invisible to it, and the helper then aborts the Job. The two
+  # working layouts beside this one have the same shape:
+  # scripts/database/postgres/mcp-hub/version-map.yaml and
+  # scripts/database/oracle/tibco-cp-base/version-map.yaml.
+  #
+  # 1.20.0 is where MCP Hub starts releasing externally, so that is the first (and only)
+  # entry — there is no supported upgrade from an earlier line. The key is 1.20.0 and NOT
+  # 1.22.0: CHART_APP_VERSION comes from the SUBCHART's appVersion
+  # (charts/tibco-cp-mcp-hub/charts/mcp-hub-webserver/Chart.yaml), which is pinned at "1.20.0",
+  # and validate_target_chart_version demands an EXACT top-level key. The Postgres twin beside
+  # this file is keyed "1.20.0" for the same reason; moving appVersion instead would break that
+  # already-working engine, and that exact shape was tried and reverted once before.
+  #
+  # ORACLE USES A SINGLE CONSOLIDATED SQL FILE — NOT INCREMENTAL MIGRATIONS.
+  # The Postgres tree ships individual N-up.sql files (1-up through 23-up, one per schema
+  # change; 7 is a data correction with no DDL). The Oracle tree instead has a single idempotent 23-up.sql that is the complete
+  # baseline schema. PCP-24935 created this consolidated file, folding in all DDL that the
+  # Postgres tree accumulated across PCP-22686, PCP-23515, PCP-24482, PCP-24759 (AC4+AC5),
+  # and PCP-24963. The schema version started at 6 — not 1 — and is now 7, so that a fresh Oracle install
+  # and a fully-migrated Postgres install both stamp the same version, keeping cross-engine
+  # tooling and assertions aligned.
+  #
+  # ⚠️ A DDL CORRECTION TO THIS BASELINE DOES **NOT** BUMP THE VERSION, AND MUST NOT.
+  # That is the opposite of the Postgres rule below, and the reason is in the runner rather
+  # than in this file. GATEWAYS.DESIRED_CONFIG_REVISION was declared NOT NULL with no
+  # default, on the stated assumption that "the Hub is the sole writer and always provides
+  # this value explicitly". The assumption is FALSE — the Hub omits the column on insert and
+  # relies on the Postgres DEFAULT '' — so on Oracle every gateway registration died with
+  # ORA-01400 and the deploy endpoint answered 502. The column is now nullable, which is the
+  # only way Oracle can spell "nothing issued yet": it cannot store '' at all.
+  #
+  # At the time, bumping 6 → 7 to push that repair at an existing schema was TRIED AND REVERTED
+  # (superseded by the paragraph that follows this one), because
+  # it makes things strictly worse. oracle-helper.bash has no incremental chain to walk and
+  # says so itself — "cannot advance from schema version 6 to 7 ... the corpus carries no
+  # incremental script for this step, and the baseline creates a schema from nothing rather
+  # than advancing one. Failing loudly rather than running a CREATE over live data." So a
+  # bump does not repair an existing schema; it FAILS its schema Job outright. Left at 6,
+  # the same schema reports "already at version 6, no action needed" and the Job SUCCEEDS.
+  #
+  # What that costs, stated plainly: an Oracle schema created by the earlier baseline keeps
+  # the NOT NULL and keeps 502-ing, and no chart change can reach it. Recreate the schema, or
+  # apply `ALTER TABLE gateways MODIFY desired_config_revision NULL` by hand. That is
+  # acceptable only because this engine is pre-release and every such schema is a dev CP;
+  # once Oracle ships, the first real migration has to teach the runner a chain, and THEN
+  # this value starts moving.
+  #
+  # SUPERSEDED, and why that is acceptable: the baseline was later renamed 6 -> 7 to stay in
+  # step with the Postgres chain, whose 7-up.sql is a DATA correction only (no DDL, nothing to
+  # fold in, and no Oracle row can carry the state it corrects). The cost described above is real
+  # and unchanged: an Oracle mcphub schema already stamped 6 now FAILS its schema Job with
+  # "cannot advance from schema version 6 to 7" and must be recreated. It adds no new class of
+  # breakage here, because the same resync moves the Oracle tscutd baseline 25 -> 26, which
+  # already forces every existing Oracle control plane to be recreated.
+  #
+  # Every CREATE TABLE / ALTER TABLE statement in 23-up.sql is wrapped in
+  # EXCEPTION WHEN SQLCODE = -955 / -1430 / -2264 blocks, so it is safe to re-run against a
+  # populated schema without errors. oracle-helper.bash resolves target=23 from this map,
+  # compares it to the current SCHEMA_VERSION stamp, and runs 23-up.sql only when needed.
+  #
+  # ⚠️ The key is matched against CHART_APP_VERSION, which the Job sources from
+  # mcp-hub-webserver's OWN Chart.yaml appVersion (jobs.yaml -> {{ .Chart.AppVersion }} inside
+  # the subchart) — NOT the parent chart's version or appVersion. resolve_target_schema_version
+  # keeps only keys <= that target, so if this key is ever ahead of that appVersion the lookup
+  # returns nothing and manageDbSchema SKIPS mcphub silently, leaving the database uncreated.
+  # Keep the two in step.
+  #
+  # PCP-23334 — READ THIS BEFORE ADDING A KEY HERE FOR A NEW LINE.
+  #
+  # A key must NOT be added here ahead of a core-cp-scripts image that carries it. This file is
+  # the SOURCE of the map; the map the cluster actually consults is the copy baked into the
+  # pinned core-cp-scripts image. mcp-hub-webserver's db-setup Job mounts only /tmp, /private
+  # and the db-ssl secret — there is no version-map volume — so resolve_version_map_file
+  # resolves ORACLE_SCRIPTS_LOCATION inside that image.
+  #
+  # That matters because validate_target_chart_version requires an EXACT key (_yaml_has_version),
+  # not the <= walk resolve_target_schema_version does. So adding "1.21.0" here and moving
+  # mcp-hub-webserver's appVersion to 1.21.0 in the same change is a RUNTIME break, not a CI one:
+  # the source-only bats invariants go green while the deployed helper aborts with
+  # "Target chart version '1.21.0' is not defined" and the database is never created.
+  #
+  # This is exactly what was attempted and reverted on PR #10426. The ordering is:
+  #   1. add the key here and merge it;
+  #   2. wait for a core-cp-scripts build that contains it;
+  #   3. pin that image in mcp-hub-webserver/values.yaml;
+  #   4. only THEN move mcp-hub-webserver's appVersion.
+  # Until step 3 lands, appVersion stays 1.20.0 even while the chart version moves to the
+  # 1.21 line — those two are independent, and only appVersion is load-bearing here.
+  #
+  # Bumping the VALUE rather than adding a new key is deliberate: appVersion is pinned at
+  # 1.20.0 by PCP-23334, and resolve_target_schema_version keeps only keys <= that, so a
+  # "1.21.0"/"1.22.0" key would never be reached. The map the cluster reads is baked into
+  # the pinned core-cp-scripts image, and 23-up.sql ships in that same image from this same
+  # tree — a cluster cannot resolve target=N without also having 23-up.sql (which includes
+  # that change) to run.
+  #
+  # ⚠️ THE "WORSE THAN AN ERROR" TRAP. When new DDL is added to the baseline and this value is
+  # NOT bumped, the Job resolves the current target, sees current=target, early-returns, and
+  # the new columns NEVER ARRIVE — silently. The Hub reads them defensively and degrades
+  # rather than errors, so nothing alerts. Always bump this value when the baseline gains new
+  # ALTER TABLE statements.
+  #
+  # Schema changes consolidated into 23-up.sql (mirrors the Postgres incremental chain):
+  #   PCP-22686  gateways.REGION — folded into baseline; no separate migration needed
+  #   PCP-23515  data correction — plugin mode 'enforce' -> 'transform' for non-blocking plugins
+  #   PCP-24482  gateways: REPORTED_CHART/AGENT/GATEWAY_VERSION, PLACEMENT (nullable/default)
+  #              cp_virtual_servers: INCLUDE_ALL_TOOLS_FROM
+  #   PCP-24759  gateways: BUSINESS_TYPE NOT NULL default 'mcp', GATEWAY_KIND NOT NULL default 'A'
+  #   PCP-24759  gateways: RUNTIME_HEALTH NOT NULL default 'unknown', RUNTIME_HEALTH_OBSERVED_AT,
+  #   (AC5)              RUNTIME_HEALTH_ERROR, DESIRED_CONFIG_REVISION NOT NULL, APPLIED_CONFIG_REVISION
+  #   PCP-24963  cp_servers: INJECTABLE_HEADERS (nullable, no default — NULL vs '[]' is semantic)
+  #   (7)        Postgres 7-up.sql: data correction only (RetryWithBackoffPlugin binding mode);
+  #              nothing to fold in, the baseline is renamed 6 -> 7 for version parity alone
+  #   (8..23)    Postgres 8-up.sql .. 23-up.sql: GATEWAYS send counter / gate mark / capabilities /
+  #              capture / deploy note; CP_SERVERS auth owner / credential reference / peer id /
+  #              inventory; CP_TOOLS upstream name and kind-B binding; CP_VIRTUAL_SERVERS tool pins;
+  #              tables GATEWAY_SNAPSHOTS, OAUTH_JWKS_CACHE, CP_GATEWAY_TOMBSTONES, the five LLM_*
+  #              tables, CP_SERVER_CREDENTIAL_CLEARS, AI_GATEWAY_TOKEN_REVOCATIONS,
+  #              AI_GATEWAY_AGENT_TOKENS and AI_GATEWAY_AGENT_KEY_ACKS. The baseline is renamed
+  #              7 -> 23; its header lists each step and the two data steps (18, 20) not carried.
+  #              The Postgres 21..23 numbers are provisional on main: if they are re-taken, this
+  #              value, the baseline's name and stamp, and metadata.bash move with them.
+  #              An Oracle mcphub schema already stamped 7 is NOT advanced by a plain upgrade:
+  #              re-apply with RERUN_CURRENT_UPGRADE=true, or recreate it.
+  "1.20.0":
+    mcphub: 23

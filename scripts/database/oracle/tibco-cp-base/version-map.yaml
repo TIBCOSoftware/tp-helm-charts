@@ -1,0 +1,113 @@
+# Copyright (c) 2023-2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+################################################################################
+# Chart Version to Schema Version Mapping (Oracle)
+#
+# Oracle counterpart of scripts/database/postgres/tibco-cp-base/version-map.yaml,
+# and the file its sql/README.md lists under "Not yet provided". Same format and
+# the same pure-bash reader (there is no yq in the image): a top-level
+# `versions:` key, two-space-indented QUOTED chart versions, four-space
+# `<service>: <integer>` bodies. Keep the indentation and the quotes exactly as
+# they are -- the reader is grep/sed/awk over these literal shapes.
+#
+# THE VALUES ARE NOT THE POSTGRES VALUES. Each one mirrors CURRENT_VERSION in
+# that service's ORACLE metadata.bash -- tscutd/scripts/metadata.bash (26,
+# PCP-23487), tscorch/scripts/metadata.bash (1, PCP-24179) and defaultidp/
+# scripts/metadata.bash (2, PCP-24230), and idm/scripts/metadata.bash at 11 (PCP-21476).
+# Every service the map names now ships a tree here, so there are no reserved
+# entries left: each value has a metadata.bash on this branch to be kept in
+# lockstep with, and it MUST be, because the map value OVERRIDES
+# metadata.bash: the runner sources metadata.bash and then re-exports
+# CURRENT_VERSION from the resolved map entry. Seeding a fresh Oracle lineage at
+# 1 would therefore not start a new chain, it would make the DB version stamped
+# by the consolidated baseline (26 for tscutd, 11 for idm) LOOK newer than the
+# target and route the very first Oracle install into a rollback. The resolved
+# value also NAMES the baseline -- the runner applies sql/<resolved>-up.sql --
+# so a map entry with no matching file aborts the service rather than applying
+# the wrong one, and a greenfield install refuses outright when the map and
+# metadata.bash disagree.
+#
+# At 1.23.0 tscutd agrees with the Postgres map again (26), because Oracle's single
+# consolidated baseline reproduces the Postgres end state at that release: the
+# Oracle tscutd baseline was renamed 25-up.sql -> 26-up.sql to follow Postgres, and
+# carries everything Postgres folded into its 26-up.sql (CIndex CDC removal, alb).
+# pengine is 7 on both engines, reached by different changes. Oracle pengine 7
+# (PCP-26753) adds the ordered policy log tables (PENGINE_POLICY_HEAD /
+# PENGINE_POLICY_LOG), which replace the LISTEN/NOTIFY that Oracle lacks and
+# Postgres keeps using; Postgres never gets those tables. Postgres pengine 7 is a
+# data-only CASBIN_RULE migration (ct-allow-wildcard on the PLATFORM_OPS / DEV_OPS
+# rows, BW6 g2 grants to the entity grammar), and the Oracle 7-up.sql carries those
+# same updates, so the two maps agree on 7. Versions diverged for a while on the 1.21/1.22 lines, when
+# Postgres moved by INCREMENTAL steps (tscutd 23 -> 24 -> 25) that the Oracle
+# baseline had not absorbed yet. The rule that came out of it still holds: an
+# Oracle N-up.sql is a CONSOLIDATED BASELINE 0 -> N that replaces its predecessor
+# (ONE file per service, no step files), while the Postgres N-up.sql of the same
+# number is an INCREMENTAL step. Same filename, same stamp, different operation
+# -- so always qualify the engine when naming a migration file.
+#
+# EXISTING ORACLE SCHEMAS. A fresh install applies the N-up.sql resolved here.
+# An existing schema that reads below that value is refused, unless the run sets
+# RERUN_CURRENT_UPGRADE=true, which applies that same N-up.sql over it; at the
+# value resolved here the same flag re-applies it, as on Postgres. That only works
+# for a baseline written to be re-runnable (tscutd's is): it adds what is missing,
+# replaces views and triggers, and re-stamps its single SCHEMA_VERSION row. A
+# baseline that is not re-runnable fails at its first CREATE (ORA-00955). A
+# re-apply does not change an existing column, key or row unless the file
+# carries an explicit, guarded in-place change for it (tscutd's CAPABILITY_ID
+# VARCHAR2 -> CLOB IS JSON conversion is the example). So moving a value below
+# needs RERUN_CURRENT_UPGRADE=true on every existing install, or no installed
+# base yet.
+#
+# WARNING: the key is matched against CHART_APP_VERSION, which the Job sources
+# from tp-cp-core's OWN Chart.yaml appVersion (charts/tibco-cp-base/charts/
+# tp-cp-core/templates/jobs.yaml -> {{ .Chart.AppVersion }}, evaluated inside the
+# SUBCHART) -- not the parent tibco-cp-base version or appVersion. The two
+# directions of drift fail differently, and only one of them is loud:
+#   - a key BEHIND the appVersion is a HARD FAILURE. The target must be an exact
+#     top-level key (validate_target_chart_version), so a missing key aborts the
+#     schema-management Job and blocks the install.
+#   - a SERVICE whose only entry is AHEAD of the appVersion is a HARD FAILURE
+#     ON ORACLE, unlike Postgres. Resolution keeps only keys <= the target, so
+#     the lookup returns nothing; postgres-helper.bash then logs "no version-map
+#     entry ... skipping" and carries on, but oracle-helper.bash treats a
+#     service directory that resolves no entry as an error and BREAKS the
+#     service loop, aborting the Job for every service (PCP-24230). So every
+#     service that ships an Oracle tree needs an entry at or before
+#     tp-cp-core's appVersion, which is 1.23.0 on this branch.
+# tp-cp-core's appVersion is now 1.23.0 and this map carries that single key: the
+# earlier 1.20.0 / 1.21.0 / 1.22.0 keys were collapsed into it. Add a key for every
+# appVersion a chart renders; an older key is never relied on.
+#
+# EVERY top-level key here must exist for the appVersion the chart renders:
+# validate_target_chart_version does an EXACT top-level match on CHART_APP_VERSION and
+# aborts db-schema-management outright when it is missing -- before it connects, and for
+# every service at once. Moving tp-cp-core's appVersion therefore means adding the
+# matching key HERE as well as to the Postgres map beside it.
+#
+# tscorch and tscutd became runnable at this change: their metadata.bash now
+# declares the neutral DB_NAME / DB_USER contract the runner reads.
+################################################################################
+
+versions:
+  # tp-cp-core's appVersion is 1.23.0. Oracle moved with Postgres on this line for tscutd
+  # 25 -> 26 (the baseline was renamed 25-up.sql -> 26-up.sql). pengine is 7 here and in the
+  # Postgres map: Oracle 7 is the policy log plus the Postgres 7 data updates (see above). The
+  # corpus is still one consolidated baseline per service, each named for the version it stamps.
+  # Values are repeated rather than left to the resolver's walk back, so any divergence
+  # from the Postgres map is stated, not inferred. monitoringdb: -1 retires it on both
+  # engines (it ships no Oracle tree), matching the Postgres tombstone.
+  #
+  # No tscscheduler entry, deliberately: the service is retired, it ships no Oracle tree
+  # at all, and the Postgres map tombstones it with -1 from 1.21.0. An entry here would
+  # name a service directory that does not exist.
+  "1.23.0":
+    defaultidp: 2
+    idm: 11
+    tscutd: 26
+    tscorch: 1
+    tasdataserver: 7
+    tasdomainserver: 3
+    pengine: 7
+    monitoringdb: -1

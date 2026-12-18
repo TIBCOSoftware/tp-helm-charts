@@ -1,0 +1,94 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{/*
+PCP-26412: ingress for o11y-service, restricting the Hawk quickquery port to the metrics clients.
+The pod opts out of the namespace-wide "default-ingress" policy (label default-ingress=disable),
+because NetworkPolicies are additive and that policy admits every CP pod on all ports.
+Other pod ports (service.targetPort + otherPorts) keep their previous sources: the CP namespaces when createNetworkPolicy is on,
+otherwise any source (the pod was not isolated before). Ports are enumerated rather than
+ranged (endPort) so a CNI without endPort support cannot block the main port.
+No Egress policyType: o11y egress (incl. querynode :9681) stays under the "default" policy.
+Rendered exactly when the gate is on (the gate guard refuses gate on with networkPolicy.enabled=false),
+so the quickquery port and this policy always land in the same release.
+PCP-28411: also rendered while the querynode gateway is on (o11y-service serves :9681 in-process, with
+admin :9682). This policy is then the :9681 trust boundary, as the separate qn-gateway-ingress policy was:
+:9681 only from the readers of TP_CP_QUERYNODE_HOST and :9682 only from CP Prometheus, same namespace
+only (subscription namespaces share the controlplane-instance-id label and their pods could copy a
+client label; the gateway answers with the subscription named in the query until PCP-26427). Every
+other pod port keeps exactly the sources it had under default-ingress (render-asserted in
+qn-gateway-assert.sh), so no caller of today's o11y APIs loses access.
+*/}}
+{{- if eq (include "tp-cp-o11y.ingressPolicy.enabled" .) "true" }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "tp-cp-o11y.consts.appName" . }}-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tp-cp-o11y.shared.labels.standard" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tp-cp-o11y.shared.labels.selector" . | nindent 6 }}
+  policyTypes:
+  - Ingress
+  ingress:
+  - ports:
+    {{- range include "tp-cp-o11y.hawkQuickQuery.openPorts" . | fromJsonArray }}
+    - protocol: TCP
+      port: {{ . }}
+    {{- end }}
+    {{- if .Values.global.tibco.createNetworkPolicy }}
+    from:
+    - namespaceSelector:
+        matchLabels:
+          platform.tibco.com/controlplane-instance-id: {{ include "tp-cp-o11y.cp-instance-id" . }}
+      podSelector: {}
+    - namespaceSelector:
+        matchLabels:
+          networking.platform.tibco.com/non-cp-ns: enable
+      podSelector: {}
+    {{- end }}
+  {{- if eq (include "tp-cp-o11y.hawkQuickQuery.enabled" .) "true" }}
+  - ports:
+    - protocol: TCP
+      port: {{ include "tp-cp-o11y.hawkQuickQuery.port" . }}
+    {{- /* Same namespace only: the clients run in the CP namespace, while subscription namespaces
+    carry the same controlplane-instance-id label and their pods could copy a client label. */}}
+    from:
+    - podSelector:
+        matchExpressions:
+        - key: app.kubernetes.io/name
+          operator: In
+          values:
+          {{- include "tp-cp-o11y.hawkQuickQuery.clients" . | fromJsonArray | toYaml | nindent 10 }}
+  {{- end }}
+  {{- if eq (include "tp-cp-o11y.qnGateway.enabled" .) "true" }}
+  - ports:
+    - protocol: TCP
+      port: 9681
+    from:
+    - podSelector:
+        matchExpressions:
+        - key: app.kubernetes.io/name
+          operator: In
+          values:
+          {{- include "tp-cp-o11y.qnGateway.clients" . | fromJsonArray | toYaml | nindent 10 }}
+  {{- /* Admin (/metrics, /routes, /readyz, /healthz; no auth by design): CP Prometheus only. Kubelet
+  probes come from the node, which CNIs admit regardless. Operators use kubectl port-forward. */}}
+  - ports:
+    - protocol: TCP
+      port: 9682
+    from:
+    - podSelector:
+        matchExpressions:
+        - key: app.kubernetes.io/name
+          operator: In
+          values:
+          {{- include "tp-cp-o11y.qnGateway.adminClients" . | fromJsonArray | toYaml | nindent 10 }}
+  {{- end }}
+{{- end }}

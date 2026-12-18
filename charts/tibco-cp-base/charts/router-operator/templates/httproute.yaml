@@ -45,8 +45,13 @@ spec:
     - path:
         type: PathPrefix
         value: /
-    {{- if eq .Values.gatewayRoute.controllerName "netscalercpx" }}
+    {{- $userHasRequestHeaderModifier := false }}
+    {{- range .Values.gatewayRoute.filters }}
+    {{- if eq .type "RequestHeaderModifier" }}{{- $userHasRequestHeaderModifier = true }}{{- end }}
+    {{- end }}
+    {{- if or (eq .Values.gatewayRoute.controllerName "netscalercpx") .Values.gatewayRoute.filters }}
     filters:
+    {{- if and (eq .Values.gatewayRoute.controllerName "netscalercpx") (not $userHasRequestHeaderModifier) }}
     - type: RequestHeaderModifier
       requestHeaderModifier:
         add:
@@ -55,7 +60,82 @@ spec:
         - name: X-Forwarded-Port
           value: "443"
     {{- end }}
+    {{- if .Values.gatewayRoute.filters }}
+    {{- tpl (toYaml .Values.gatewayRoute.filters) $ | nindent 4 }}
+    {{- end }}
+    {{- end }}
     backendRefs:
     - name: {{ include "router-operator.consts.appName" . }}
       port: 100
+{{- range .Values.gatewayRoute.additionalHttpRoutes }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ required "each gatewayRoute.additionalHttpRoutes entry requires a 'name' field" .name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "router-operator.shared.labels.standard" $ | nindent 4 }}
+  {{- if .annotations }}
+  annotations:
+    {{- range $key, $value := .annotations }}
+    {{- printf "%s: %s" $key (tpl $value $ | quote) | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  {{- if .parentRefs }}
+  parentRefs:
+  {{- range .parentRefs }}
+  - name: {{ .name }}
+    {{- if .namespace }}
+    namespace: {{ .namespace }}
+    {{- else }}
+    namespace: {{ $.Release.Namespace }}
+    {{- end }}
+    {{- if .sectionName }}
+    sectionName: {{ .sectionName }}
+    {{- end }}
+    {{- if .port }}
+    port: {{ .port }}
+    {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- if .hostnames }}
+  hostnames:
+  {{- range .hostnames }}
+  - {{ tpl . $ | quote }}
+  {{- end }}
+  {{- end }}
+  rules:
+  {{- if .rules }}
+  {{- tpl (toYaml .rules) $ | nindent 2 }}
+  {{- else }}
+  - matches:
+    - path:
+        type: {{ .pathType | default "PathPrefix" }}
+        value: {{ .path | default "/" }}
+    {{- $userHasRequestHeaderModifier := false }}
+    {{- range .filters }}
+    {{- if eq .type "RequestHeaderModifier" }}{{- $userHasRequestHeaderModifier = true }}{{- end }}
+    {{- end }}
+    {{- if or (eq $.Values.gatewayRoute.controllerName "netscalercpx") .filters }}
+    filters:
+    {{- if and (eq $.Values.gatewayRoute.controllerName "netscalercpx") (not $userHasRequestHeaderModifier) }}
+    - type: RequestHeaderModifier
+      requestHeaderModifier:
+        add:
+        - name: X-Forwarded-Proto
+          value: https
+        - name: X-Forwarded-Port
+          value: "443"
+    {{- end }}
+    {{- if .filters }}
+    {{- tpl (toYaml .filters) $ | nindent 4 }}
+    {{- end }}
+    {{- end }}
+    backendRefs:
+    - name: {{ include "router-operator.consts.appName" $ }}
+      port: {{ .port | default 100 }}
+  {{- end }}
+{{- end }}
 {{- end }}
