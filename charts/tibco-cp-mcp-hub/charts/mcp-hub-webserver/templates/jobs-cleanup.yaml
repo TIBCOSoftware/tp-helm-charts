@@ -1,0 +1,601 @@
+{{/*
+  Copyright (c) 2023-2026. Cloud Software Group, Inc.
+  This file is subject to the license terms contained
+  in the license file that is distributed with this file.
+*/}}
+
+{{- /*
+  POST-DELETE DATABASE CLEANUP -- the mirror of the pre-install Job in jobs.yaml.
+
+  Modelled on charts/tibco-cp-ai-agent/templates/jobs-cleanup.yaml: ONE Job and nothing else.
+  Deliberately NOT modelled on charts/tibco-cp-base/charts/tp-cp-core/templates/jobs-cleanup.yaml,
+  which additionally ships a post-delete ServiceAccount, Role and RoleBinding -- it needs them
+  because THAT chart owns those objects and Helm removes them before the hook runs. This chart
+  owns none of them: the hook runs as mcp-hub-webserver.service-account-name, i.e.
+  global.tibco.serviceAccount, a Control-Plane-owned account that tibco-cp-base's own role
+  already grants pods / secrets / configmaps on. Re-declaring that RBAC here would create a
+  second owner for objects this release did not make.
+
+  ⛔ THE WHOLE FILE IS GATED ON AN OPT-IN FLAG THAT DEFAULTS TO TODAY'S BEHAVIOUR: no hook at
+  all. That is the safeguard, and it is not interchangeable with base's shape ("always render
+  the Job, let DELETE_DB_ON_UNINSTALL decide inside the container"). A rendered-but-disabled
+  Job still schedules a pod and still COLD-PULLS the cpScripts image at teardown time -- an
+  image this chart pins to its own tag, so an IfNotPresent pull by any other chart does not
+  warm it, and a pull of it has been measured at ~11 minutes. If that pull fails
+  (ImagePullBackOff on a cluster already being torn down, a registry secret already deleted,
+  a node with no cached layer) `helm uninstall` BLOCKS on the hook until its timeout. That
+  would be a brand-new failure mode introduced into a teardown path that is currently 100%
+  reliable precisely because it does nothing at all. Defaulting the flag false keeps the
+  default render byte-identical to today, so no existing postgres Control Plane changes
+  behaviour on uninstall.
+
+  The remaining gate terms MIRROR jobs.yaml term for term, because this Job's job is to remove
+  exactly what that one created: nothing was created in a replica region (the setup Job is
+  skipped there), nothing was created when the operator took over the migration by hand
+  (manageDbSchema=false -- they own the teardown too), and nothing was created on sqlite,
+  which is a file on a PVC and has no database, user or credential Secret to drop.
+
+  ⚠️ KNOWN HAZARD ON ORACLE -- A FAILED RUN CAN LEAVE A STATE THIS HOOK CANNOT REPAIR.
+  deleteOracleSchemaUser does its two steps in this order: it STOPs and DELETEs the per-service
+  service alias first (in `manage` mode), and only then issues DROP USER ... CASCADE. Oracle
+  refuses DROP USER with ORA-01940 ("cannot drop a user that is currently connected") while any
+  session is still attached as that user, and this hook fires IMMEDIATELY after Helm deletes the
+  Deployment -- pod termination is asynchronous, so a webserver pod still inside its grace
+  period can still be holding a connection. The window is small but real, and if it is lost the
+  failure is: alias GONE, user PRESENT.
+  That half-state is worse than either end of it. The schema user and all its data survive, but
+  the alias the application connects THROUGH does not, so a later reinstall cannot simply reuse
+  the schema: it only re-creates the alias when it runs with ORACLE_SERVICE_ALIAS_MODE=manage,
+  and under `verify` or `off` it fails on an alias that is not defined. Recovery is therefore
+  manual -- either re-run this teardown by hand once the pods are really gone (the DROP USER is
+  idempotent enough: the alias DDL swallows "does not exist"), or re-create the alias and
+  reinstall. Read the Job's log before assuming an uninstall that reported failure did nothing.
+*/}}
+{{- $engine := include "mcp-hub-webserver.db.engine" . }}
+{{- /* NORMALISED TO A REAL BOOLEAN, and on this template that is a safety property rather than
+       a style point. A YAML or JSON *string* "false" -- what `--set-string`, a quoted values
+       entry, or a templated recipe value all produce -- is a NON-EMPTY string, and Go templates
+       treat every non-empty string as TRUE, so a raw `if $deleteDb` RENDERS this destructive
+       post-delete hook for an operator who explicitly disabled it. Measured before this was
+       normalised: `--set-string ...deleteDBOnUninstall=false` emitted the Job.
+       The runtime gate inside the helper is a string comparison against "true", so it would
+       still have refused the actual DROP -- but the hook would have been scheduled, and a pod
+       that cold-pulls this chart's own pinned cpScripts tag during `helm uninstall` is exactly
+       the ImagePullBackOff-wedges-the-teardown hazard this file is written to avoid.
+       Normalising once also makes the render gate and the runtime gate agree BY CONSTRUCTION:
+       the value projected below is this same boolean, so "True"/"yes"/"1" can no longer render
+       the hook while skipping the drop. */}}
+{{- $deleteDb := eq (lower (toString (dig "tibco" "mcpHub" "db" "deleteDBOnUninstall" "false" (.Values.global | default dict)))) "true" }}
+{{- /* manageDbSchema is normalised for the same reason the flag above is, and here it is the term
+       that decides WHO OWNS THE SCHEMA. Supplied as a *string* -- which a quoted values entry and a
+       templated recipe value both produce -- a bare `.Values...manageDbSchema` is a non-empty
+       string and therefore TRUE, so "false" would render this teardown against a schema the chart
+       was explicitly told it does not manage, and db-helper.bash delete would drop the user, the
+       database and the credential Secret anyway. The setup Job's gate is normalised identically,
+       so the two Jobs cannot end up disagreeing about ownership. */}}
+{{- $manageDbSchema := eq (lower (toString (dig "tibco" "manageDbSchema" "true" (.Values.global | default dict)))) "true" }}
+{{- if and $deleteDb (eq (include "mcp-hub-webserver.is-replica-region" .) "false") $manageDbSchema (has $engine (list "postgres" "oracle")) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "mcp-hub-webserver.consts.appName" . }}-db-cleanup-{{ randAlphaNum 4 | lower }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": post-delete
+    "helm.sh/hook-weight": "10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+  labels:
+    {{- include "mcp-hub-webserver.shared.labels.standard" . | nindent 4 }}
+spec:
+  # PER-ENGINE RETRY POLICY, because a retry is worth opposite things on the two engines. The
+  # deciding difference is WHAT EACH HELPER PRE-CHECKS at the top of its per-service delete,
+  # since that pre-check is what a second attempt re-enters.
+  #
+  # ORACLE -- RETRY (2), a deliberate departure from the ai-agent hook's backoffLimit:0.
+  # deleteOracleSchemaUser pre-checks the SCHEMA USER (_oracle_schema_user_exists), and the user
+  # is exactly the thing that survives the failure being retried. The dominant failure here is
+  # not a corrupt teardown, it is a TIMING RACE: this hook fires the moment Helm deletes the
+  # Deployment, pod termination is asynchronous, and a webserver pod still inside its grace
+  # period can still hold a session -- so DROP USER ... CASCADE returns ORA-01940. With one
+  # attempt that race is LOST PERMANENTLY, and because the runner drops the per-service alias
+  # BEFORE the user, what it leaves behind is alias gone / user present: the half-state described
+  # at the head of this file, which needs manual repair. A second attempt finds the user still
+  # present, re-enters the real delete path, and converges -- the alias DDL is written to
+  # tolerate an alias that is already gone (it re-queries V$ACTIVE_SERVICES / ALL_SERVICES and
+  # re-raises only when the service really is still there), so the already-completed half costs
+  # nothing on the way through. The thing being waited on resolves itself in seconds, which makes
+  # a retry the cheapest available fix; a probe that could not reach the database at all is
+  # retried for the same reason.
+  #
+  # POSTGRES -- NO RETRIES (0), and this is not a stylistic difference: here a retry CONVERTS A
+  # HALF-DONE TEARDOWN INTO A REPORTED SUCCESS. deleteDatabaseSchemaUser drops the DATABASE
+  # first and the USER second; when the DROP USER leg fails it returns non-zero and deliberately
+  # skips the credential-Secret delete ("Skipping secret deletion because database drop failed"),
+  # so the state left behind is database gone / user present / mcphub-postgres-credential
+  # present. But deleteDatabaseObjects pre-checks the DATABASE, not the user -- and the database
+  # is precisely what DID get dropped. The second attempt therefore matches no database, logs
+  # "Skipping deletion ... (database not found)", RETURNS 0, and the Job ends Complete. The
+  # operator is told the uninstall succeeded while a live role and the Secret holding its
+  # password are still in the cluster and the database. A visible failure is strictly better than
+  # a silent one, so postgres takes the single attempt.
+  #
+  # ⚠️ BE PRECISE ABOUT WHAT THAT SINGLE ATTEMPT ACTUALLY SURFACES: a failure in the DROP LEG,
+  # and only that. It does NOT surface a failure to CONNECT, and the cause is the same pre-check
+  # read the other way round. deleteDatabaseObjects in postgres-helper.bash probes with
+  # `exists=$(psql ... -tAc "SELECT 1 FROM pg_database WHERE datname='...'")` -- a command
+  # substitution whose EXIT STATUS IS NEVER INSPECTED, only its stdout. So "connection refused",
+  # "no such host", "password authentication failed", "server does not support SSL" / a CA the
+  # client would not accept, and a genuinely absent database are INDISTINGUISHABLE to it: every
+  # one of them leaves ${exists} empty, matches `[ "${exists}" != "1" ]`, logs
+  # "...Skipping deletion for '<svc>' (database '<db>' not found)" and `return 0`. The service
+  # loop in teardownPostgreSQLEnvironment then runs to the end with exit 0 and prints
+  # "...Successfully deleted all databases and users", so the Job goes Complete with the
+  # database, the role and the credential Secret all still present. backoffLimit is powerless in
+  # BOTH directions against that: there is no non-zero exit for it to retry and none to report.
+  #
+  # ⛔ THE FIX FOR THAT ONE BELONGS IN THE HELPER, NOT IN THIS TEMPLATE. The probe has to fail
+  # closed -- `exists=$(psql ...) || return 1` -- which is how the ORACLE side already behaves:
+  # _oracle_schema_user_exists separates stderr, checks the runner's return code, and returns 2
+  # on a probe that could not run, which deleteOracleSchemaUser turns into a non-zero delete
+  # instead of a skip. postgres-helper.bash ships inside the cpScripts IMAGE and is shared with
+  # every Control Plane service, so editing it from this chart would be inert here and is
+  # tracked on its own. UNTIL IT LANDS, TREAT A "Complete" POSTGRES CLEANUP JOB AS UNVERIFIED
+  # AND READ ITS LOG: a real deletion prints "...Database and related objects deleted", a
+  # swallowed connection failure prints "...Skipping deletion".
+  # What IS in this chart's gift is to stop CAUSING that probe to fail, which is why the
+  # verify-ca/verify-full preflight on `args` below exists: mounting the CA optional:true was
+  # the one NEW way this hook could trip the swallowed-failure path, and the preflight closes it.
+  #
+  # activeDeadlineSeconds below is JOB-WIDE and caps the total at the same 1800s however the
+  # attempts fall, so the Oracle retries cannot lengthen an uninstall; they only change how that
+  # budget is spent.
+  backoffLimit: {{ if eq $engine "oracle" }}2{{ else }}0{{ end }}
+  # Outer stop, and the reason it is NOT optional here: a post-delete hook with no ceiling is an
+  # uninstall with no ceiling. An unreachable database, or a listener that accepts the TCP
+  # connection and then never answers, leaves the runner blocked inside a single psql/sqlplus
+  # call that backoffLimit can never see -- the pod is Running, not Failed -- so `helm uninstall`
+  # sits on this hook until the helm client's own timeout, with nothing useful in the log.
+  # activeDeadlineSeconds is JOB-WIDE, not per-attempt: it counts active time from the Job's
+  # start, IMAGE PULL INCLUDED, and it OVERRIDES backoffLimit -- whichever trips first ends the
+  # Job. 1800 rather than the setup Job's 7200 because the two Jobs are budgeting for different
+  # things: that one is backoffLimit:4, i.e. FIVE attempts, each able to cold-pull this chart's
+  # own pinned cpScripts tag (~11m measured) before it even starts migrating. This one is a
+  # bounded teardown -- a handful of DROP statements, at most three attempts on Oracle and
+  # exactly one on postgres, and the image is warm after the first -- so one pull's worth of
+  # slack plus room for a slow database is ample,
+  # and anything beyond that is a hang, not progress. Note the ceiling is shared across the
+  # retries rather than granted per attempt, which is what keeps the retry policy above from
+  # lengthening an uninstall.
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 3600 # Remove the job 1 hour after completion
+  template:
+    metadata:
+      name: {{ include "mcp-hub-webserver.consts.appName" . }}-db-cleanup
+      labels:
+        {{- include "mcp-hub-webserver.shared.labels.standard" . | nindent 8 }}
+        networking.platform.tibco.com/kubernetes-api: enable
+        networking.platform.tibco.com/cluster-egress: enable
+        networking.platform.tibco.com/internet-egress: enable
+        networking.platform.tibco.com/database-egress: enable
+    spec:
+      {{- if .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "mcp-hub-webserver.service-account-name" . }}
+      nodeSelector:
+        kubernetes.io/os: linux
+      restartPolicy: Never
+      {{- if (include "mcp-hub-webserver.container-registry.secret" .) }}
+      imagePullSecrets:
+        - name: {{ include "mcp-hub-webserver.container-registry.secret" . }}
+      {{- end }}
+      containers:
+      - name: mcp-hub-db-cleanup
+        {{- if .Values.securityContext }}
+        securityContext:
+          {{- toYaml .Values.securityContext | nindent 10 }}
+        {{- end }}
+        image: {{ include "mcp-hub-webserver.image.registry" . }}{{"/"}}{{ include "mcp-hub-webserver.image.repository" . }}{{"/"}}{{ .Values.global.tibco.commonImages.cpScripts.name }}:{{ .Values.global.tibco.commonImages.cpScripts.tag }}
+        imagePullPolicy: {{ default "IfNotPresent" .Values.global.tibco.commonImages.cpScripts.pullPolicy }}
+        env:
+        - name: DB_PREFIX
+          value: {{ .Values.global.tibco.controlPlaneInstanceId }}_
+        {{- /* ⛔ A LITERAL, unlike the db-setup Job in jobs.yaml, which reads DB_TYPE from a
+               configMapKeyRef on provider-cp-database-config. That ConfigMap belongs to a
+               DIFFERENT chart and does NOT survive a base-first full-Control-Plane teardown.
+               ON ORDERING, so this is not read as more than it is: the Control Plane is
+               NORMALLY torn down with tibco-cp-base LAST, so in practice that ConfigMap -- and
+               the ServiceAccount this pod runs as, which is likewise a normal base resource --
+               are still present when this hook fires. Base-first is the unusual order, not the
+               expected one. The literal is kept anyway because it costs nothing and removes a
+               dependency rather than relying on an ordering convention; but the pod's
+               serviceAccountName has no such cheap escape, so under a base-first teardown this
+               hook is admission-rejected and the uninstall waits out activeDeadlineSeconds.
+               Engine-independent -- serviceAccountName is on the pod spec, so it fails before
+               any engine logic runs. Opt-in and default-off, which is what bounds it; a
+               self-contained post-delete SA/Role/RoleBinding, as the base cleanup hook carries,
+               is the real fix and is tracked separately.
+               A HARD configMapKeyRef against an object that is already gone leaves the pod in
+               CreateContainerConfigError -- which is NOT a Failed phase, so with
+               restartPolicy:Never the container never runs, backoffLimit never counts an
+               attempt, and `helm uninstall` simply BLOCKS on this hook until it times out.
+               That is precisely the install-blocking shape the db-setup Job was just fixed
+               for; reintroducing it at teardown would be the same bug one hook later.
+               Rendering the chart's own engine instead is what is left once the ConfigMap is
+               ruled out, and it is self-consistent BY CONSTRUCTION -- every other arm of this
+               template (the env block, the scripts location, the TLS wiring, backoffLimit) was
+               rendered from this same $engine, so the runner is never handed one engine's
+               variables and told to dispatch the other's.
+               ⛔ DO NOT READ IT AS A GUARANTEE THAT IT MATCHES THE CONTROL PLANE. An earlier
+               revision of this comment said the two knobs were "asserted to agree at render
+               time (templates/db-engine-validate.yaml)", and that overstates what the guard
+               does. Guard (2) in that file compares global.external.db_type against this
+               chart's engine, and it is deliberately written to SKIP when db_type is empty,
+               because an unset value means "nobody injected an opinion" rather than "postgres".
+               On a real Control Plane nobody injects it into THIS release -- that same file
+               records exactly this about the sibling key db_name ("the control plane does not
+               inject global.external.db_name into this release any more than it injects
+               db_type") -- so the guard is INERT precisely where a mismatch would matter, and
+               only bites on a render that was handed both values by hand.
+               The residual risk is real, and the postgres arm is where it is LEAST visible: if
+               the literal said postgres while DBHost actually pointed at a TNS listener, psql
+               would be refused, and a refused connection is read as "database not found" and
+               reported as success -- see the backoffLimit note above and the helper-side fix
+               recorded there.
+               For the SAME reason every projected secretKeyRef / configMapKeyRef below is
+               marked optional:true -- an absent key then leaves the variable unset and the
+               runner fails LOUDLY with its own named message, which a reader can act on. */}}
+        - name: DB_TYPE
+          value: {{ $engine | quote }}
+        {{- /* delete() in postgres-helper.bash refuses to do anything unless this is exactly
+               "true", and oracle-helper.bash inherits that gate. The whole template is already
+               gated on the values flag, so this is the flag restated at the one place the
+               runner actually reads it. */}}
+        - name: DELETE_DB_ON_UNINSTALL
+          value: {{ $deleteDb | quote }}
+        {{- /* ⛔ DELETE_DB_ACL IS DELIBERATELY NOT EMITTED, AND MUST NOT BE ADDED.
+               Verified against both helpers on this branch: on BOTH engines the credential
+               Secret deletion sits OUTSIDE the DELETE_DB_ACL gate
+               (deleteDatabaseSchemaUser / deleteOracleSchemaUser both drop the user inside the
+               gate and then delete <service>-{postgres,oracle}-credential unconditionally,
+               keyed only on the preceding exit code -- which stays 0 when the gate was
+               skipped). So DELETE_DB_ACL=false would skip DROP USER while deleting the Secret
+               anyway: the database account survives, the credential that unlocks it is gone,
+               and any pod still consuming it is stranded with no way to recover the password.
+               The variable's ONLY source is the process environment and both helpers default
+               it to "true" when unset (`${DELETE_DB_ACL:-true}`), so never emitting it is what
+               keeps the drop and the Secret deletion consistent. Adding the knob back would
+               expose the inconsistent half as a supported setting. */}}
+        {{- if eq $engine "oracle" }}
+        - name: ORACLE_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBHost
+              optional: true
+        - name: ORACLE_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBPort
+              optional: true
+        {{- /* The ADMIN credentials, and MANDATORY on this path -- not the per-service
+               ORACLE_PASSWORD, which is not consulted by teardown at all. deleteDB ->
+               teardownOracleEnvironment calls export-master-oracle-credentials before the
+               service loop and returns 1 with "MASTER_ORACLE_USER is not set and no username
+               file found" when neither a mounted secret-volume file nor these variables supply
+               them; DROP USER ... CASCADE and the service-alias DDL both run as the master. */}}
+        - name: MASTER_ORACLE_USER
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.credentials" . }}
+              key: USERNAME
+              optional: true
+        - name: MASTER_ORACLE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.credentials" . }}
+              key: PASSWORD
+              optional: true
+        {{- /* The administrative connection target. Without it the runner falls back to each
+               service's own alias, which is itself being dropped, so the admin connection it
+               needs in order to drop anything would be made through the thing it is dropping. */}}
+        - name: MASTER_ORACLE_SERVICE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBName
+              optional: true
+        {{- with (dig "external" "oracle_service_alias_mode" "" .Values.global) }}
+        {{- /* deleteOracleSchemaUser stops and deletes the per-service alias only in "manage"
+               mode: in verify/off this runner did not create the alias and it is not its to
+               remove. The value must therefore match the one the setup Job ran with. */}}
+        - name: ORACLE_SERVICE_ALIAS_MODE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- /* The TLS-mode pair for the preflight on `args` below. The CP ConfigMap ref is
+               optional like every other ref in this Job: on a base-first teardown it is gone,
+               the variable stays unset and the preflight skips. */}}
+        {{- include "mcp-hub-webserver.db.oracleTls.preflightEnv" . | nindent 8 }}
+        {{- else }}
+        - name: PGHOST
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBHost
+              optional: true
+        - name: PGPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBPort
+              optional: true
+        - name: MASTER_PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.credentials" . }}
+              key: USERNAME
+              optional: true
+        - name: MASTER_PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.credentials" . }}
+              key: PASSWORD
+              optional: true
+        {{- /* DROP DATABASE and DROP USER cannot be issued from inside the database being
+               dropped, so both psql calls connect to MASTER_PGDATABASE instead. */}}
+        - name: MASTER_PGDATABASE
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "mcp-hub-webserver.consts.db.configuration" . }}
+              key: DBName
+              optional: true
+        {{- end }}
+        {{- /* Both helpers require POD_NAMESPACE whenever kubectl access is enabled (which it
+               is here): it is where the credential Secret is deleted from, and the main
+               dispatcher exits 1 without it before reaching any command. */}}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        {{- /* ONE spelling per engine, never both, and both spelled as full LITERALS with the
+               engine never interpolated into the path -- identical to jobs.yaml, and for the
+               same two reasons: each helper reads only its OWN variable (oracle-helper.bash
+               explicitly refuses to honour PSQL_SCRIPTS_LOCATION, because the container ships
+               both trees and the Postgres one carries schema versions for a different engine),
+               and dev/tests/db-helper-router-guard.sh derives this chart's script GROUP by
+               grepping the RAW template text and FAILS CLOSED when it finds no literal.
+
+               ⛔ ORACLE_SCRIPTS_LOCATION IS MANDATORY ON THE TEARDOWN PATH, more so than on the
+               setup path: teardownOracleEnvironment enumerates the services to drop by LISTING
+               that directory, and when the variable is unset setupOracleEnvironment defaults it
+               to ${VOLUME_LOCATION}/oracle/tibco-cp-base -- ANOTHER chart's corpus. An unset
+               value therefore does not fail, it points DROP USER ... CASCADE at the platform's
+               schema list.
+
+               The Oracle arm additionally depends on the GROUP-level version-map:
+               setupOracleEnvironment refuses to run unless ${ORACLE_SCRIPTS_LOCATION}/version-map.yaml
+               EXISTS, even though teardown never reads its contents -- that gate exists because
+               a mis-mounted, map-less tree was measured to connect, issue DROP USER ... CASCADE
+               and report success over the wrong list of schemas. So this arm also requires a
+               cpScripts image that actually carries the file at group depth, which is one more
+               reason the values flag above defaults to false: the hook must not appear on a
+               Control Plane whose pinned image predates it. */}}
+        {{- if eq $engine "oracle" }}
+        - name: ORACLE_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/oracle/mcp-hub
+        {{- else }}
+        - name: PSQL_SCRIPTS_LOCATION
+          value: /opt/tibco/tsc/scripts/postgres/mcp-hub
+        {{- end }}
+        {{- /* TLS FOR THE TEARDOWN'S psql CALLS, wired exactly as the setup Job in jobs.yaml
+               wires it. Without this the hook was the one leg of the DB lifecycle that connected
+               WITHOUT certificate verification: postgres-helper.bash issues bare `psql` calls and
+               libpq takes PGSSLMODE/PGSSLROOTCERT from the environment only, so an unset PGSSLMODE
+               silently downgrades to libpq's own default -- and the account it downgrades is the
+               MASTER one, projected above, which is the strongest credential this chart ever
+               holds. Under verify-ca/verify-full that is a configured-and-ignored guarantee: the
+               operator asked for the server certificate to be checked, teardown did not check it,
+               and the exposure is a master DROP USER / DROP DATABASE session.
+               The helpers never read DB_SSL_MODE themselves (grep both: neither postgres-helper
+               nor db-helper mentions it), exactly as in the setup Job -- so DB_SSL_MODE and
+               DB_SSL_CERT_SECRET_NAME below are projected for ONE consumer only, this Job's own
+               inline preflight on `args`. They are therefore gated on the same verify-ca /
+               verify-full arm that preflight is: on `disable` and `require` there is nothing to
+               preflight, so emitting them would be dead environment AND would move the default
+               render.
+               Postgres arm only: PGSSLMODE/PGSSLROOTCERT are libpq variable names and mean
+               nothing to sqlplus, so on an Oracle Job they are pure noise. The engine term is
+               spelled IDENTICALLY here, on the volumeMount and on the volume below -- a mount
+               whose volume is gated away is an invalid pod spec ("volumeMounts[x].name not
+               found"), and at POST-DELETE time a hook that can never start is worse than at
+               install time: `helm uninstall` has no object to fix and simply wedges on it.
+               PGSSLMODE only when mode != "disable" and PGSSLROOTCERT only for
+               verify-ca/verify-full WITH a CA secret, so the default (disable) adds nothing and
+               the rendered Job stays byte-identical to before. */}}
+        {{- if eq $engine "postgres" }}
+        {{- $dbSslMode := default "disable" (dig "external" "db_ssl_mode" "" (.Values.global | default dict)) }}
+        {{- if ne $dbSslMode "disable" }}
+        - name: PGSSLMODE
+          value: {{ $dbSslMode | quote }}
+        {{- if and (or (eq $dbSslMode "verify-ca") (eq $dbSslMode "verify-full")) (dig "tibco" "db_ssl_root_cert_secretname" "" (.Values.global | default dict)) }}
+        - name: PGSSLROOTCERT
+          value: {{ printf "/etc/mcp-hub/db-ssl/%s" (default "db_ssl_root.cert" (dig "tibco" "db_ssl_root_cert_filename" "" (.Values.global | default dict))) | quote }}
+        {{- end }}
+        {{- /* THE PREFLIGHT'S TWO INPUTS, and note the gate is NOT the one directly above it:
+               PGSSLROOTCERT additionally requires a non-empty secret name, because with no name
+               there is no file to point at. These two are gated on the MODE ALONE, on purpose --
+               "verify-ca with an empty db_ssl_root_cert_secretname" is one of the two states the
+               preflight has to be able to refuse, and it could not refuse a name it was never
+               given. Quoted so that the empty name renders as "" rather than a bare `value:`,
+               which YAML reads as null. */}}
+        {{- if or (eq $dbSslMode "verify-ca") (eq $dbSslMode "verify-full") }}
+        - name: DB_SSL_MODE
+          value: {{ $dbSslMode | quote }}
+        - name: DB_SSL_CERT_SECRET_NAME
+          value: {{ dig "tibco" "db_ssl_root_cert_secretname" "" (.Values.global | default dict) | quote }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- /* Oracle verify-full: unlike the postgres arm, oracle-helper.bash DOES read
+               DB_SSL_MODE -- it selects the TCPS connect identifier. Unset means disable, so
+               disable adds nothing here. The CA mount and volume below use the same condition. */}}
+        {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+        {{- include "mcp-hub-webserver.db.oracleTls.env" . | nindent 8 }}
+        {{- end }}
+        command: [ "/bin/bash", "-c" ]
+        {{- /* CA-SECRET PREFLIGHT -- the one thing this hook can do about the swallowed-probe
+               hazard described at backoffLimit above, and the reason it is needed is that THIS
+               HOOK INTRODUCED A NEW WAY TO TRIP IT. The CA bundle is mounted `optional: true`
+               (see the volume below, where that is required so the pod can still be scheduled),
+               and unlike the setup Job this hook previously had NO check that the Secret it
+               names actually exists. So under verify-ca/verify-full a deleted, renamed or
+               mistyped CA Secret produced: pod starts fine -> PGSSLROOTCERT points at a path
+               that is not there -> libpq refuses every connection -> the existence probe's
+               stdout is empty -> "Skipping deletion ... (database not found)" -> return 0 ->
+               "...Successfully deleted all databases and users" -> Job Complete, nothing
+               deleted. The database, the role and mcphub-postgres-credential all survive an
+               uninstall the operator was told had succeeded.
+               The shape, the two exit codes (1 = name empty, 2 = named Secret absent) and the
+               `kubectl get secret` call are MIRRORED FROM templates/jobs.yaml so the two Jobs
+               cannot diverge in what they consider a usable TLS configuration. The engine
+               preflight that Job carries (exit 3) is deliberately NOT mirrored: DB_TYPE here is
+               a rendered literal rather than a configMapKeyRef, so there are not two values to
+               disagree -- see the DB_TYPE note above for what that does and does not guarantee.
+               `kubectl get secret` needs no new permission: the identical call already runs in
+               the setup Job under this same service account, and this teardown path already
+               depends on kubectl anyway (both helpers delete the credential Secret with it).
+
+               ⚠️ SHOULD A MISSING SECRET REALLY BLOCK AN UNINSTALL? Argued, not copied, because
+               a post-delete hook is not a pre-install hook and "fail closed" is not automatically
+               right here. IT SHOULD, for three reasons:
+                 1. BY THE TIME THIS RUNS THERE IS NO WORKLOAD LEFT TO STRAND. Helm deletes the
+                    release's objects and marks it uninstalled BEFORE executing post-delete
+                    hooks; a non-zero hook makes `helm uninstall` report the error, it does not
+                    resurrect the Deployment. The cost of failing is a visible error, not a
+                    half-removed release.
+                 2. THE ALTERNATIVE IS NOT "it works anyway", IT IS A SILENT LIE. Proceeding
+                    cert-less does not fall back to plaintext -- libpq refuses outright, and the
+                    helper reports that refusal as success. A teardown that cannot authenticate
+                    must not be allowed to print "Successfully deleted".
+                 3. FAILING IS CHEAP AND REVERSIBLE, THE SILENT PATH IS NOT. The failed Job is
+                    kept (hook-delete-policy is before-hook-creation, not hook-succeeded) so its
+                    log survives for ttlSecondsAfterFinished, naming the exact Secret; the
+                    operator restores it and re-runs the teardown, or sets
+                    global.tibco.mcpHub.db.deleteDBOnUninstall=false and uninstalls with no hook
+                    at all. Recovering from the silent path means first NOTICING an orphaned
+                    database that nothing reported.
+               It cannot hang the uninstall either: backoffLimit is 0 on this arm (postgres), so
+               one attempt, and activeDeadlineSeconds still caps the Job regardless.
+
+               BYTE-STABILITY: the whole CA-secret preflight is gated on postgres AND
+               verify-ca/verify-full. On the shipped postgres default (db_ssl_mode unset ->
+               "disable") and on `require`, `args` stays the single literal line it already was.
+               The Oracle arm is a script block instead, for a DIFFERENT preflight: the TLS-mode
+               check ("mcp-hub-webserver.db.oracleTls.preflight", exit 4) that refuses to tear
+               down over the wrong protocol rather than retry ORA-12547 until the deadline. It
+               still ends in the same literal db-helper.bash line, so teardown over TCPS works
+               exactly as it does in plain TCP. */}}
+        {{- $dbSslMode := default "disable" (dig "external" "db_ssl_mode" "" (.Values.global | default dict)) }}
+        args:
+        {{- if and (eq $engine "postgres") (or (eq $dbSslMode "verify-ca") (eq $dbSslMode "verify-full")) }}
+        - |
+          # Runs BEFORE db-helper.bash, because everything after it assumes a connection can be
+          # made -- and on this engine a connection that CANNOT be made is reported as a
+          # successful teardown rather than as a failure. Test vars are quoted so an empty value
+          # is a false test and not a bash syntax error.
+          if [ -z "$DB_SSL_CERT_SECRET_NAME" ]; then
+            echo "ERROR: global.external.db_ssl_mode is $DB_SSL_MODE but global.tibco.db_ssl_root_cert_secretname is empty, so no CA bundle was mounted and PGSSLROOTCERT was not set. libpq refuses a verify-ca/verify-full connection with no root certificate, and this teardown's database-existence probe reports a refused connection as 'database not found' and then exits 0. Refusing to run rather than report a deletion that did not happen. Exiting."
+            exit 1
+          fi
+          if kubectl get secret "$DB_SSL_CERT_SECRET_NAME" >/dev/null 2>&1; then
+            echo "Kubernetes secret $DB_SSL_CERT_SECRET_NAME found. Proceeding..."
+          else
+            echo "ERROR: Certificate secret $DB_SSL_CERT_SECRET_NAME not found in namespace $POD_NAMESPACE. It is mounted optional:true so this pod started anyway, but PGSSLROOTCERT now points at a file that does not exist and every psql call would be refused -- which this teardown would report as a success with nothing deleted. Restore the secret and re-run the uninstall, or set global.tibco.mcpHub.db.deleteDBOnUninstall=false to uninstall without this hook. Exiting."
+            exit 2
+          fi
+          /opt/tibco/tsc/scripts/db-helper.bash delete
+        {{- else if eq $engine "oracle" }}
+        - |
+          {{- include "mcp-hub-webserver.db.oracleTls.preflight" (dict "phase" "cleanup") | nindent 10 }}
+          /opt/tibco/tsc/scripts/db-helper.bash delete
+        {{- else }}
+        - "/opt/tibco/tsc/scripts/db-helper.bash delete"
+        {{- end }}
+        {{- /* MANDATORY, not boilerplate: the pod runs with readOnlyRootFilesystem and the
+               Oracle runner calls mktemp on every master connection (it writes a 0600 wrapper
+               file holding the password, and a separate error file per call). With no writable
+               /tmp the first of those fails and the teardown aborts before dropping anything.
+               The Postgres runner writes here too when NO_KUBECTL_ACCESS is set. */}}
+        volumeMounts:
+        - name: tmp-volume
+          mountPath: /tmp
+        {{- /* The CA bundle as a file, so the PGSSLROOTCERT path projected above resolves to
+               something that exists. Mirrors the setup Job's mount term for term, including the
+               mountPath -- the two Jobs connect to the same server with the same master account,
+               so a divergence here would mean teardown verified a different chain than setup did.
+               The engine term must stay IDENTICAL to the volume gate below and to the env gate
+               above; see the note there for why a one-sided gate wedges `helm uninstall`. */}}
+        {{- if eq $engine "postgres" }}
+        {{- $dbSslMode := default "disable" (dig "external" "db_ssl_mode" "" (.Values.global | default dict)) }}
+        {{- if and (or (eq $dbSslMode "verify-ca") (eq $dbSslMode "verify-full")) (dig "tibco" "db_ssl_root_cert_secretname" "" (.Values.global | default dict)) }}
+        - name: db-ssl-root-cert
+          mountPath: /etc/mcp-hub/db-ssl
+          readOnly: true
+        {{- end }}
+        {{- end }}
+        {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+        {{- include "mcp-hub-webserver.db.oracleTls.volumeMount" . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: tmp-volume
+          emptyDir: {}
+        {{- /* Oracle verify-full, same condition as the mount above. NOT optional,
+               unlike the postgres volume below: a subPath mount into an absent Secret is no
+               clean fallback for a file mount, and a hard reference at least names the Secret.
+               The cost is that if the CA Secret is deleted before this release, the hook pod
+               cannot start and `helm uninstall` waits on it until activeDeadlineSeconds --
+               uninstall this release first, or set
+               global.tibco.mcpHub.db.deleteDBOnUninstall=false. */}}
+        {{- if include "mcp-hub-webserver.db.oracleTls.enabled" . }}
+        {{- include "mcp-hub-webserver.db.oracleTls.volume" . | nindent 8 }}
+        {{- end }}
+        {{- /* Same gate as the volumeMount above, term for term. optional:true is absent-tolerant
+               on purpose: at post-delete time the CA Secret may already have been removed by a
+               teardown of whatever chart owns it, and a hard reference to a missing Secret leaves
+               the pod in CreateContainerConfigError -- not a Failed phase, so with
+               restartPolicy:Never the container never runs and the uninstall blocks on the hook.
+
+               ⛔ BUT optional:true ON ITS OWN IS NOT A SAFE ANSWER, and an earlier revision of
+               this comment claimed it was -- "a plaintext-refused connection failing loudly
+               beats a teardown that cannot start". The first half of that is simply not true on
+               this engine. With PGSSLMODE=verify-ca and no file at PGSSLROOTCERT libpq does
+               refuse the connection, but nothing LOUD follows: deleteDatabaseObjects in
+               postgres-helper.bash captures only the existence probe's stdout and never its
+               exit status, so the refusal is read as "database not found", logged as a skip and
+               returned as 0, and the teardown finishes "...Successfully deleted all databases
+               and users" having deleted nothing. (See the backoffLimit note above for the full
+               mechanism and for the helper-side fix -- `exists=$(psql ...) || return 1`, as the
+               Oracle probe already does -- which lives in the cpScripts image, not in this
+               chart, and is tracked separately. Until it lands, the residual risk is real:
+               read the Job's log rather than its phase.)
+
+               SO THE TWO TERMS SPLIT THE WORK DELIBERATELY, and neither is correct alone:
+               optional:true is what keeps the pod SCHEDULABLE when the CA Secret is already
+               gone, and the verify-ca/verify-full preflight on `args` above is what makes that
+               absence LOUD -- it runs before db-helper.bash and exits non-zero on exactly the
+               Secret this volume would otherwise have projected as nothing at all. */}}
+        {{- if eq $engine "postgres" }}
+        {{- $dbSslMode := default "disable" (dig "external" "db_ssl_mode" "" (.Values.global | default dict)) }}
+        {{- if and (or (eq $dbSslMode "verify-ca") (eq $dbSslMode "verify-full")) (dig "tibco" "db_ssl_root_cert_secretname" "" (.Values.global | default dict)) }}
+        - name: db-ssl-root-cert
+          secret:
+            secretName: {{ dig "tibco" "db_ssl_root_cert_secretname" "" (.Values.global | default dict) | quote }}
+            optional: true
+            items:
+              - key: {{ default "db_ssl_root.cert" (dig "tibco" "db_ssl_root_cert_filename" "" (.Values.global | default dict)) | quote }}
+                path: {{ default "db_ssl_root.cert" (dig "tibco" "db_ssl_root_cert_filename" "" (.Values.global | default dict)) | quote }}
+        {{- end }}
+        {{- end }}
+{{- end }}

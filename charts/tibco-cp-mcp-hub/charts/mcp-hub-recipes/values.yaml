@@ -30,10 +30,7 @@ global:
           registry: ""
           repo: ""
           # PCP-25107: 5.1.0 -> 5.1.2 (CVE-remediated build).
-          # PCP-25657: 5.1.2 -> 5.1.3, the BASE chart's pin (tibco-cp-base commonImages.fluentbit on releases/1.22).
-          # PCP-25657: 5.1.3 -> 5.1.5, the BASE chart's pin (tibco-cp-base commonImages.fluentbit on releases/1.22,
-          # 1.22.0-alpha.137). common-fluentbit:5.1.5 verified present in -dev (sha256:2740f387f6e68fab66d28e4fa6a853387b9cab6ffb4cb78958f69bba4eb0e7b4).
-          tag: 5.1.5
+          tag: 5.2.1
           pullPolicy: IfNotPresent
         securityContext:
           runAsNonRoot: false
@@ -58,7 +55,9 @@ capabilities:
     # PCP-25635: moves with the capabilityVersion (mcp-hub-recipes appVersion 1.21.0 -> 1.22.0) so
     # the new catalog entry does not carry the 1.21 date. 2026/10/29 is the release date of the
     # PLT-MCP-HUB-122 Jira fix version.
-    releaseDate: "2026/10/29"
+    # PCP-26598: moves with the capabilityVersion again (1.22.0 -> 1.23.0). 2026/12/10 is the pm's
+    # ruling (2026-10-20). It is not the PLT-1.23.0 Jira fix version's date, which reads 2026-12-15.
+    releaseDate: "2026/12/10"
     # Either a link to document or the document itself specifying what was fixed in this release.
     releaseNotes: "#cshid=new_features"
     # PCP-26782: the minimum Data Plane versions this capability version declares (version.json "minDPVersion"). The
@@ -97,10 +96,8 @@ image:
   repo: ""
   # QUOTED deliberately: templates/mcp-gateway.yaml interpolates this bare into an image
   # reference, and an unquoted YAML scalar is parsed as a FLOAT -- a future 13.10 would render
-  # as 13.1 and pull the wrong image. Render-neutral for 13.6 and 13.7; it is the next minor that breaks.
-  # PCP-25657: 13.6 -> 13.7, the BASE chart's pin (tibco-cp-base commonImages.distrolessDebug on releases/1.22,
-  # 1.22.0-alpha.137). Verified present in -dev (sha256:b1169778b4eb71487fd26b1750e6cd2152ecd2ae60f1a350fe87bae7c6e60fd3).
-  tag: "13.7"
+  # as 13.1 and pull the wrong image. Render-neutral for 13.6; it is the next minor that breaks.
+  tag: "13.8"
   pullPolicy: IfNotPresent
 
 # Pod Security Context configuration
@@ -213,17 +210,105 @@ mcpGateway:
   # PCP-26062 (2026-10-15): .35 -> .36, the published 1.22 CCRB candidate (CHECK 1).
   # PCP-26062 owner decision (2026-10-15): .36 -> .37 -- main ships its own content, not
   # the published artifact; moves with the gateway chart's own re-cut (CHECK 1).
-  # 1.22.0 IMAGE SPRINT (PCP-24326): "1.22.0" -> "1.22.1" with the gateway chart (CHECK 1); image.tag below moves
-  # "1.22.0" -> "1.22.1" with it, as every first-party gateway site does.
-  # 1.22.2 SPIN (PCP-24326): "1.22.1" -> "1.22.2" with the gateway chart (CHECK 1); image.tag below moves
-  # "1.22.1" -> "1.22.2" with it, as every first-party gateway site does.
-  # PCP-26950: this chart version carries the change of main #11459: a FULL gateway on the OpenShift router or on a Gateway API TIER 2
-  # controller no longer renders a public <pathPrefix>/servers route.
-  # 1.22 RESPIN candidate 1 (PCP-27433): "1.22.3" -> "1.22.4-alpha.1" with the gateway chart (CHECK 1).
-  # 1.22 RESPIN candidate 2 (PCP-27433): "1.22.4-alpha.1" -> "1.22.4-alpha.2" with the gateway chart (CHECK 1).
-  # 1.22.4 GA (PCP-25657): "1.22.4-alpha.2" -> "1.22.4" with the gateway chart (CHECK 1).
-  helmChartVersion: "1.22.4"
+  # PCP-26618: .37 -> .41 with the gateway chart (CHECK 1). This pin is what hands an
+  # OpenShift-router Data Plane the public Routes, which until now rendered nothing at all.
+  # PCP-26598: 1.22.0-alpha.41 -> 1.23.0-alpha.6, the 1.23 line-open, with the gateway chart
+  # (CHECK 1). Re-picked after the 1.23.0-alpha.4 cut; see the gateway Chart.yaml. The image
+  # tag below moved to the published alpha.4 tag (main-cfe19f4) in the same PR, tag-only.
+  # PCP-26598 (alpha.7 pin PR): .6 -> .9 with the gateway chart (CHECK 1); the image tag below is
+  # the published alpha.7 tag (main-c1d5ca0), tag-only.
+  # PCP-26787: .9 -> .11 with the gateway chart (CHECK 1). This pin is what hands a Data Plane behind a
+  # TLS-terminating load balancer the public route that binds every default entrypoint again.
+  # PCP-26712: 1.23.0-alpha.11 -> 1.23.0-alpha.12 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78); re-picked at merge.
+  # PCP-26916: 1.23.0-alpha.12 -> 1.23.0-alpha.14 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78); README only.
+  # PCP-26950 (alpha.15 pin PR, LANE-RULES 81): .14 -> .17 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78);
+  # the image tag below is the published alpha.15 tag (main-6d65d64), tag-only.
+  # PCP-26950: 1.23.0-alpha.17 -> 1.23.0-alpha.18 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78); re-picked at merge.
+  # This pin is what stops handing a FULL gateway on the OpenShift router or a Gateway API TIER 2 controller a public <pp>/servers route.
+  # PCP-26923: 1.23.0-alpha.18 -> 1.23.0-alpha.19 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78); re-picked at merge.
+  # This pin is what hands a full-mode Data Plane with the bundled Redis serving TLS a rate limiter that trusts that Redis's CA.
+  # PCP-26131: 1.23.0-alpha.19 -> 1.23.0-alpha.20 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78); re-picked at merge.
+  # This pin is the gateway chart that reads the trusted-CA value this recipe now hands every Data Plane. The image tag
+  # below moves with it to main-8dfc494 (main@8dfc4946, the first published main build with tp-mcp-gateway#535, which
+  # reads TLS_EXTRA_CA_CERTS), tag-only: on main-6d65d64 a Data Plane would get the value and silently ignore it.
+  # PCP-25555: 1.23.0-alpha.20 -> 1.23.0-alpha.21 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78); re-picked at merge.
+  # This pin is the gateway chart that now writes APP_ROOT_PATH for an empty publicApi.pathPrefix (the enforced OAuth audience moves with it).
+  # PCP-23208: .21 -> .22 with the gateway chart (CHECK 1), PROVISIONAL; this is the version the CP recipe INSTALLS.
+  # PCP-27147 (alpha.26 pin PR, LANE-RULES 81): .31 -> .34 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78);
+  # the image tag below is the published gateway alpha.23 tag (main-8cb51de), tag-only.
+  # PCP-27147 (alpha.38 pin PR, LANE-RULES 81): .34 -> .36 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78);
+  # the image tag below is the published gateway alpha.35 tag (main-cc5c0b2), tag-only.
+  # PCP-27103: .36 -> .37 with the gateway chart (CHECK 1). This pin is the gateway chart that passes the
+  # proxy its own data plane and subscription (global.cp.*).
+  # PCP-27147 (alpha.42 pin PR, LANE-RULES 81): .37 -> .39 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78);
+  # the image tag below is the published gateway alpha.38 tag (main-a5c6f0d), tag-only.
+  # PCP-27147 (alpha.45 pin PR, LANE-RULES 81): .39 -> .41 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78);
+  # the image tag below is the published gateway alpha.40 tag (main-e97ef48), tag-only.
+  # PCP-25586: .41 -> .42 with the gateway chart (CHECK 1), PROVISIONAL.
+  # PCP-26460: .42 -> .45 with the gateway chart (CHECK 1), PROVISIONAL; re-picked at merge.
+  # PCP-25519: 1.23.0-alpha.45 -> 1.23.0-alpha.48 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78); re-picked at merge.
+  # PCP-27135: .48 -> .49 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart
+  # whose cluster-blind render refuses to generate the values it reuses (the recipe installs it with helm, which can
+  # see the cluster, so a recipe install behaves as before).
+  # PCP-27121: .49 -> .50 with the gateway chart (CHECK 1), re-picked under LANE-RULES 78.
+  # This pin is the gateway chart whose discovery sidecar also trusts the trusted-CA value this recipe hands every Data Plane.
+  # PCP-27259: .50 -> .51 with the gateway chart (CHECK 1), PROVISIONAL; re-picked at merge. This pin is the gateway chart
+  # that pushes tool RED metrics to the DP o11y collector (global.otel.metrics).
+  # PCP-27147 (alpha.83 pin PR, LANE-RULES 81): .51 -> .53 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78);
+  # the image tag below is the published gateway alpha.52 tag (main-d497d52) with its recorded digest (the first pin PR to carry digests).
+  # PCP-27147 (alpha.88 pin PR, LANE-RULES 81): .53 -> .55 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78);
+  # the image tag below is the published gateway alpha.54 tag (main-c90b2ab) with its recorded digest.
+  # PCP-27159: .61 -> .62 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose
+  # no-op upgrade (a Hub Redeploy) keeps the HPA's replica count and the bundled Redis pod.
+  # PCP-27654: .65 -> .66 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose
+  # FULL mode defaults to the safe authentication and administrator posture (the recipe's own pin covers upgrades).
+  # PCP-26713: .66 -> .67 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart that renders
+  # the proxy-trust settings (TRUSTED_PROXIES / FORWARDED_ALLOW_IPS / TIBCO_PROXY_TRUSTED_*) so a token's IP restrictions cannot be spoofed.
+  # PCP-26082: .67 -> .68 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose
+  # SecretsDetection hex_secret_32/base64_24 default OFF, as in the gateway's plugins/config.yaml.
+  # PCP-25655: .68 -> .69 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose
+  # private routes report whether they share the public edge's proxy (platform.tibco.com/private-route-exposure).
+  # PCP-27253: .73 -> .76 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose keys
+  # record is on by default and whose render after a helm rollback never writes older keys over newer ones.
+  # PCP-26327: .76 -> .78 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose FULL
+  # mode verifies Control Plane tokens on the cp-internal port by default (global.tpMcpGateway.tibcoProxy.trustCPNetwork=false;
+  # history: that key was removed in 1.23 by PCP-28208, and cp-internal now always verifies).
+  # PCP-27712: .76 -> .77 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose one
+  # scrape of /metrics/prometheus reports every worker in the pod, with an opt-in ServiceMonitor on the authenticated port.
+  # PCP-27732: .76 -> .82 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart that publishes a
+  # FULL gateway's MCP transports behind an OpenShift router through the proxy's filtered ext-public listener.
+  # PCP-25915: .82 -> .86 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose lite
+  # install with no CP->DP route publishes no cp-internal port and switches that listener off.
+  # PCP-26531: .86 -> .88 with the gateway chart (CHECK 1), PROVISIONAL (LANE-RULES 78). This pin is the gateway chart whose
+  # PIIFilterPlugin declares resource_post_fetch (resources/read content is PII-inspected).
+  # PCP-27136: .88 -> .89 with the gateway chart (CHECK 1): the mode guard reads full mode from the loaded sub-charts.
+  helmChartVersion: "1.23.0"
+  # PCP-27711: the lowest tp-mcp-gateway chart that resolves the recipe's OBSERVABILITY_ENABLED "auto" pin
+  # (templates/mcp-gateway.yaml); the pin renders only while helmChartVersion above is a GA X.Y.Z / numeric X.Y.Z-alpha.N
+  # at or above it (any other shape, a feature-lane X.Y.Z-0.<lane>.<N> included, gets no pin); an older chart would pass
+  # "auto" through and crash-loop a FULL otel-off gateway. Under PCP-28007 main does not bump the gateway chart by hand, so this is the first
+  # version a release-alpha cut can publish once the resolver is on main: strictly above every tp-mcp-gateway tag
+  # published before the change that adds the resolver merges (1.23.0-alpha.94: tags up to .93 on 2026-11-05, and the
+  # cut takes max(highest tag + 1, ...)). It never moves afterwards, whatever the pin PRs write into helmChartVersion.
+  # dev/mcp-gateway-render-tests/observability-recording-assert.sh [HF] fails if a published tag is at or above it while
+  # the base lacks the resolver (another cut landed first: re-pick it above that tag), and if it moves afterwards.
+  # GA X.Y.Z or X.Y.Z-alpha.N only (else the Hub render fails).
+  observabilityAutoMinChartVersion: "1.23.0-alpha.94"
   image:
+    # PCP-28208 (design PCP-26261 §4.3): each first-party image is pinned by its OWN digest, never
+    # the gateway's (a different image cannot be pulled by it). Without these, `helm upgrade
+    # --reuse-values` keeps a previous release's sidecar digests beside the new tag below, and the
+    # runtime pulls by the digest, so the discovery / proxy / dial-home sidecars stay on the old build.
+    # Unique leaf names because tp-mcp-hub release-alpha's set_digest rewrites a leaf only when it
+    # occurs exactly once per file; it writes these three (each from its own image's record) in this
+    # file and in the umbrella's override (charts/tibco-cp-mcp-hub/values.yaml), with tag and digest.
+    # All four or none: dev/check-mcp-version-sync.sh CHECK 7 holds each to the gateway chart's digest
+    # for that image under the same tag. Empty = that image's sites get no digest (tag-only).
+    # Placed here, away from tag/digest below, so a pin PR's rewrite of those two lines does not
+    # conflict textually with these keys.
+    discoveryDigest: "sha256:c3afaa8d8b6edab4302538670d60dd04d8ce279c2e0299e59395118cb97aea5d"
+    proxyDigest: "sha256:64cb593357410d65eb30fa45f974ca30c95e4462e78370eaaf8a3002d4eb3140"
+    dialHomeDigest: "sha256:a0bb0bfbce00339382a97f08265885c4b239d044a92c11839635383ef7b50068"
     # PCP-21327: this ONE tag drives ALL EIGHT first-party image sites in the emitted recipe
     # (templates/mcp-gateway.yaml) — lite, mcp-stack.mcpContextForge, mcp-stack.migration,
     # discovery, tibcoProxy, dialHome and the two global.tpMcpGateway.* mirrors. It must
@@ -233,15 +318,11 @@ mcpGateway:
     # serving port 80 -> 8880 in both the probes and the images, so a chart-1.21/images-1.20
     # split leaves the pod NotReady forever. dev/check-mcp-version-sync.sh CHECK 7 enforces
     # that every site the gateway chart declares is actually pinned by this recipe.
-    # 1.22 RESPIN candidate 2 (PCP-27433): releases-1.22-f4a4dc0, pinned by the gateway image's own digest (tp-mcp-gateway releases/1.22 @ f4a4dc0, build-image run 40631698428, signed).
-    # 1.22.4 GA (PCP-25657): the candidate-2 image promoted to the customer-facing tag 1.22.4 by tibco/tp-mcp-hub
-    # release-promote-images.yml (real run 40725807007, dry run 40725670040; digest-preserving alias, -dev). The digest below is UNCHANGED:
-    # it names the same image under both tags (re-resolved in the registry).
-    tag: "1.22.4"
+    tag: "1.23.0"
     # PCP-23089: set by release-alpha alongside tag; empty = tag-only. Applies ONLY to the
-    # three tp-mcp-gateway sites — the discovery / tibcoProxy / dialHome sidecars are separate
-    # images and are pinned by tag alone (a shared digest would not resolve for them).
-    digest: "sha256:e995b0a8ce9a2cbb77d2674f44360a2bc7a34393b1e28d146ccd52e75bf23294"
+    # three tp-mcp-gateway sites; each sidecar image is pinned by its own leaf above
+    # (discoveryDigest / proxyDigest / dialHomeDigest), never by this one.
+    digest: "sha256:50c8f565204b20fd27141f63f657dafb9d585ff0ec2f43ef4b74c39bc834296e"
   resources:
     requests:
       cpu: 500m
@@ -321,8 +402,8 @@ mcpGateway:
         # unbound plugin is left OFF (the floor never force-enables it).
         # OPERATOR NOTE: to restore the GLOBAL always-on floor instead, set mode "enforce" with
         # conditions: [] — that + the PCP-20184 floor = blocking and non-downgradable on every
-        # VS. To soften a global floor, use "permissive", or turn off a broad detector (e.g.
-        # base64_24) under config.enabled below.
+        # VS. To soften a global floor, use "permissive", or turn off a detector under
+        # config.enabled below.
         hooks: ["prompt_pre_fetch", "tool_pre_invoke", "tool_post_invoke", "resource_post_fetch"]
         tags: ["security", "secrets", "dlp"]
         mode: "disabled"
@@ -336,8 +417,14 @@ mcpGateway:
             slack_token: true
             private_key_block: true
             jwt_like: true
-            hex_secret_32: true
-            base64_24: true
+            # PCP-21372 / PCP-26082: the two broad intrinsic-shape heuristics stay opt-in (off), as
+            # in the gateway's own plugins/config.yaml. They match benign identifiers (bare UUIDs,
+            # cluster IDs, git SHAs, image digests) as readily as real secrets and blocked
+            # legitimate tool responses. A Hub binding deep-merges over this base, so a binding
+            # that does not name these keys inherits these values. Guarded against drift from the
+            # gateway by dev/mcp-gateway-render-tests/plugin-config-gateway-diff-assert.sh.
+            hex_secret_32: false
+            base64_24: false
           redact: false
           redaction_text: "***REDACTED***"
           block_on_detection: true
@@ -385,13 +472,24 @@ mcpGateway:
           # form still offers the key, and a per-VS binding can still set it.
 
       # Output Length Guard — truncate oversized tool outputs
+      #
+      # PCP-28566: per-VS OPT-IN, like SecretsDetection and SessionWriteGate above. It used to
+      # ship "enforce" with conditions [], which cut EVERY tool result on EVERY Hub-deployed
+      # gateway to 15,000 characters + "..." with isError false, on a Virtual Server with no
+      # plugin bound and nothing in the Hub to show it. That value came from a lite-deploy demo
+      # that switched six plugins on to prove they load (gateway PCP-17882), not from a product
+      # or security decision; the gateway's own plugins/config.yaml ships this plugin
+      # "disabled". A Hub binding still activates it per VS (its mode wins over this one) and
+      # inherits the config below, so max_chars 15000 remains the default limit of a VS that
+      # binds the guard with an empty config (the Hub's "platform" VS does). Guarded by
+      # dev/mcp-gateway-render-tests/output-length-guard-optin-assert.sh.
       - name: "OutputLengthGuardPlugin"
         kind: "plugins.output_length_guard.output_length_guard.OutputLengthGuardPlugin"
         description: "Guards tool outputs by enforcing max length"
         version: "0.1.0"
         hooks: ["tool_post_invoke"]
         tags: ["guard", "length", "outputs", "truncate"]
-        mode: "enforce"
+        mode: "disabled"
         priority: 160
         conditions: []
         config:
@@ -819,6 +917,7 @@ mcpGateway:
         - prompt_post_fetch
         - tool_pre_invoke
         - tool_post_invoke
+        - resource_post_fetch
         tags:
         - security
         - pii
@@ -1343,9 +1442,7 @@ mcpGateway:
   # Must move in lockstep with charts/tp-mcp-gateway/values.yaml's fluentbit tag;
   # dev/check-mcp-version-sync.sh CHECK 8 enforces it the same way as pluginConfig and
   # rateLimiterRedisBlock above.
-  # PCP-25657: 5.1.2 -> 5.1.3 in lockstep with charts/tp-mcp-gateway/values.yaml (CHECK 8).
-  # PCP-25657: 5.1.3 -> 5.1.5 in lockstep with charts/tp-mcp-gateway/values.yaml (CHECK 8), the base chart's pin.
-  fluentbitTag: "5.1.5"
+  fluentbitTag: "5.2.1"
   # PCP-21876 (per-DP custom routing, PCP-18809) / PCP-23774: there is deliberately NO
   # routeResources block here, and none must be re-added.
   #

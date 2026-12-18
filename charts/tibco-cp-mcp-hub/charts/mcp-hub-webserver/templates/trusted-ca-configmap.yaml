@@ -1,0 +1,24 @@
+# Copyright © 2026. Cloud Software Group, Inc.
+# This file is subject to the license terms contained
+# in the license file that is distributed with this file.
+
+{{- /*
+  PCP-26131: the trusted-CA bundle (global.tibco.mcpHub.trustedCA.certificates) for the Hub,
+  mounted at /etc/mcp-hub/trusted-ca/ca.crt and named by NODE_EXTRA_CA_CERTS (deployment.yaml), so
+  every outbound TLS connection ADDS these CAs to Node's bundled ones. CA certificates are public,
+  hence a ConfigMap. Not rendered when the value is unset. The same value reaches the platform
+  gateway (tp-mcp-gateway sub-chart) and the Data-Plane gateways (mcp-hub-recipes).
+*/}}
+{{- $trustedCa := include "mcp-hub-webserver.trustedCaCertificates" . }}
+{{- if $trustedCa }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mcp-hub-webserver.consts.appName" . }}-trusted-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mcp-hub-webserver.shared.labels.standard" . | nindent 4 }}
+data:
+  ca.crt: |
+    {{- $trustedCa | nindent 4 }}
+{{- end }}

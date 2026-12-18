@@ -1,0 +1,44 @@
+{{- /*
+Copyright © 2026. Cloud Software Group, Inc.
+This file is subject to the license terms contained
+in the license file that is distributed with this file.
+
+PCP-27131: the control-plane instance id feeds the label app.cloud.tibco.com/owner, which is part of the
+Hub Deployment's selector, and a Deployment's selector cannot be changed after the first install.
+
+  * Outside standalone mode the Control Plane sets the id on every install, so an EMPTY (or blank) id is
+    refused here, naming the value. Rendered as it was, it would put a blank value into a selector that no
+    later upgrade can ever set, and Kubernetes would refuse that upgrade as "field is immutable".
+  * Standalone mode has no Control Plane: its documented install leaves the id unset, and an empty id
+    renders as an empty string (see the selector helper in _helpers.tpl). What a standalone UPGRADE cannot do
+    is change what the installed Deployment's selector already carries: give an id to a release installed
+    without one, or remove or change the id of a release installed with one. The chart always renders the
+    label, so a selector that has none cannot take the render either. On an upgrade that can see the
+    cluster, the installed Deployment is read and such an upgrade is refused first, with a message that
+    says what to do. A first install reads nothing, and a render that cannot see the cluster (plain helm
+    template) finds no Deployment and renders without this check.
+  * Outside standalone mode the cluster is not read: the id comes from the Control Plane, and Kubernetes
+    refuses a change of it at apply.
+
+Renders nothing.
+*/ -}}
+{{- $standalone := eq (.Values.global.tibco.mcpHub.mode | default "cp") "standalone" -}}
+{{- $id := trim (toString (default "" .Values.global.tibco.controlPlaneInstanceId)) -}}
+{{- if and (not $standalone) (eq $id "") -}}
+{{- fail "global.tibco.controlPlaneInstanceId is required and must not be empty. It is rendered into the label app.cloud.tibco.com/owner, which is part of the Hub Deployment's selector; a Deployment's selector cannot be changed after the first install, so a release installed with it empty can never be upgraded to set it. The Control Plane sets it on every install; for a manual install pass --set global.tibco.controlPlaneInstanceId=<id>. A release that was already installed with it empty has to be reinstalled to take an id. Standalone mode (global.tibco.mcpHub.mode=standalone) has no Control Plane and leaves it unset." -}}
+{{- end -}}
+{{- if and $standalone .Release.IsUpgrade -}}
+{{- $live := lookup "apps/v1" "Deployment" .Release.Namespace (include "mcp-hub-webserver.consts.appName" .) -}}
+{{- if $live -}}
+{{- $labels := dig "spec" "selector" "matchLabels" (dict) $live -}}
+{{- $installed := dig "app.cloud.tibco.com/owner" "" $labels -}}
+{{- if ne $installed (include "mcp-hub-webserver.cp-instance-id" .) -}}
+{{- if $installed -}}
+{{- fail (printf "controlPlaneInstanceId must stay %s for this release (it was installed with it)" $installed) -}}
+{{- end -}}
+{{- fail "controlPlaneInstanceId must stay unset for this release (it was installed without one); unset it or reinstall" -}}
+{{- else if not (hasKey $labels "app.cloud.tibco.com/owner") -}}
+{{- fail "the installed Deployment's selector has no app.cloud.tibco.com/owner label, which this chart always renders, and a selector cannot be changed after the first install; reinstall the release" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

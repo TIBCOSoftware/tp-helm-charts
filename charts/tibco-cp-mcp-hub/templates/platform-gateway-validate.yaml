@@ -9,12 +9,30 @@
 
   Everything here is skipped when the feature is off, so a CP that has not opted in renders
   byte-identically and cannot be broken by any of it.
+
+  PCP-27136: "off" is what Helm decides, read from the sub-charts it loaded, not from the switch
+  value. Helm installs the gateway unless global.tibco.mcpHub.platformGateway.enabled is the
+  BOOLEAN false, so a blank value or 0 installs it too, while the value reads as off; gated on the
+  value, every check below was skipped for a gateway Helm was installing. Same reading as
+  platform-gateway-secret.yaml (PCP-27132).
 */}}
-{{- $pgw := false }}
-{{- if .Values.global }}{{- if .Values.global.tibco }}{{- if .Values.global.tibco.mcpHub }}{{- if .Values.global.tibco.mcpHub.platformGateway }}
-{{- $pgw = .Values.global.tibco.mcpHub.platformGateway.enabled }}
-{{- end }}{{- end }}{{- end }}{{- end }}
-{{- if $pgw }}
+{{- if hasKey .Subcharts "tp-mcp-gateway" }}
+{{- /* (0) Loaded, but the switch does not read as on (0, blank, null, or not declared): refuse that
+       first, as platform-gateway-secret.yaml does for a cluster-blind render, rather than walk an
+       operator who never opted in through what installing the gateway requires. The switch reads on
+       only when declared and the BOOLEAN true. [PCP-27136 review] Truthiness read the STRING
+       "false" (--set-string, or a quoted "false" in a values file) as on; Helm installs the gateway
+       for it (a non-bool condition), so the operator who wrote "false" got a gateway and every check
+       below. The same boolean reading platform-gateway-secret.yaml gives the mcp-stack switch ($stackOn). */}}
+{{- $pgwOn := false }}
+{{- $mcpHub := ((.Values.global).tibco).mcpHub }}
+{{- if and (kindIs "map" $mcpHub) (hasKey $mcpHub "platformGateway") }}
+{{- $pgwRaw := ($mcpHub.platformGateway).enabled }}
+{{- $pgwOn = and (kindIs "bool" $pgwRaw) $pgwRaw }}
+{{- end }}
+{{- if not $pgwOn }}
+{{- fail "tibco-cp-mcp-hub: Helm installs the platform gateway in this render although global.tibco.mcpHub.platformGateway.enabled does not read as on here: Helm leaves the gateway out only when the value you supply is the boolean false, and a blank value, 0, a quoted string or a missing key installs it. Set it to the boolean false to leave the gateway out, or to the boolean true to install it. (After `helm upgrade --reuse-values` from a chart older than 1.22 the key is missing: re-run with -f <your-values>, or add --set global.tibco.mcpHub.platformGateway.enabled=false.)" }}
+{{- end }}
 
 {{- /* ------------------------------------------------------------------------------------
   (1) THE CONTAINER REGISTRY — the one input this chart genuinely cannot derive.
@@ -151,6 +169,27 @@
 {{- $hubDialHome := ((index .Values "mcp-hub-webserver").backend.dialHome) }}
 {{- if ne (lower (toString $hubDialHome.enabled)) "true" }}
 {{- fail "global.tibco.mcpHub.platformGateway.enabled=true requires mcp-hub-webserver.backend.dialHome.enabled=true — the platform gateway reaches the Hub ONLY over dial-home, so with the Hub's listener off it installs, starts, connects to nothing and retries forever. The single symptom is the Hub logging 'platform_gateway.reconciled_but_ws_not_attached'. Set it explicitly: it is not flipped for you, because dial-home also requires a strong MCPHUB_SECRET_KEY (bootstrap_token_hash is encrypted at rest under that key) and enabling it silently could stop the Hub pod from starting." }}
+{{- end }}
+
+{{- /* ------------------------------------------------------------------------------------
+  (4) THE GATEWAY END OF THE SAME TRANSPORT.  [PCP-27136]
+
+  (3) holds the Hub's listener on; this holds the gateway's dialler on. Dial-home is the platform
+  gateway's only transport (the Hub applies platform-gateway.yaml on dial-home connect), and the
+  gateway renders its dial-home agent only in lite mode with tp-mcp-gateway.dialHome.enabled on
+  (lite-deployment.yaml). Of the eight lite x mcp-stack x dialHome combinations, the gateway
+  chart already refuses five (mode-validate.yaml: both modes or neither; dialhome-validate.yaml:
+  dial-home without lite). Two rendered and could never connect, and are refused here:
+    * full mode (lite off, mcp-stack on) with dial-home off -- full mode has no dial-home agent;
+    * lite with dial-home off -- a lite gateway nothing ever connects to.
+  Lite with dial-home, this chart's default, is the one supported combination.
+
+  Read with the gateway's own predicate (truthiness, as lite-deployment.yaml and
+  dialhome-validate.yaml read both keys), so this refuses exactly when no agent renders.
+------------------------------------------------------------------------------------ */}}
+{{- $gw := index .Values "tp-mcp-gateway" }}
+{{- if not (and ($gw.lite).enabled ($gw.dialHome).enabled) }}
+{{- fail (printf "tibco-cp-mcp-hub: the platform gateway has no working transport: tp-mcp-gateway.lite.enabled=%v and tp-mcp-gateway.dialHome.enabled=%v. The platform gateway reaches the Hub ONLY over dial-home, and only a LITE gateway runs the dial-home agent, so this install would start a gateway that never connects. The supported mode is lite with dial-home, this chart's default: set tp-mcp-gateway.lite.enabled=true, tp-mcp-gateway.mcp-stack.enabled=false and tp-mcp-gateway.dialHome.enabled=true (or drop the overrides)." ($gw.lite).enabled ($gw.dialHome).enabled) }}
 {{- end }}
 
 {{- end }}

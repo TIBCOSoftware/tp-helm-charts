@@ -1,0 +1,47 @@
+{{- /* PCP-27614 P1: constrain the only accepted key values to references and non-secret metadata. */}}
+{{- $key := .Values.config.agentTokenKey | default dict }}
+{{- if not (kindIs "map" $key) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey must be a map of non-secret key references and metadata." }}
+{{- end }}
+{{- $allowed := list "existingSecret" "keyName" "issuer" "rotation" "previousNotAfter" }}
+{{- range $field, $value := $key }}
+{{- if not (has $field $allowed) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey accepts only existingSecret, keyName, issuer, rotation, and previousNotAfter." }}
+{{- end }}
+{{- if not (kindIs "string" $value) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey values must be strings." }}
+{{- end }}
+{{- end }}
+{{- $secretName := toString ($key.existingSecret | default "") }}
+{{- $keyName := toString ($key.keyName | default "") }}
+{{- $issuer := toString ($key.issuer | default "") }}
+{{- $rotation := toString ($key.rotation | default "") }}
+{{- $previousNotAfter := toString ($key.previousNotAfter | default "") }}
+{{- range $value := list $secretName $keyName $issuer $rotation $previousNotAfter }}
+{{- if or (regexMatch "(?i)(PRIVATE KEY|BEGIN )" $value) (hasPrefix "LS0tLS1CRUdJTi" $value) (regexMatch "^[A-Za-z0-9_-]{43}$" $value) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey values must not contain private key material." }}
+{{- end }}
+{{- if and $issuer (not (regexMatch "^https://[^/?#[:space:]]+([/?#][^[:space:]]*)?$" $issuer)) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey.issuer must be an HTTPS URL." }}
+{{- end }}
+{{- end }}
+{{- if and $secretName (or (ne $secretName (trim $secretName)) (gt (len $secretName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $secretName))) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey.existingSecret must be a DNS-1123 Secret name." }}
+{{- end }}
+{{- if and $keyName (or (ne $keyName (trim $keyName)) (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" $keyName))) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey.keyName must be a single Secret data-key name." }}
+{{- end }}
+{{- if and $rotation (or (ne $rotation (trim $rotation)) (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$" $rotation))) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey.rotation must be a short non-secret token." }}
+{{- end }}
+{{- if and $previousNotAfter (not (regexMatch "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$" $previousNotAfter)) }}
+{{- fail "mcp-hub-webserver: config.agentTokenKey.previousNotAfter must be an RFC3339 timestamp." }}
+{{- end }}
+{{- if eq (lower (toString .Values.backend.aiGatewayAgentTokens)) "true" }}
+{{- if not $secretName }}
+{{- fail "mcp-hub-webserver: backend.aiGatewayAgentTokens=true requires config.agentTokenKey.existingSecret to name an operator-created Secret." }}
+{{- end }}
+{{- if not $keyName }}
+{{- fail "mcp-hub-webserver: backend.aiGatewayAgentTokens=true requires config.agentTokenKey.keyName to name the Secret entry containing the current P-256 PEM key." }}
+{{- end }}
+{{- end }}

@@ -6,9 +6,13 @@
        the gateway chart that consumes it. Without this the recipe happily ships a malformed
        digest and the failure surfaces on a CUSTOMER Data Plane, at install time, in a nested
        chart render — the furthest possible place from the person who set the value. */ -}}
-{{- with .Values.mcpGateway.image.digest }}
+{{- /* PCP-28208: the same check for each sidecar image's own digest (discoveryDigest, proxyDigest,
+       dialHomeDigest), so a malformed one fails here, naming the key, instead of on a Data Plane. */ -}}
+{{- range $key := list "digest" "discoveryDigest" "proxyDigest" "dialHomeDigest" }}
+{{- with (get $.Values.mcpGateway.image $key) }}
 {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" (. | toString)) }}
-{{- fail (printf "mcp-hub-recipes: mcpGateway.image.digest is malformed (%q) — expected sha256: followed by 64 lowercase hex characters. This value is injected into a Data Plane recipe; a bad one fails at DP install, not here." .) }}
+{{- fail (printf "mcp-hub-recipes: mcpGateway.image.%s is malformed (%q) — expected sha256: followed by 64 lowercase hex characters. This value is injected into a Data Plane recipe; a bad one fails at DP install, not here." $key .) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- /* PCP-26782: the declared minimum Data Plane versions (values.yaml capabilities.mcpgateway.minDPVersion) must be
@@ -125,11 +129,103 @@ data:
                         # for the first-party image tags and PCP-25386 for plugin config.
                         image:
                           tag: {{ .Values.mcpGateway.fluentbitTag | quote }}
+                    {{- /* PCP-26131: the umbrella's ONE trusted-CA value, handed to every Data-Plane
+                           gateway this recipe installs or upgrades. The recipe is per-CP and so is the
+                           value, so nothing per-DP is pinned here. Under the gateway release's global
+                           (not top level) because full mode's vendored mcp-stack reads only global.*.
+                           Emitted only when set, so the default recipe is byte-identical. */}}
+                    {{- with (include "mcp-hub-recipes.trustedCaCertificates" .) }}
+                    mcpHub:
+                      trustedCA:
+                        certificates: |
+                          {{- . | nindent 26 }}
+                    {{- end }}
                   # Full-mode (mcp-stack) gateway sidecars are gated on global.tpMcpGateway.* because
                   # Helm shares only global.* with the vendored subchart; the top-level tibcoProxy.enabled
                   # below is read ONLY by lite. Mirror the flags here so production (full) mode also gets the
                   # tp-mcp-gateway-proxy (CP->DP auth termination) + discovery sidecars at parity with lite. [PCP-20576]
                   tpMcpGateway:
+                    # PCP-26460 (parity rule P5): the LLM chat proxy is a NON-SUPPORTED surface and is pinned off.
+                    # Pinned HERE as well as in the gateway chart's own default because a Hub upgrade runs
+                    # `helm upgrade --reuse-values`, which would otherwise carry an already-installed lite
+                    # gateway's old (key-less) values forward and keep serving the proxy.
+                    config:
+                      LLMCHAT_ENABLED: "false"
+                      {{- /* PCP-27711: the gateway's in-DB recording of traces and metrics (feeds the Hub Dashboard
+                             and Traces views), pinned to "auto" for the same --reuse-values reason as LLMCHAT_ENABLED
+                             above. "auto" (like "") means "follow global.otel.enabled": the gateway chart resolves it
+                             to "true" / "false" in every mode, which is exactly what a Hub gateway ran before (both
+                             modes hard-coded "true" under global.otel.enabled), so an otel-off gateway keeps recording
+                             off and an otel-on one keeps it on. Pinned, not left unset, because an upgraded FULL
+                             gateway's coalesced values carry the vendored sub-chart's old "false": the resolved shared
+                             value, mounted last, masks it. The Deploy Wizard's "Observability recording" switch writes
+                             this same shared map AFTER the recipe, so an explicit "true" / "false" the operator chose
+                             wins. Being in this map it outranks lite.config and mcp-stack.mcpContextForge.config on Hub
+                             gateways, and its hash is in the ConfigMap name, so the first upgrade to this recipe rolls
+                             the FULL pods once.
+                             Rendered ONLY when the pinned gateway chart resolves "auto": >= mcpGateway.observabilityAutoMinChartVersion
+                             (values.yaml; the first gateway chart a release-alpha cut publishes with the resolver, which
+                             observability-recording-assert.sh [HF] holds above every tag published before it lands, and fixed
+                             afterwards). An older chart passes "auto"
+                             through, and a FULL otel-off gateway crash-loops on it (pydantic rejects it for a bool); without
+                             the pin, such a chart keeps its own hard-coded behaviour. The constraint has NO "-0" suffix on
+                             purpose: ">=1.23.0-alpha.94-0" compares "94-0" as text, which ranks below every numeric
+                             identifier, so alpha.100 would fail it.
+                             helmChartVersion is matched by SHAPE before any semverCompare, so a value semverCompare cannot
+                             parse ("", "latest", a range) never fails the Hub render, and one it would rank wrongly never
+                             pins. Accepted: GA X.Y.Z and numeric alpha X.Y.Z-alpha.N only. Anything else gets NO pin: a
+                             feature-lane X.Y.Z-0.<lane>.<N> (dev/publish-lane/demote-unreviewed-lane.sh) ranks below every
+                             alpha, so no floor can tell a lane build that has the resolver from one cut before it; a
+                             branch-tail alpha such as 1.23.0-alpha.52-PCP-25082 (its alphanumeric "52-PCP-25082" outranks
+                             every numeric alpha) likewise proves nothing. No pin is safe either way: a chart with the
+                             resolver defaults "" (= follow global.otel.enabled), and an older one keeps its own behaviour.
+                             The floor itself is a chart constant: anything but GA / numeric alpha fails. */}}
+                      {{- $gwChartVer := toString .Values.mcpGateway.helmChartVersion }}
+                      {{- /* A missing or empty floor (a Hub-chart `helm upgrade --reuse-values` from a release that predates the
+                             key replays coalesced values without it) means NO pin: that upgrade also freezes helmChartVersion at
+                             the older gateway chart, which cannot resolve "auto". Only a non-empty malformed floor fails. */}}
+                      {{- $obsAutoMinRaw := .Values.mcpGateway.observabilityAutoMinChartVersion }}
+                      {{- $obsAutoMin := ternary "" (toString $obsAutoMinRaw) (kindIs "invalid" $obsAutoMinRaw) }}
+                      {{- $semNum := `(0|[1-9][0-9]*)` }}
+                      {{- $semCore := printf `%s[.]%s[.]%s` $semNum $semNum $semNum }}
+                      {{- $semRelease := printf `^%s(-alpha[.]%s)?$` $semCore $semNum }}
+                      {{- if and $obsAutoMin (not (regexMatch $semRelease $obsAutoMin)) }}
+                      {{- fail (printf "mcp-hub-recipes: mcpGateway.observabilityAutoMinChartVersion %q must be X.Y.Z or X.Y.Z-alpha.N (PCP-27711)" $obsAutoMin) }}
+                      {{- end }}
+                      {{- if and $obsAutoMin (regexMatch $semRelease $gwChartVer) (semverCompare (printf ">=%s" $obsAutoMin) $gwChartVer) }}
+                      OBSERVABILITY_ENABLED: "auto"
+                      {{- end }}
+                      {{- /* PCP-20775: the production posture behind the tp-mcp-gateway-proxy sidecar.
+                             tibcoProxy.enabled is forced true for every Hub deploy (below), so the sidecar
+                             terminates auth on Path A and injects X-Authenticated-User; the gateway must
+                             REJECT a request carrying neither that identity nor a Bearer token
+                             (MCP_REQUIRE_AUTH=true) and read the identity from the trusted header rather
+                             than a JWT cookie (MCP_CLIENT_AUTH_ENABLED=false) -- the pairing the gateway
+                             chart documents and lite already applies. Emitted in THIS shared map because
+                             it is the block that wins (mounted LAST in envFrom, so it beats the sub-chart's
+                             Secret and ConfigMap) AND the only one whose content hash is in the
+                             ConfigMap name, so changing it rolls the pods even when the images are
+                             unchanged -- a value in mcpContextForge.config updates a fixed-name ConfigMap
+                             in place and running pods keep the old posture. An operator override in the
+                             same map (the Deploy Wizard path) still outranks this recipe, which is applied
+                             first. Lite ignores MCP_CLIENT_AUTH_ENABLED here (its template forces it
+                             "false" behind the sidecar) and already defaults MCP_REQUIRE_AUTH "true". */}}
+                      MCP_REQUIRE_AUTH: "true"
+                      MCP_CLIENT_AUTH_ENABLED: "false"
+                      {{- /* PCP-27654: the gateway-wide pair, safe: authentication required, and no
+                             administrator context for an unauthenticated caller. The gateway chart now
+                             defaults FULL to these values, but a Hub upgrade is `helm upgrade
+                             --reuse-values`, which keeps the defaults a gateway was FIRST installed with
+                             (1.20-1.22 FULL: "false" / "true"); only an explicitly supplied value moves it.
+                             Same block as the pair above, for the same two reasons: it wins, and its hash
+                             rolls the pods. The Hub's own calls arrive through the sidecar as the platform
+                             admin (proxy trust, set above), so they need neither permissive value. Lite
+                             already runs this pair (lite.config), so a lite gateway with no override of it
+                             renders byte-identically. An operator value in this map (Deploy Wizard /
+                             overlay) still outranks it; an override of the pair in lite.config or in
+                             mcp-stack.mcpContextForge.config no longer does, as MCP_REQUIRE_AUTH above. */}}
+                      AUTH_REQUIRED: "true"
+                      ALLOW_UNAUTHENTICATED_ADMIN: "false"
                     discovery:
                       enabled: true
                       # PCP-21327: pinned from the SAME mcpGateway.image.tag as every other
@@ -137,10 +233,23 @@ data:
                       # discovery/tibcoProxy/dialHome pins below.
                       image:
                         tag: {{ .Values.mcpGateway.image.tag | quote }}
+                        {{- /* PCP-28208: the image's OWN digest (never the gateway's); emitted only when set. */}}
+                        {{- with .Values.mcpGateway.image.discoveryDigest }}
+                        digest: {{ . | quote }}
+                        {{- end }}
                     tibcoProxy:
                       enabled: true
+                      {{- /* PCP-25190: verified mode for every gateway this recipe deploys or upgrades. Full mode reads
+                             THIS key, lite the top-level one below; both are stated, never left to the chart default.
+                             PCP-28208: inert on O1+ gateway charts (they removed trust mode: cp-internal always verifies,
+                             and the key is ignored); kept for one release so a pre-O1 gateway chart reached through
+                             --reuse-values stays closed. The checks: dev/mcp-hub-render-tests/recipe-proxy-posture-assert.sh. */}}
+                      trustCPNetwork: false
                       image:
                         tag: {{ .Values.mcpGateway.image.tag | quote }}
+                        {{- with .Values.mcpGateway.image.proxyDigest }}
+                        digest: {{ . | quote }}
+                        {{- end }}
                   {{- /* PCP-21876 (per-DP custom routing, PCP-18809) / PCP-23774: this recipe emits
                          NO global.cp.routeResources block, and one must not be re-added.
 
@@ -186,24 +295,40 @@ data:
                        the pod sat 3/4 NotReady FOREVER (restarts=0). Chart and images must therefore
                        move as ONE atom, all from the single mcpGateway.image.tag.
 
-                       The digest is deliberately NOT propagated to the five newly-pinned sites, which
-                       are THREE distinct non-gateway images: they are DIFFERENT
-                       images (tp-mcp-discovery / tp-mcp-gateway-proxy / tp-mcp-gateway-dialhome-agent)
-                       and the single mcpGateway.image.digest belongs to tp-mcp-gateway alone —
-                       stamping it here would pin every sidecar to the gateway's manifest and fail the
-                       pull. dev/check-mcp-version-sync.sh CHECK 7 renders this recipe and goes RED if
-                       any first-party site in the gateway chart is left unpinned, or if the gateway
-                       digest leaks onto a non-gateway image. */}}
+                       PCP-28208 (design PCP-26261 §4.3): each of the five sidecar sites gets ITS OWN
+                       image's digest, never the gateway's. They are THREE distinct non-gateway images
+                       (tp-mcp-discovery / tp-mcp-gateway-proxy / tp-mcp-gateway-dialhome-agent), so
+                       mcpGateway.image.digest belongs to tp-mcp-gateway alone — stamping it here would
+                       pin every sidecar to the gateway's manifest and fail the pull — and each sidecar
+                       reads its own leaf: discoveryDigest, proxyDigest, dialHomeDigest. Leaving them
+                       tag-only (as before) let `--reuse-values` keep a previous release's sidecar
+                       digests beside the new tag, and the runtime pulls by the digest. Each is emitted
+                       only when set (PCP-23089). dev/check-mcp-version-sync.sh CHECK 7 renders this
+                       recipe and goes RED if any first-party site in the gateway chart is left
+                       unpinned, if a site carries another image's digest, or if the four digests are
+                       not all set or all empty. */}}
                 discovery:
                   image:
                     tag: {{ .Values.mcpGateway.image.tag | quote }}
+                    {{- with .Values.mcpGateway.image.discoveryDigest }}
+                    digest: {{ . | quote }}
+                    {{- end }}
                 tibcoProxy:
                   enabled: true
+                  {{- /* PCP-25190: verified mode for lite, which reads this key; see the global mirror
+                         above for why both are set and why explicitly (PCP-28208: inert on O1+ charts). */}}
+                  trustCPNetwork: false
                   image:
                     tag: {{ .Values.mcpGateway.image.tag | quote }}
+                    {{- with .Values.mcpGateway.image.proxyDigest }}
+                    digest: {{ . | quote }}
+                    {{- end }}
                 dialHome:
                   image:
                     tag: {{ .Values.mcpGateway.image.tag | quote }}
+                    {{- with .Values.mcpGateway.image.dialHomeDigest }}
+                    digest: {{ . | quote }}
+                    {{- end }}
                 {{- /* PCP-23089: the digest is emitted only when non-empty. This recipe is the
                        authority for WHICH gateway image a Data Plane installs, so it must carry
                        the digest too — otherwise the DP silently falls back to the tag-only
@@ -232,6 +357,9 @@ data:
                     {{- .Values.mcpGateway.pluginConfig | nindent 20 }}
                 lite:
                   enabled: true
+                  {{- /* PCP-25586: the Hub cannot delete a Secret in the Data Plane namespace, so the lite credential
+                         Secret must go with the release (see the value's comment in the gateway chart). */}}
+                  secretRetainOnUninstall: false
                   image:
                     tag: {{ .Values.mcpGateway.image.tag | quote }}
                     {{- with .Values.mcpGateway.image.digest }}
@@ -267,6 +395,20 @@ data:
                       enabled: true
                       plugins: |
                         {{- .Values.mcpGateway.pluginConfig | nindent 24 }}
+                    {{- /* PCP-20775: the identity the sidecar injects on Path A is PLATFORM_ADMIN_EMAIL of the
+                           tp-mcp-gateway-proxy container (mcp-hub-admin@platform.local); with
+                           MCP_REQUIRE_AUTH=true (global.tpMcpGateway.config above) the gateway must find that
+                           user in its database or it answers 401 "User not found in database" to every
+                           legitimate CP->DP request. Lite creates it (its Secret sets the same
+                           PLATFORM_ADMIN_EMAIL); full mode's sub-chart default is admin@example.com, so the
+                           gateway bootstrap must be told. Set HERE (full-only, beats the sub-chart Secret in
+                           envFrom) and NOT in the shared map: that map also reaches lite, where it would
+                           duplicate the env entry lite already renders from its Secret. The shared-map keys
+                           above change in the same release, so the pods roll and read this ConfigMap fresh.
+                           MEASURED on a real Data Plane: without it Path A answered 401; with it the bootstrap
+                           creates the user on first boot AND on an upgrade of an existing database. */}}
+                    config:
+                      PLATFORM_ADMIN_EMAIL: "mcp-hub-admin@platform.local"
                   migration:
                     image:
                       tag: {{ .Values.mcpGateway.image.tag | quote }}
